@@ -1,5 +1,18 @@
 # Changelog
 
+## [4.182.0](https://github.com/mctlhq/mctl-api/compare/4.181.0...4.182.0) (2026-11-28)
+
+
+### Features
+
+* **agents:** issue-1195-security-dependency-maintenance-and-exac ([559a651](https://github.com/mctlhq/mctl-api/commit/559a65145c967b304afbd3678026b58ae0c3334e))
+
+
+### Bug Fixes
+
+* **glovo:** label a Google customer by the principal id tail ([63e8799](https://github.com/mctlhq/mctl-api/commit/63e879954fb77c7f68f3c97df85a2c0cdf69dca2))
+* **glovo:** label a Google customer by the principal id tail ([3ef40a8](https://github.com/mctlhq/mctl-api/commit/3ef40a8393dd909f675821c9660f9cb316c3b9de))
+
 ## [4.181.0](https://github.com/mctlhq/mctl-api/compare/4.180.0...4.181.0) (2026-11-27)
 
 
