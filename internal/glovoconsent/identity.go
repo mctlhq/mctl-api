@@ -17,6 +17,7 @@ package glovoconsent
 import (
 	"context"
 	"errors"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -25,9 +26,12 @@ import (
 // The masked identity is what mctl-glovo shows a person at the link preview
 // (token-store design 4.1 step 3) so they can recognise their own MCTL
 // account before a Glovo session is attached to it. It is derived here, from
-// live identity facts, and never carries more than the first character of
-// anything: "github:a***". A person recognises it; a screen, a log or a
-// bystander learns almost nothing.
+// live identity facts, and never carries more than the first character of a
+// name: "github:a***". A Google customer has no readable name at all (the
+// identity hook puts no name or email into the token), so its label is the
+// last four characters of the principal id, "google:***RTW0", as the access
+// page shows them. A person recognises either; a screen, a log or a bystander
+// learns almost nothing.
 
 // ErrNoIdentityLabel means no recognisable label could be built from the
 // facts that were read. It is a "cannot label", never a label: the caller
@@ -44,8 +48,13 @@ type IdentityFact struct {
 
 // IdentityFacts are the raw facts a label is built from.
 type IdentityFacts struct {
-	// DisplayName is the principal's own display name: the label source for
-	// a Google customer, whose identity row carries no readable display.
+	// PrincipalID is the principal the facts were read for. Only its last
+	// four characters are ever emitted, and only for a Google identity with
+	// no readable name.
+	PrincipalID string
+	// DisplayName is the principal's own display name: the label source when
+	// no identity row carries a readable display. A customer who signed up
+	// with Google has none.
 	DisplayName string
 	// Identities are the principal's non-revoked external identities.
 	Identities []IdentityFact
@@ -71,7 +80,8 @@ const (
 // or no usable identity display, falls back to the principal's display name.
 // A value that is empty, or that is a machine-made username
 // (google.<sub>@...), is skipped: the first character of a generated name
-// would mislead. No usable source is ErrNoIdentityLabel.
+// would mislead. With no readable name, a Google identity is labelled by the
+// tail of the principal id. No usable source is ErrNoIdentityLabel.
 func MaskIdentity(f IdentityFacts) (string, error) {
 	for _, x := range f.Identities {
 		if x.Provider == labelGitHub {
@@ -93,8 +103,16 @@ func MaskIdentity(f IdentityFacts) (string, error) {
 		}
 		return prefix + ":" + c + "***", nil
 	}
+	for _, x := range f.Identities {
+		if x.Provider == labelGoogle && principalIDShape.MatchString(f.PrincipalID) {
+			return labelGoogle + ":***" + f.PrincipalID[len(f.PrincipalID)-4:], nil
+		}
+	}
 	return "", ErrNoIdentityLabel
 }
+
+// principalIDShape is the only principal id whose tail may label an account.
+var principalIDShape = regexp.MustCompile(`^prn_[0-9A-HJKMNP-TV-Z]{26}$`)
 
 // firstChar is the first character of s when s is a readable name: valid
 // UTF-8, not machine-made, its first rune a letter or digit.

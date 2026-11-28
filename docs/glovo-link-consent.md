@@ -274,7 +274,9 @@ glovo.mctl.ai are untouched.
 ### Owner card
 
 The card is a plain Telegram message to the Worker's review chat (the one the
-invitation requests use): the masked identity (`google:a***`), the request and
+invitation requests use): the masked identity (`github:a***`, or
+`google:***RTW0`, the tail of the principal id, for a Google customer with no
+readable name), the request and
 expiry times, and the decide link. Nothing else: no email, no name and no
 principal id, in the text or in the link. It decides nothing. mctl-api has
 no channel to mctl-telegram that can send a message, so the card goes through

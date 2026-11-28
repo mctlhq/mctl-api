@@ -7339,7 +7339,7 @@ paths:
       tags: [Glovo]
       parameters:
         - {name: principal_id, in: path, required: true, schema: {type: string, pattern: '^prn_[0-9A-HJKMNP-TV-Z]{26}$'}}
-        - {name: include, in: query, required: false, schema: {type: string, enum: [masked_identity]}, description: 'masked_identity adds a label (provider prefix, first character, ***) for an active consent; if it cannot be built the answer is 503, never an empty or raw value'}
+        - {name: include, in: query, required: false, schema: {type: string, enum: [masked_identity]}, description: 'masked_identity adds a label (provider prefix, first character, ***; a Google customer with no readable name gets google:*** and the last four characters of the principal id) for an active consent; if it cannot be built the answer is 503, never an empty or raw value'}
       responses:
         '200':
           description: The principal's consent state
