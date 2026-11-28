@@ -43,6 +43,35 @@ func TestMaskIdentity(t *testing.T) {
 	}
 }
 
+// A customer who signed up with Google has an identity with no display and a
+// principal with no display name: the label is the principal id's tail.
+func TestMaskIdentityGoogleWithoutNameUsesPrincipalTail(t *testing.T) {
+	const pid = "prn_01HZZZZZZZZZZZZZZZZZZZRTW0"
+	google := []IdentityFact{{Provider: "google"}}
+	for _, name := range []string{"", "  ", "google.109876543210987654321@mctl.ai", "***"} {
+		got, err := MaskIdentity(IdentityFacts{PrincipalID: pid, DisplayName: name, Identities: google})
+		if err != nil || got != "google:***RTW0" || !mctlGlovoMaskedPattern.MatchString(got) {
+			t.Errorf("name %q: got %q, %v; want google:***RTW0", name, got, err)
+		}
+	}
+	if got, err := MaskIdentity(IdentityFacts{PrincipalID: pid, DisplayName: "bob", Identities: google}); err != nil || got != "google:b***" {
+		t.Errorf("a readable name still wins: %q, %v", got, err)
+	}
+	for name, f := range map[string]IdentityFacts{
+		"no identity":     {PrincipalID: pid},
+		"not google":      {PrincipalID: pid, Identities: []IdentityFact{{Provider: "zitadel-internal-x"}}},
+		"github blank":    {PrincipalID: pid, Identities: []IdentityFact{{Provider: "github"}}},
+		"no principal id": {Identities: google},
+		"short id":        {PrincipalID: "prn_RTW0", Identities: google},
+		"foreign id":      {PrincipalID: "someone@example.com", Identities: google},
+		"lowercase id":    {PrincipalID: "prn_01hzzzzzzzzzzzzzzzzzzzrtw0", Identities: google},
+	} {
+		if got, err := MaskIdentity(f); !errors.Is(err, ErrNoIdentityLabel) || got != "" {
+			t.Errorf("%s: got %q, %v; want ErrNoIdentityLabel and no label", name, got, err)
+		}
+	}
+}
+
 func TestMaskIdentityNeverLeaksMoreThanTheFirstCharacter(t *testing.T) {
 	secrets := []string{"supersecretlogin", "raw.person@example.com", "prn_01HZZZZZZZZZZZZZZZZZZZZZZZ", "Ünïcode Name"}
 	for _, s := range secrets {
@@ -86,7 +115,7 @@ func TestMaskIdentityRefusesWhenNothingIsReadable(t *testing.T) {
 // link preview shows (internal/linkflow consent_client.go maskedPattern). A
 // label that does not match makes the preview refuse, so every label this
 // package builds must match it, whatever script the name starts in.
-var mctlGlovoMaskedPattern = regexp.MustCompile(`^(?:github|google|mctl):[\p{L}\p{N}]\*\*\*$`)
+var mctlGlovoMaskedPattern = regexp.MustCompile(`^(?:(?:github|google|mctl):[\p{L}\p{N}]\*\*\*|google:\*\*\*[0-9A-HJKMNP-TV-Z]{4})$`)
 
 func TestMaskIdentityMatchesMctlGlovoPreviewPattern(t *testing.T) {
 	for _, name := range []string{"alice", "Alice", "7eleven", "Ärger", "Иван", "李雷", "علي", "\u0663abc", "\u00bdhalf", "\U0001D7D8x", "*x", "-dash", "\U0001F600x", " \u0301x"} {

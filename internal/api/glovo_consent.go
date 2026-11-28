@@ -370,7 +370,8 @@ type GlovoConsentReadResponse struct {
 	Access string `json:"access,omitempty"`
 	// MaskedIdentity is present only when the caller asked for it
 	// (include=masked_identity) and the state is active: a provider prefix,
-	// the first character of the readable name and "***".
+	// the first character of the readable name and "***", or for a Google
+	// customer with no name "google:***" and the principal id's last four.
 	MaskedIdentity string `json:"masked_identity,omitempty"`
 }
 
