@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.183.0](https://github.com/mctlhq/mctl-api/compare/4.182.1...4.183.0) (2026-11-29)
+
+
+### Features
+
+* **glovo:** require consent c2-link-v3 and ask to renew an older one ([2491e0c](https://github.com/mctlhq/mctl-api/commit/2491e0c47aaed953cfcce52cc2f9726db0e2f756))
+* **glovo:** require consent c2-link-v3 and ask to renew an older one ([831f7a5](https://github.com/mctlhq/mctl-api/commit/831f7a53477fae4225397ea5a91491193478a027))
+
 ## [4.182.1](https://github.com/mctlhq/mctl-api/compare/4.182.0...4.182.1) (2026-11-28)
 
 
