@@ -360,6 +360,13 @@ func (e *selfEnv) consented() {
 	e.cs.active[consentPIDA] = glovoconsent.Record{ID: "gcn_" + consentPIDA, PrincipalID: consentPIDA, Version: glovoconsent.Version, RecordedAt: time.Now().UTC()}
 }
 
+// consentedToEarlierText leaves an active consent to the previous version.
+func (e *selfEnv) consentedToEarlierText() {
+	e.cs.mu.Lock()
+	defer e.cs.mu.Unlock()
+	e.cs.active[consentPIDA] = glovoconsent.Record{ID: "gcn_old", PrincipalID: consentPIDA, Version: "c2-link-v2", RecordedAt: time.Now().Add(-time.Hour).UTC()}
+}
+
 func (e *selfEnv) calls() string {
 	e.cs.mu.Lock()
 	rc := e.cs.recordCalls
@@ -430,6 +437,64 @@ func selfAuditRows(l *audit.Logger, from int) []selfAuditRow {
 		out = append(out, selfAuditRow{Op: en.Operation, Status: en.Status, Risk: en.RiskLevel, Refusal: en.RefusalCode, Params: p})
 	}
 	return out
+}
+
+// --- a changed consent text -------------------------------------------------
+
+// A consent to an earlier text opens no access request, even from a hand-made
+// form; recording the current one supersedes it, keeps the approval and says
+// that the assistant has to be connected again.
+func TestGlovoAccessSelfEarlierConsentMustBeRenewed(t *testing.T) {
+	const reconnect = "connect the Glovo connector in it again"
+
+	e := newSelfEnv(t, selfSetup{})
+	e.consentedToEarlierText()
+	ck, page := e.mustSignIn()
+	rec := e.act(ck, page, glovoAccessSelfActionRequest)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "Record your consent to the current text first; no request was opened.") {
+		t.Fatalf("request on an earlier consent = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := e.calls(); got != "record=0 consent=true request=0 reject=0 rows=0" {
+		t.Fatalf("stores touched: %s", got)
+	}
+
+	e = newSelfEnv(t, selfSetup{})
+	e.consentedToEarlierText()
+	e.as.set(consentPIDA, glovoconsent.AccessApproved)
+	ck, page = e.mustSignIn()
+	rec = e.act(ck, page, glovoAccessSelfActionConsent)
+	body := rec.Body.String()
+	for _, want := range []string{"Your consent is recorded.", reconnect, "): recorded", "Access: approved", "You have access."} {
+		if !strings.Contains(body, want) {
+			t.Errorf("after renewal the page lacks %q:\n%s", want, body)
+		}
+	}
+	if got := e.cs.active[consentPIDA].Version; got != glovoconsent.Version || e.cs.recordCalls != 1 {
+		t.Errorf("recorded version = %q, calls = %d", got, e.cs.recordCalls)
+	}
+	if e.as.rows[consentPIDA].Status != glovoconsent.AccessApproved || e.as.reqCalls != 0 || e.as.rejectCalls != 0 {
+		t.Errorf("renewal touched the access row: %s", e.calls())
+	}
+	if got := selfButtons(body); !reflect.DeepEqual(got, []string{"withdraw_consent"}) {
+		t.Errorf("buttons after renewal = %v", got)
+	}
+
+	// A first consent has no earlier connection to speak of.
+	e = newSelfEnv(t, selfSetup{})
+	ck, page = e.mustSignIn()
+	rec = e.act(ck, page, glovoAccessSelfActionConsent)
+	if body := rec.Body.String(); !strings.Contains(body, "Your consent is recorded.") || strings.Contains(body, reconnect) {
+		t.Errorf("first consent: %s", body)
+	}
+
+	// The earlier consent can be withdrawn.
+	e = newSelfEnv(t, selfSetup{})
+	e.consentedToEarlierText()
+	ck, page = e.mustSignIn()
+	rec = e.act(ck, page, glovoAccessSelfActionWithdrawConsent)
+	if _, held := e.cs.active[consentPIDA]; held || rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Your consent is withdrawn.") {
+		t.Errorf("withdrawing an earlier consent = %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // --- the static page and the mount ----------------------------------------
@@ -580,6 +645,14 @@ func TestGlovoAccessSelfSignInShowsTheState(t *testing.T) {
 			[]string{"Access: approved", "You have access."}, []string{"withdraw_consent"}},
 		"approved without consent": {func(e *selfEnv) { e.as.set(consentPIDA, glovoconsent.AccessApproved) },
 			[]string{"): not recorded", "Access: approved", "linking also needs your consent"}, []string{"consent"}},
+		"consent to an earlier text": {func(e *selfEnv) { e.consentedToEarlierText() },
+			[]string{"): needs renewal", "record your consent again to continue"}, []string{"consent", "withdraw_consent"}},
+		"pending, consent to an earlier text": {func(e *selfEnv) { e.consentedToEarlierText(); e.as.set(consentPIDA, glovoconsent.AccessPending) },
+			[]string{"): needs renewal", "Access: pending", "record your consent again"}, []string{"consent", "withdraw_request", "withdraw_consent"}},
+		"approved, consent to an earlier text": {func(e *selfEnv) { e.consentedToEarlierText(); e.as.set(consentPIDA, glovoconsent.AccessApproved) },
+			[]string{"): needs renewal", "Your access is still approved, but the consent text changed."}, []string{"consent", "withdraw_consent"}},
+		"rejected, consent to an earlier text": {func(e *selfEnv) { e.consentedToEarlierText(); e.as.set(consentPIDA, glovoconsent.AccessRejected) },
+			[]string{"): needs renewal", "Access: rejected"}, []string{"consent", "withdraw_consent"}},
 		"rejected": {func(e *selfEnv) { e.consented(); e.as.set(consentPIDA, glovoconsent.AccessRejected) },
 			[]string{"Access: rejected"}, []string{"request", "withdraw_consent"}},
 		"revoked": {func(e *selfEnv) { e.consented(); e.as.set(consentPIDA, glovoconsent.AccessRevoked) },
@@ -606,6 +679,13 @@ func TestGlovoAccessSelfSignInShowsTheState(t *testing.T) {
 		}
 		if name == "pending" && !expiry.MatchString(body) {
 			t.Errorf("pending must show when the request expires:\n%s", body)
+		}
+		if strings.Contains(name, "earlier text") {
+			for _, bad := range []string{"): recorded", "You have access.", "Request access to continue."} {
+				if strings.Contains(body, bad) {
+					t.Errorf("%s: an old consent reads as current (%q):\n%s", name, bad, body)
+				}
+			}
 		}
 		if name == "withdrawn by the person" && strings.Contains(body, "rejected") {
 			t.Errorf("a withdrawal must not read as a rejection:\n%s", body)

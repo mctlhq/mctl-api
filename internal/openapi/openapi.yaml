@@ -7287,7 +7287,10 @@ paths:
         human acting directly, with a resolved principal, reaches it: a
         service, agent, CI or surface identity, a delegated or relayed
         request and a Glovo or support audience token are refused. The
-        principal is always the caller's own; no route names another.
+        principal is always the caller's own; no route names another. An
+        active consent to an older text version is still answered as state
+        active: its consent_version differs from current_consent_version,
+        and it grants nothing until the consent is recorded again.
       tags: [Glovo]
       responses:
         '200': {description: 'state active with the consent, or state none'}
@@ -7296,7 +7299,7 @@ paths:
     put:
       summary: Record your consent to link a real Glovo account
       description: |
-        Records consent to the current text version (`c2-link-v2`, fixed
+        Records consent to the current text version (`c2-link-v3`, fixed
         server-side). The request body is never read: a version or principal
         in it is ignored. A new consent claims one slot under the capacity
         cap (GLOVO_C2_CAPACITY), atomically; at the cap, or with the cap
@@ -7351,7 +7354,7 @@ paths:
                 properties:
                   principal_id: {type: string}
                   state: {type: string, enum: [active, none]}
-                  consent_version: {type: string, description: present when state is active}
+                  consent_version: {type: string, description: 'present when state is active; the version consented to, which may be older than the current text and is then no consent to it'}
                   recorded_at: {type: string, format: date-time}
                   masked_identity: {type: string, description: 'present only with include=masked_identity and state active'}
         '400': {description: glovo_consent_invalid_principal}
