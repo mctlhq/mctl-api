@@ -134,7 +134,7 @@ operations in a browser, for a new Google customer who has no token yet.
 | `GET /glovo/access` | static: the four steps, the consent version, a link to `https://glovo.mctl.ai/link` and a sign-in button. Reads nothing, sets no cookie |
 | `POST /glovo/access/start` | sends the browser to ZITADEL for a fresh sign-in (`prompt=login`, `max_age=0`, PKCE S256, nonce) through the customers organization's Google IdP |
 | `GET /glovo/access/callback` | verifies the sign-in, resolves the principal and shows its consent and access with the actions that apply |
-| `POST /glovo/access/confirm` | one `action`: `consent`, `request`, `withdraw_request` or `withdraw_consent` |
+| `POST /glovo/access/confirm` | one `action`: `consent`, `request`, `withdraw_request` or `withdraw_consent`; `keep_consent` and `keep_request` answer a withdrawal question with no |
 
 **Who may use it.** Only a customers-organization identity whose ID token
 carries the identity hook's Google proof (`mctl:org=customers`,
@@ -159,6 +159,11 @@ same rule: `request` needs an active consent to the current version and no
 pending or approved access. The bearer `PUT /api/v1/glovo/access-request`
 does not check consent; the page is stricter so the owner is asked about
 someone who has already agreed to the text.
+
+**Withdrawals ask first.** Withdrawing the request or the consent takes two
+submits and no script: the first only draws the question and changes nothing,
+and only the one-time form drawn with that question carries out that
+withdrawal. Nothing in the request can stand in for it.
 
 **How long.** There is no session. The sign-in yields a one-time challenge
 and CSRF token bound to the `__Host-mctl_glovo_access_self` cookie, held in

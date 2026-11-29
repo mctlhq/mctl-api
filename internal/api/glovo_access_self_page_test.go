@@ -354,12 +354,13 @@ func (e *selfEnv) act(ck *http.Cookie, page *httptest.ResponseRecorder, action s
 	return e.do("POST", glovoAccessSelfConfirmPath, form, ck)
 }
 
-// perform carries action out the way a person does: a consent withdrawal is
-// confirmed on the question its first submit draws.
+// perform carries action out the way a person does: a withdrawal is confirmed
+// on the question its first submit draws.
 func (e *selfEnv) perform(ck *http.Cookie, page *httptest.ResponseRecorder, action string) *httptest.ResponseRecorder {
 	e.t.Helper()
 	rec := e.act(ck, page, action)
-	if action == glovoAccessSelfActionWithdrawConsent && reflect.DeepEqual(selfButtons(rec.Body.String()), []string{glovoAccessSelfActionKeepConsent, glovoAccessSelfActionWithdrawConsent}) {
+	keep := map[string]string{glovoAccessSelfActionWithdrawConsent: glovoAccessSelfActionKeepConsent, glovoAccessSelfActionWithdrawRequest: glovoAccessSelfActionKeepRequest}[action]
+	if keep != "" && reflect.DeepEqual(selfButtons(rec.Body.String()), []string{keep, action}) {
 		return e.act(ck, rec, action)
 	}
 	return rec
@@ -997,7 +998,8 @@ func TestGlovoAccessSelfChainOfActions(t *testing.T) {
 	if got := selfButtons(page.Body.String()); !reflect.DeepEqual(got, []string{"consent"}) {
 		t.Errorf("after the chain: %v", got)
 	}
-	if n := len(e.prn.asked()); n != 6 {
+	// Each of the two withdrawals takes its question as an action of its own.
+	if n := len(e.prn.asked()); n != 7 {
 		t.Errorf("the principal must be resolved at the sign-in and again on every action: %d", n)
 	}
 }
@@ -1459,7 +1461,7 @@ func TestGlovoAccessSelfRequestLimiter(t *testing.T) {
 		if page.Code != http.StatusOK {
 			t.Fatalf("request %d = %d %s", i, page.Code, page.Body.String())
 		}
-		page = e.act(ck, page, glovoAccessSelfActionWithdrawRequest)
+		page = e.perform(ck, page, glovoAccessSelfActionWithdrawRequest)
 		if page.Code != http.StatusOK {
 			t.Fatalf("withdraw %d = %d %s", i, page.Code, page.Body.String())
 		}
@@ -1742,6 +1744,90 @@ func TestGlovoAccessSelfOneSubmitDoesNotWithdraw(t *testing.T) {
 	}
 }
 
+// The request is withdrawn the same way: one submit asks, and only the form
+// drawn with that question withdraws it.
+func TestGlovoAccessSelfOneSubmitDoesNotWithdrawTheRequest(t *testing.T) {
+	e := newSelfEnv(t, selfSetup{})
+	e.consented()
+	e.as.set(consentPIDA, glovoconsent.AccessPending)
+	ck, page := e.mustSignIn()
+	state := e.calls()
+	var before map[[2]string]float64
+
+	untouched := func(step string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if _, held := e.cs.active[consentPIDA]; !held || e.as.rows[consentPIDA].Status != glovoconsent.AccessPending || e.calls() != state {
+			t.Fatalf("%s: the stores changed: %s -> %s", step, state, e.calls())
+		}
+		if got := selfEventDelta(before, false); len(got) != 0 {
+			t.Errorf("%s: counters moved %v", step, got)
+		}
+		if rows := selfAuditRows(e.audit, 0); len(rows) != 0 {
+			t.Errorf("%s: audit = %+v", step, rows)
+		}
+		if strings.Contains(rec.Body.String(), "Your request is withdrawn.") || strings.Contains(rec.Body.String(), "<script") {
+			t.Errorf("%s: %s", step, rec.Body.String())
+		}
+	}
+	asks := func(step string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		untouched(step, rec)
+		body := rec.Body.String()
+		if rec.Code != http.StatusOK || !strings.Contains(body, "Withdraw your request? Nothing has been changed yet.") {
+			t.Fatalf("%s = %d %s", step, rec.Code, body)
+		}
+		if got := selfButtons(body); !reflect.DeepEqual(got, []string{"keep_request", "withdraw_request"}) {
+			t.Fatalf("%s: buttons = %v", step, got)
+		}
+	}
+
+	before = selfEvents()
+	question := e.act(ck, page, glovoAccessSelfActionWithdrawRequest)
+	asks("first submit", question)
+	if rec := e.act(ck, page, glovoAccessSelfActionWithdrawRequest); rec.Code != http.StatusBadRequest {
+		t.Errorf("replay of the first form = %d", rec.Code)
+	} else {
+		untouched("replay", rec)
+	}
+	// No request field stands in for the question.
+	other := newSelfEnv(t, selfSetup{})
+	other.consented()
+	other.as.set(consentPIDA, glovoconsent.AccessPending)
+	ock, opage := other.mustSignIn()
+	form := selfForm(opage.Body.String())
+	form.Set("action", glovoAccessSelfActionWithdrawRequest)
+	form.Set("confirming", glovoAccessSelfActionWithdrawRequest)
+	form.Set("confirm", "true")
+	other.do("POST", glovoAccessSelfConfirmPath+"?confirming="+glovoAccessSelfActionWithdrawRequest, form, ock)
+	if other.as.rejectCalls != 0 || other.as.rows[consentPIDA].Status != glovoconsent.AccessPending {
+		t.Error("a request field confirmed the withdrawal")
+	}
+
+	before = selfEvents()
+	kept := e.act(ck, question, glovoAccessSelfActionKeepRequest)
+	untouched("keep", kept)
+	if body := kept.Body.String(); kept.Code != http.StatusOK || !strings.Contains(body, "Your request was not changed.") || !strings.Contains(body, "Access: pending") {
+		t.Fatalf("keep = %d %s", kept.Code, body)
+	}
+	// The confirmation does not outlive the question: it asks again.
+	again := e.act(ck, kept, glovoAccessSelfActionWithdrawRequest)
+	asks("after keep", again)
+	// One question confirms its own withdrawal only: the consent question
+	// does not withdraw the request, nor the request question the consent.
+	consentQuestion := e.act(ck, again, glovoAccessSelfActionWithdrawConsent)
+	untouched("consent from the request question", consentQuestion)
+	if got := selfButtons(consentQuestion.Body.String()); !reflect.DeepEqual(got, []string{"keep_consent", "withdraw_consent"}) {
+		t.Fatalf("consent from the request question: buttons = %v", got)
+	}
+	crossed := e.act(ck, consentQuestion, glovoAccessSelfActionWithdrawRequest)
+	asks("request from the consent question", crossed)
+
+	done := e.act(ck, crossed, glovoAccessSelfActionWithdrawRequest)
+	if e.as.rejectCalls != 1 || e.as.rows[consentPIDA].Status != glovoconsent.AccessRejected || done.Code != http.StatusOK || !strings.Contains(done.Body.String(), "Your request is withdrawn.") {
+		t.Fatalf("confirmed withdrawal = %d %s", done.Code, done.Body.String())
+	}
+}
+
 // Once the person can link, linking is the one primary action and the
 // withdrawal a minor one; no other state offers the link step.
 func TestGlovoAccessSelfNextStepIsPrimary(t *testing.T) {
@@ -1788,7 +1874,7 @@ func TestGlovoAccessSelfExpiredQuestionSaysSignInAgain(t *testing.T) {
 	e := newSelfEnv(t, selfSetup{})
 	p := newGlovoAccessSelf(e.opts)
 	rec := httptest.NewRecorder()
-	p.renderWithdrawQuestion(rec, httptest.NewRequest(http.MethodPost, glovoAccessSelfConfirmPath, nil), glovoAccessSelfState{consent: true},
+	p.renderWithdrawQuestion(rec, httptest.NewRequest(http.MethodPost, glovoAccessSelfConfirmPath, nil), glovoAccessSelfActionWithdrawConsent, glovoAccessSelfState{consent: true},
 		glovoAccessSelfActEntry{StartedAt: e.clock().Add(-releaseChallengeTTL - time.Second), Principal: consentPIDA}, "browser")
 	if body := rec.Body.String(); !strings.Contains(body, glovoAccessSelfSignInAgain) || len(selfForm(body)) != 0 {
 		t.Errorf("expired question = %d %s", rec.Code, body)
