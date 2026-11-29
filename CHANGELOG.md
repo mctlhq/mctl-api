@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.182.1](https://github.com/mctlhq/mctl-api/compare/4.182.0...4.182.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* accept .github proposal subjects in the review gate ([6356c0c](https://github.com/mctlhq/mctl-api/commit/6356c0c4840025dc9991adc4940dade73db1fd5d))
+* accept .github proposal subjects in the review gate ([0525a06](https://github.com/mctlhq/mctl-api/commit/0525a06456d0bf9f35d6e2185778e5e4b7e73172))
+
 ## [4.182.0](https://github.com/mctlhq/mctl-api/compare/4.181.0...4.182.0) (2026-11-28)
 
 
