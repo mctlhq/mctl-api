@@ -17,21 +17,28 @@ package api
 import (
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
 )
 
-// "Google only" on the Glovo resources, in shadow mode (stage D of the Glovo
+// "Google only" on the Glovo resources (stages D and E of the Glovo
 // self-service onboarding design, section 5.1, decision D5).
 //
-// The rule being prepared: a code for the Glovo MCP resource or the Glovo
-// link resource is issued only to a customers-organization identity proven
-// through Google. This file only observes. It decides what the rule would
-// do and writes that down; it refuses nothing and has no way to change the
-// response, the redirect or the code. The refusal is a later change with its
-// own tests, which is why "enforce" does not parse here.
+// The rule: a code for the Glovo MCP resource or the Glovo link resource is
+// issued only to a customers-organization identity proven through Google.
+// Shadow mode only writes down what the rule would decide. Enforce mode
+// starts the Google customer sign-in directly for these two resources and
+// refuses every other sign-in at the upstream callback, before a principal is
+// resolved and before a consent page or a code exists. Other resources are
+// never looked at.
+//
+// The token endpoint is not covered: neither a token nor a stored session
+// records the provider it was signed in with, so a code or a refresh session
+// that existed before enforce was switched on lives out its own lifetime
+// (docs/glovo-link-resource.md).
 
 // GlovoGoogleOnlyMode is GLOVO_GOOGLE_ONLY_MODE.
 type GlovoGoogleOnlyMode string
@@ -42,25 +49,22 @@ const (
 	// GlovoGoogleOnlyShadow evaluates the rule for every Glovo-resource
 	// sign-in and logs the decision. It refuses nothing.
 	GlovoGoogleOnlyShadow GlovoGoogleOnlyMode = "shadow"
-	// glovoGoogleOnlyEnforce is the reserved name of the refusing mode. It
-	// is not implemented, so it is refused at boot like any unknown value.
-	glovoGoogleOnlyEnforce = "enforce"
+	// GlovoGoogleOnlyEnforce refuses every sign-in on a Glovo resource that
+	// is not proven to be a Google customer.
+	GlovoGoogleOnlyEnforce GlovoGoogleOnlyMode = "enforce"
 )
 
 // ParseGlovoGoogleOnlyMode reads GLOVO_GOOGLE_ONLY_MODE. Empty is off.
-// "enforce" and anything unknown are errors, so the boot is refused rather
-// than a refusal switched on that has no implementation and no tests, or a
-// typo quietly read as off.
+// Anything unknown is an error, so the boot is refused rather than a typo
+// quietly read as off.
 func ParseGlovoGoogleOnlyMode(s string) (GlovoGoogleOnlyMode, error) {
 	switch m := GlovoGoogleOnlyMode(s); m {
 	case "":
 		return GlovoGoogleOnlyOff, nil
-	case GlovoGoogleOnlyOff, GlovoGoogleOnlyShadow:
+	case GlovoGoogleOnlyOff, GlovoGoogleOnlyShadow, GlovoGoogleOnlyEnforce:
 		return m, nil
-	case glovoGoogleOnlyEnforce:
-		return "", fmt.Errorf("GLOVO_GOOGLE_ONLY_MODE=enforce is not implemented in this version: use off or shadow")
 	default:
-		return "", fmt.Errorf("GLOVO_GOOGLE_ONLY_MODE must be off or shadow, not %q", s)
+		return "", fmt.Errorf("GLOVO_GOOGLE_ONLY_MODE must be off, shadow or enforce, not %q", s)
 	}
 }
 
@@ -158,18 +162,80 @@ func (h *Handlers) observeGlovoGoogleOnly(resource, provider, principalID string
 	if h.opts.GlovoGoogleOnly != GlovoGoogleOnlyShadow {
 		return
 	}
-	o := h.opts.OAuthServer
-	var kind string
-	switch {
-	case o.IsGlovoFlow(resource):
-		kind = "mcp"
-	case o.IsGlovoLinkFlow(resource):
-		kind = "link"
-	default:
+	kind := h.glovoResourceKind(resource)
+	if kind == "" {
 		return
 	}
 	wouldRefuse := glovoGoogleOnlyWouldRefuse(provider)
 	glovoGoogleOnlyShadow.WithLabelValues(kind, provider, wouldRefuse).Inc()
 	slog.Info("oauth: glovo google-only shadow", "mode", string(GlovoGoogleOnlyShadow),
 		"would_refuse", wouldRefuse, "provider", provider, "resource", kind, "principal", maskedPrincipalID(principalID))
+}
+
+// glovoResourceKind is "mcp" or "link" for the two Glovo resources and ""
+// for every other one.
+func (h *Handlers) glovoResourceKind(resource string) string {
+	o := h.opts.OAuthServer
+	switch {
+	case o.IsGlovoFlow(resource):
+		return "mcp"
+	case o.IsGlovoLinkFlow(resource):
+		return "link"
+	}
+	return ""
+}
+
+// glovoGoogleOnlyEnforced is the resource kind the rule is enforced on for
+// this request, or "" when nothing is enforced: another resource, or a mode
+// other than enforce.
+func (h *Handlers) glovoGoogleOnlyEnforced(resource string) string {
+	if h.opts.GlovoGoogleOnly != GlovoGoogleOnlyEnforce {
+		return ""
+	}
+	return h.glovoResourceKind(resource)
+}
+
+// glovoGoogleRequired is the sign-in metric result of a refusal.
+const glovoGoogleRequired = "google_required"
+
+// glovoGoogleRequiredDescription is what the refused person is told.
+const glovoGoogleRequiredDescription = "Glovo accepts Google sign-in only: start the connection again and sign in with your Google account"
+
+var glovoGoogleOnlyRefused = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "oauth_glovo_google_only_refused_total",
+	Help: "Glovo-resource sign-ins refused by the Google-only guard in enforce mode, by resource kind and provider kind.",
+}, []string{"resource", "provider"})
+
+func init() { prometheus.MustRegister(glovoGoogleOnlyRefused) }
+
+// startGlovoGoogleOnly is the upstream of an enforced Glovo authorization:
+// the ZITADEL customers sign-in at Google, chosen here from the resource. No
+// chooser is drawn and upstream= is not read, so no request can pick another
+// way in. ok is false, with the response written, when this server cannot
+// offer that sign-in; it never falls back to another one.
+func (h *Handlers) startGlovoGoogleOnly(w http.ResponseWriter, redirectURI, state string) (customerIdP string, ok bool) {
+	if h.opts.OAuthUpstream.allows(auth.UpstreamZitadel) {
+		customerIdP = h.oauthZitadel.customerIdPID(oauthUpstreamCustomerGoogle)
+	}
+	if customerIdP == "" {
+		slog.Error("oauth: glovo google-only is enforced but Google customer sign-in is not available")
+		oauthError(w, redirectURI, state, "server_error", "Google sign-in, which Glovo requires, is not available right now")
+		return "", false
+	}
+	return customerIdP, true
+}
+
+// refuseGlovoNonGoogle applies the rule to a completed upstream sign-in. It
+// reports true, with the refusal written, when the resource is enforced and
+// the provider is not proven to be Google: an unknown provider is refused
+// like any other, since it was not observed to be Google.
+func (h *Handlers) refuseGlovoNonGoogle(w http.ResponseWriter, resource, provider, redirectURI, state string) bool {
+	kind := h.glovoGoogleOnlyEnforced(resource)
+	if kind == "" || glovoGoogleOnlyWouldRefuse(provider) == glovoWouldRefuseFalse {
+		return false
+	}
+	glovoGoogleOnlyRefused.WithLabelValues(kind, provider).Inc()
+	slog.Info("oauth: glovo google-only refused", "provider", provider, "resource", kind)
+	oauthError(w, redirectURI, state, "access_denied", glovoGoogleRequiredDescription)
+	return true
 }
