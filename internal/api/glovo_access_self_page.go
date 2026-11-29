@@ -590,13 +590,8 @@ func (p *glovoAccessSelf) renderState(w http.ResponseWriter, r *http.Request, st
 	if st.approved() && st.consent {
 		d.Next = glovoAccessSelfLinkURL
 	}
-	buttons := st.buttons(now)
-	if p.remaining(c.StartedAt) <= 0 {
-		lines = append(lines, glovoAccessSelfSignInAgain)
-		buttons = nil
-	}
 	c.ConfirmWithdraw = false
-	p.renderForm(w, r, status, title, lines, links, d, buttons, c, browser)
+	p.renderForm(w, r, status, title, lines, links, d, st.buttons(now), c, browser)
 }
 
 // renderWithdrawQuestion asks before a consent is withdrawn. Its form is the
@@ -617,10 +612,14 @@ func (p *glovoAccessSelf) renderWithdrawQuestion(w http.ResponseWriter, r *http.
 }
 
 // renderForm draws the page and, when there are buttons and the flow has time
-// left, a freshly issued one-time form holding them.
+// left, a freshly issued one-time form holding them. A flow with no time left
+// says to sign in again.
 func (p *glovoAccessSelf) renderForm(w http.ResponseWriter, r *http.Request, status int, title string, lines []string, links []shellLink,
 	d glovoAccessSelfPageData, buttons []glovoAccessSelfButton, c glovoAccessSelfActEntry, browser string) {
 	left := p.remaining(c.StartedAt)
+	if left <= 0 {
+		lines = append(lines, glovoAccessSelfSignInAgain)
+	}
 	if left <= 0 || len(buttons) == 0 {
 		p.renderPage(w, status, title, lines, links, d)
 		return

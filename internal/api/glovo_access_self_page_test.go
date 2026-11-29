@@ -1781,3 +1781,16 @@ func TestGlovoAccessSelfNextStepIsPrimary(t *testing.T) {
 		}
 	}
 }
+
+// A flow that runs out between the submit and the question says so instead of
+// leaving a page with nothing to press.
+func TestGlovoAccessSelfExpiredQuestionSaysSignInAgain(t *testing.T) {
+	e := newSelfEnv(t, selfSetup{})
+	p := newGlovoAccessSelf(e.opts)
+	rec := httptest.NewRecorder()
+	p.renderWithdrawQuestion(rec, httptest.NewRequest(http.MethodPost, glovoAccessSelfConfirmPath, nil), glovoAccessSelfState{consent: true},
+		glovoAccessSelfActEntry{StartedAt: e.clock().Add(-releaseChallengeTTL - time.Second), Principal: consentPIDA}, "browser")
+	if body := rec.Body.String(); !strings.Contains(body, glovoAccessSelfSignInAgain) || len(selfForm(body)) != 0 {
+		t.Errorf("expired question = %d %s", rec.Code, body)
+	}
+}
