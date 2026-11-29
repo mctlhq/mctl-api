@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.184.1](https://github.com/mctlhq/mctl-api/compare/4.184.0...4.184.1) (2026-11-29)
+
+
+### Miscellaneous Chores
+
+* **oauth:** note the boot requirement of enforce mode ([d63edeb](https://github.com/mctlhq/mctl-api/commit/d63edeb1c5f9e843f39ef3d627dd6b42d9a54f66))
+
 ## [4.184.0](https://github.com/mctlhq/mctl-api/compare/4.183.1...4.184.0) (2026-11-29)
 
 
