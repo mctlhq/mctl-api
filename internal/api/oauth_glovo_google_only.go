@@ -51,6 +51,8 @@ const (
 	GlovoGoogleOnlyShadow GlovoGoogleOnlyMode = "shadow"
 	// GlovoGoogleOnlyEnforce refuses every sign-in on a Glovo resource that
 	// is not proven to be a Google customer.
+	// cmd/api refuses to boot in this mode when no Google customer could
+	// sign in (validateGlovoGoogleOnly).
 	GlovoGoogleOnlyEnforce GlovoGoogleOnlyMode = "enforce"
 )
 
