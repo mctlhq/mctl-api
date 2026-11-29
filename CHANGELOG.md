@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.183.1](https://github.com/mctlhq/mctl-api/compare/4.183.0...4.183.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **glovo:** make linking the next step and confirm a consent withdrawal ([1a9e4e8](https://github.com/mctlhq/mctl-api/commit/1a9e4e8cbc6ec5d7e822ae4a27276a308ffb620d))
+* **glovo:** point an invited person to the next onboarding step ([8e72216](https://github.com/mctlhq/mctl-api/commit/8e72216e69ef995d475b4998a1f53b473a56cd95))
+* **glovo:** say sign in again when the flow runs out before the question ([2d67008](https://github.com/mctlhq/mctl-api/commit/2d67008038641ceb967f5a41017e0b28ac1b3128))
+* **oauth:** tell an unapproved Glovo sign-in where to request access ([4d3b8bb](https://github.com/mctlhq/mctl-api/commit/4d3b8bba96ea8450e9d9b35f1ce194cce48eb8dd))
+
 ## [4.183.0](https://github.com/mctlhq/mctl-api/compare/4.182.1...4.183.0) (2026-11-29)
 
 
