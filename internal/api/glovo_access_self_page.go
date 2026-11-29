@@ -48,7 +48,7 @@ import (
 //   - GET  /glovo/access/callback  verifies the sign-in and shows the person's
 //     own consent and access state with the actions valid for it;
 //   - POST /glovo/access/confirm   one action: record consent, request access,
-//     withdraw the request, withdraw consent. Withdrawing consent takes two
+//     withdraw the request, withdraw consent. Either withdrawal takes two
 //     submits: the first only draws the question (no script needed), and only
 //     the form drawn with that question carries it out.
 //
@@ -154,9 +154,10 @@ const (
 	glovoAccessSelfActionRequest         = "request"
 	glovoAccessSelfActionWithdrawRequest = "withdraw_request"
 	glovoAccessSelfActionWithdrawConsent = "withdraw_consent"
-	// glovoAccessSelfActionKeepConsent answers the withdrawal question with
-	// no: it changes nothing.
+	// The keep actions answer a withdrawal question with no: they change
+	// nothing.
 	glovoAccessSelfActionKeepConsent = "keep_consent"
+	glovoAccessSelfActionKeepRequest = "keep_request"
 
 	glovoAccessSelfNextText = "Next: link your Glovo account"
 
@@ -201,10 +202,11 @@ type glovoAccessSelfActEntry struct {
 	Subject   string    `json:"subject"`
 	GoogleSub string    `json:"google_sub"`
 	Principal string    `json:"principal"`
-	// ConfirmWithdraw marks the one-time form drawn with the withdrawal
-	// question. Only the server sets it: a withdraw_consent posted from any
-	// other form asks the question and withdraws nothing.
-	ConfirmWithdraw bool `json:"confirm_withdraw,omitempty"`
+	// Confirming names the withdrawal whose question this one-time form was
+	// drawn with. Only the server sets it: a withdrawal posted from any other
+	// form, the other withdrawal's question included, asks its own question
+	// and withdraws nothing.
+	Confirming string `json:"confirming,omitempty"`
 }
 
 func (c glovoAccessSelfActEntry) identity(provider string) auth.Identity {
@@ -590,24 +592,40 @@ func (p *glovoAccessSelf) renderState(w http.ResponseWriter, r *http.Request, st
 	if st.approved() && st.consent {
 		d.Next = glovoAccessSelfLinkURL
 	}
-	c.ConfirmWithdraw = false
+	c.Confirming = ""
 	p.renderForm(w, r, status, title, lines, links, d, st.buttons(now), c, browser)
 }
 
-// renderWithdrawQuestion asks before a consent is withdrawn. Its form is the
-// only one that can carry the withdrawal out.
-func (p *glovoAccessSelf) renderWithdrawQuestion(w http.ResponseWriter, r *http.Request, st glovoAccessSelfState, c glovoAccessSelfActEntry, browser string) {
+// glovoAccessSelfNeedsConfirm reports whether action is a withdrawal, which
+// is asked about before it is carried out.
+func glovoAccessSelfNeedsConfirm(action string) bool {
+	return action == glovoAccessSelfActionWithdrawConsent || action == glovoAccessSelfActionWithdrawRequest
+}
+
+// renderWithdrawQuestion asks before action, a withdrawal, is carried out. Its
+// form is the only one that can carry that withdrawal out.
+func (p *glovoAccessSelf) renderWithdrawQuestion(w http.ResponseWriter, r *http.Request, action string, st glovoAccessSelfState, c glovoAccessSelfActEntry, browser string) {
+	what, keep := "consent", glovoAccessSelfActionKeepConsent
+	var consequence string
+	switch {
+	case action == glovoAccessSelfActionWithdrawRequest:
+		what, keep = "request", glovoAccessSelfActionKeepRequest
+		consequence = "Without it the owner has nothing to decide. To get access you would have to request it again."
+	case st.consent:
+		consequence = "Without it your assistant cannot use your linked Glovo account. To use it again you have to record your consent again and connect the Glovo connector in your assistant again."
+	}
+	title := "Withdraw your " + what + "?"
 	lines := []string{
 		"Signed in with Google as account " + maskedPrincipalID(c.Principal) + ".",
-		"Withdraw your consent? Nothing has been changed yet.",
+		title + " Nothing has been changed yet.",
 	}
-	if st.consent {
-		lines = append(lines, "Without it your assistant cannot use your linked Glovo account. To use it again you have to record your consent again and connect the Glovo connector in your assistant again.")
+	if consequence != "" {
+		lines = append(lines, consequence)
 	}
-	c.ConfirmWithdraw = true
-	p.renderForm(w, r, http.StatusOK, "Withdraw your consent?", lines, nil, glovoAccessSelfPageData{}, []glovoAccessSelfButton{
-		{Value: glovoAccessSelfActionKeepConsent, Text: "Keep my consent"},
-		{Value: glovoAccessSelfActionWithdrawConsent, Text: "Yes, withdraw my consent", Secondary: true},
+	c.Confirming = action
+	p.renderForm(w, r, http.StatusOK, title, lines, nil, glovoAccessSelfPageData{}, []glovoAccessSelfButton{
+		{Value: keep, Text: "Keep my " + what},
+		{Value: action, Text: "Yes, withdraw my " + what, Secondary: true},
 	}, c, browser)
 }
 
@@ -753,7 +771,7 @@ func (h *Handlers) handleGlovoAccessSelfConfirm(w http.ResponseWriter, r *http.R
 	}
 	action := r.PostForm.Get("action")
 	switch action {
-	case glovoAccessSelfActionConsent, glovoAccessSelfActionRequest, glovoAccessSelfActionWithdrawRequest, glovoAccessSelfActionWithdrawConsent, glovoAccessSelfActionKeepConsent:
+	case glovoAccessSelfActionConsent, glovoAccessSelfActionRequest, glovoAccessSelfActionWithdrawRequest, glovoAccessSelfActionWithdrawConsent, glovoAccessSelfActionKeepConsent, glovoAccessSelfActionKeepRequest:
 	default:
 		p.failed(w, http.StatusBadRequest, "Choose one of the actions on the page.")
 		return
@@ -795,14 +813,18 @@ func (h *Handlers) handleGlovoAccessSelfConfirm(w http.ResponseWriter, r *http.R
 		p.failed(w, http.StatusServiceUnavailable, "Your consent and access cannot be read right now; nothing was changed. Try again later.")
 		return
 	}
-	if action == glovoAccessSelfActionKeepConsent {
+	switch action {
+	case glovoAccessSelfActionKeepConsent:
 		p.renderState(w, r, http.StatusOK, "Your consent was not changed.", st, c, browser)
+		return
+	case glovoAccessSelfActionKeepRequest:
+		p.renderState(w, r, http.StatusOK, "Your request was not changed.", st, c, browser)
 		return
 	}
 	// A withdrawal that was not confirmed yet only asks. One that does not
 	// apply to the state falls through and is refused like any other action.
-	if action == glovoAccessSelfActionWithdrawConsent && !c.ConfirmWithdraw && st.allows(action, p.now()) {
-		p.renderWithdrawQuestion(w, r, st, c, browser)
+	if glovoAccessSelfNeedsConfirm(action) && c.Confirming != action && st.allows(action, p.now()) {
+		p.renderWithdrawQuestion(w, r, action, st, c, browser)
 		return
 	}
 	res := h.actGlovoAccessSelf(w, r, p, pid, action, st)
