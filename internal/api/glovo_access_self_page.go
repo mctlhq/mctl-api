@@ -48,7 +48,9 @@ import (
 //   - GET  /glovo/access/callback  verifies the sign-in and shows the person's
 //     own consent and access state with the actions valid for it;
 //   - POST /glovo/access/confirm   one action: record consent, request access,
-//     withdraw the request, withdraw consent.
+//     withdraw the request, withdraw consent. Withdrawing consent takes two
+//     submits: the first only draws the question (no script needed), and only
+//     the form drawn with that question carries it out.
 //
 // Who may use it. Only a customers-organization identity whose token carries
 // the identity hook's Google proof (auth.ReadCustomerProofWith). Staff, a
@@ -152,6 +154,11 @@ const (
 	glovoAccessSelfActionRequest         = "request"
 	glovoAccessSelfActionWithdrawRequest = "withdraw_request"
 	glovoAccessSelfActionWithdrawConsent = "withdraw_consent"
+	// glovoAccessSelfActionKeepConsent answers the withdrawal question with
+	// no: it changes nothing.
+	glovoAccessSelfActionKeepConsent = "keep_consent"
+
+	glovoAccessSelfNextText = "Next: link your Glovo account"
 
 	gcCodeConsentRequired = "glovo_consent_required"
 
@@ -194,6 +201,10 @@ type glovoAccessSelfActEntry struct {
 	Subject   string    `json:"subject"`
 	GoogleSub string    `json:"google_sub"`
 	Principal string    `json:"principal"`
+	// ConfirmWithdraw marks the one-time form drawn with the withdrawal
+	// question. Only the server sets it: a withdraw_consent posted from any
+	// other form asks the question and withdraws nothing.
+	ConfirmWithdraw bool `json:"confirm_withdraw,omitempty"`
 }
 
 func (c glovoAccessSelfActEntry) identity(provider string) auth.Identity {
@@ -252,21 +263,28 @@ func setGlovoAccessSelfCookie(w http.ResponseWriter, value string, maxAge int) {
 
 var glovoAccessSelfTemplate = shellPage("glovo-access-self", `{{if .SignIn}}<form class="actions" method="post" action="{{.SignIn}}">
 <button type="submit">Sign in with Google</button></form>{{end}}
+{{if .Next}}<div class="actions"><a href="{{.Next}}" rel="noopener noreferrer">`+glovoAccessSelfNextText+`</a></div>{{end}}
 {{if .Act}}<form class="actions" method="post" action="{{.Act.Action}}">
 <input type="hidden" name="challenge" value="{{.Act.Challenge}}">
 <input type="hidden" name="csrf" value="{{.Act.CSRF}}">
-{{range .Act.Buttons}}<button type="submit" name="action" value="{{.Value}}"{{if .Secondary}} class="secondary"{{end}}>{{.Text}}</button>
+{{range .Act.Buttons}}<button type="submit" name="action" value="{{.Value}}"{{if .Minor}} class="minor"{{else if .Secondary}} class="secondary"{{end}}>{{.Text}}</button>
 {{end}}</form>{{end}}`)
 
 type glovoAccessSelfButton struct {
 	Value, Text string
 	Secondary   bool
+	// Minor draws the button as a text-sized action, below the others in
+	// weight.
+	Minor bool
 }
 
 type glovoAccessSelfPageData struct {
 	// SignIn is the start path when the page offers the sign-in button.
 	SignIn string
-	Act    *struct {
+	// Next is the account-link page, set when the person can link now: it is
+	// then the page's primary action.
+	Next string
+	Act  *struct {
 		Action, Challenge, CSRF string
 		Buttons                 []glovoAccessSelfButton
 	}
@@ -546,7 +564,7 @@ func (s glovoAccessSelfState) buttons(now time.Time) []glovoAccessSelfButton {
 		{Value: glovoAccessSelfActionConsent, Text: "Record my consent"},
 		{Value: glovoAccessSelfActionRequest, Text: "Request access"},
 		{Value: glovoAccessSelfActionWithdrawRequest, Text: "Withdraw my request", Secondary: true},
-		{Value: glovoAccessSelfActionWithdrawConsent, Text: "Withdraw my consent", Secondary: true},
+		{Value: glovoAccessSelfActionWithdrawConsent, Text: "Withdraw my consent", Minor: true},
 	}
 	var out []glovoAccessSelfButton
 	for _, b := range all {
@@ -568,13 +586,42 @@ func (p *glovoAccessSelf) renderState(w http.ResponseWriter, r *http.Request, st
 	}
 	links := []shellLink{{Text: glovoAccessSelfLinkURL, URL: glovoAccessSelfLinkURL}}
 	title := "Your Glovo access"
-	buttons := st.buttons(now)
+	var d glovoAccessSelfPageData
+	if st.approved() && st.consent {
+		d.Next = glovoAccessSelfLinkURL
+	}
+	c.ConfirmWithdraw = false
+	p.renderForm(w, r, status, title, lines, links, d, st.buttons(now), c, browser)
+}
+
+// renderWithdrawQuestion asks before a consent is withdrawn. Its form is the
+// only one that can carry the withdrawal out.
+func (p *glovoAccessSelf) renderWithdrawQuestion(w http.ResponseWriter, r *http.Request, st glovoAccessSelfState, c glovoAccessSelfActEntry, browser string) {
+	lines := []string{
+		"Signed in with Google as account " + maskedPrincipalID(c.Principal) + ".",
+		"Withdraw your consent? Nothing has been changed yet.",
+	}
+	if st.consent {
+		lines = append(lines, "Without it your assistant cannot use your linked Glovo account. To use it again you have to record your consent again and connect the Glovo connector in your assistant again.")
+	}
+	c.ConfirmWithdraw = true
+	p.renderForm(w, r, http.StatusOK, "Withdraw your consent?", lines, nil, glovoAccessSelfPageData{}, []glovoAccessSelfButton{
+		{Value: glovoAccessSelfActionKeepConsent, Text: "Keep my consent"},
+		{Value: glovoAccessSelfActionWithdrawConsent, Text: "Yes, withdraw my consent", Secondary: true},
+	}, c, browser)
+}
+
+// renderForm draws the page and, when there are buttons and the flow has time
+// left, a freshly issued one-time form holding them. A flow with no time left
+// says to sign in again.
+func (p *glovoAccessSelf) renderForm(w http.ResponseWriter, r *http.Request, status int, title string, lines []string, links []shellLink,
+	d glovoAccessSelfPageData, buttons []glovoAccessSelfButton, c glovoAccessSelfActEntry, browser string) {
 	left := p.remaining(c.StartedAt)
+	if left <= 0 {
+		lines = append(lines, glovoAccessSelfSignInAgain)
+	}
 	if left <= 0 || len(buttons) == 0 {
-		if left <= 0 {
-			lines = append(lines, glovoAccessSelfSignInAgain)
-		}
-		p.renderPage(w, status, title, lines, links, glovoAccessSelfPageData{})
+		p.renderPage(w, status, title, lines, links, d)
 		return
 	}
 	challenge, err1 := randomLinkToken()
@@ -587,10 +634,11 @@ func (p *glovoAccessSelf) renderState(w http.ResponseWriter, r *http.Request, st
 		p.storeDown(w, err)
 		return
 	}
-	p.renderPage(w, status, title, lines, links, glovoAccessSelfPageData{Act: &struct {
+	d.Act = &struct {
 		Action, Challenge, CSRF string
 		Buttons                 []glovoAccessSelfButton
-	}{Action: glovoAccessSelfConfirmPath, Challenge: challenge, CSRF: csrf, Buttons: buttons}})
+	}{Action: glovoAccessSelfConfirmPath, Challenge: challenge, CSRF: csrf, Buttons: buttons}
+	p.renderPage(w, status, title, lines, links, d)
 }
 
 // handleGlovoAccessSelfCallback: GET /glovo/access/callback.
@@ -705,7 +753,7 @@ func (h *Handlers) handleGlovoAccessSelfConfirm(w http.ResponseWriter, r *http.R
 	}
 	action := r.PostForm.Get("action")
 	switch action {
-	case glovoAccessSelfActionConsent, glovoAccessSelfActionRequest, glovoAccessSelfActionWithdrawRequest, glovoAccessSelfActionWithdrawConsent:
+	case glovoAccessSelfActionConsent, glovoAccessSelfActionRequest, glovoAccessSelfActionWithdrawRequest, glovoAccessSelfActionWithdrawConsent, glovoAccessSelfActionKeepConsent:
 	default:
 		p.failed(w, http.StatusBadRequest, "Choose one of the actions on the page.")
 		return
@@ -745,6 +793,16 @@ func (h *Handlers) handleGlovoAccessSelfConfirm(w http.ResponseWriter, r *http.R
 		slog.Warn("glovo access page: state unreadable", "principal", maskedPrincipalID(pid), "error", err)
 		glovoConsentEvents.WithLabelValues("access_self_action", "store_error").Inc()
 		p.failed(w, http.StatusServiceUnavailable, "Your consent and access cannot be read right now; nothing was changed. Try again later.")
+		return
+	}
+	if action == glovoAccessSelfActionKeepConsent {
+		p.renderState(w, r, http.StatusOK, "Your consent was not changed.", st, c, browser)
+		return
+	}
+	// A withdrawal that was not confirmed yet only asks. One that does not
+	// apply to the state falls through and is refused like any other action.
+	if action == glovoAccessSelfActionWithdrawConsent && !c.ConfirmWithdraw && st.allows(action, p.now()) {
+		p.renderWithdrawQuestion(w, r, st, c, browser)
 		return
 	}
 	res := h.actGlovoAccessSelf(w, r, p, pid, action, st)

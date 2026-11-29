@@ -402,7 +402,7 @@ func (h *Handlers) requestTeamConsent(w http.ResponseWriter, r *http.Request, c 
 		// for itself alone. A failed read is a refusal, never a grant.
 		switch err := o.PersonalGrantAllowed(r.Context(), c.PrincipalID, time.Now()); {
 		case errors.Is(err, auth.ErrPersonalGrantRefused):
-			oauthError(w, c.RedirectURI, c.ClientState, "access_denied", "no team is available for this account")
+			oauthError(w, c.RedirectURI, c.ClientState, "access_denied", h.glovoNotApprovedDescription())
 			return "team_denied"
 		case err != nil:
 			slog.Warn("oauth: personal glovo access unavailable at consent", "error", err)
@@ -479,6 +479,19 @@ func (h *Handlers) requestTeamConsent(w http.ResponseWriter, r *http.Request, c 
 	return "consent_required"
 }
 
+// glovoNotApprovedDescription is the error_description of a Glovo sign-in by
+// someone with no team who may not hold a personal grant (yet): what is
+// missing and, when this server serves the access page, where to get it. It
+// is wording only; the caller decides who is refused and with which code.
+func (h *Handlers) glovoNotApprovedDescription() string {
+	const msg = "Glovo access is not approved for this account yet."
+	p := h.glovoAccessSelf
+	if p == nil || !p.opts.enabled() || !h.opts.GlovoConsent.accessMounted() || h.opts.TenantAuthzMode != TenantAuthzPrincipal {
+		return msg
+	}
+	return msg + " Record your consent and request access at " + p.opts.BaseURL + glovoAccessSelfPath + " , then connect again once it is approved."
+}
+
 // teamRetryPage has no actions: the human starts the sign-in again.
 var teamRetryPage = shellPage("team-retry", ``)
 
@@ -527,7 +540,7 @@ func (h *Handlers) selectPersonal(w http.ResponseWriter, r *http.Request, e auth
 	}
 	switch err := o.PersonalGrantAllowed(r.Context(), e.PrincipalID, time.Now()); {
 	case errors.Is(err, auth.ErrPersonalGrantRefused):
-		oauthError(w, e.RedirectURI, state, "access_denied", "no team is available for this account")
+		oauthError(w, e.RedirectURI, state, "access_denied", h.glovoNotApprovedDescription())
 		return "team_denied", false
 	case err != nil:
 		slog.Warn("oauth: personal glovo access unavailable at consent decision", "error", err)
