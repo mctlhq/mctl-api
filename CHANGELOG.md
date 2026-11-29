@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.184.0](https://github.com/mctlhq/mctl-api/compare/4.183.1...4.184.0) (2026-11-29)
+
+
+### Features
+
+* **oauth:** enforce Google-only sign-in on the Glovo resources ([1a96348](https://github.com/mctlhq/mctl-api/commit/1a96348cb0f52429ba7e2111485a9ebdca7069a9))
+* **oauth:** enforce Google-only sign-in on the Glovo resources ([a550584](https://github.com/mctlhq/mctl-api/commit/a55058435f61d55dd67ea4dfe65c05effbd7f945))
+
 ## [4.183.1](https://github.com/mctlhq/mctl-api/compare/4.183.0...4.183.1) (2026-11-29)
 
 
