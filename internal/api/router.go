@@ -164,7 +164,8 @@ type Options struct {
 	OAuthUpstream OAuthUpstreamMode
 	// GlovoGoogleOnly is the Google-only guard on the Glovo resources
 	// (GLOVO_GOOGLE_ONLY_MODE, oauth_glovo_google_only.go). The zero value
-	// is off; shadow logs what the guard would decide and refuses nothing.
+	// is off; shadow logs what the guard would decide and refuses nothing;
+	// enforce admits only a Google customer sign-in on those resources.
 	GlovoGoogleOnly GlovoGoogleOnlyMode
 	// OAuthZitadel configures the ZITADEL upstream; nil keeps it off.
 	OAuthZitadel *OAuthZitadelOptions

@@ -24,25 +24,61 @@ For this resource only:
   Only the Glovo service accepts it, by checking the signature against the
   JWKS and requiring the exact `aud` and `auth_time`.
 
-## Google-only guard: shadow mode
+## Google-only guard
 
 Design: Glovo self-service onboarding, section 5.1 and decision D5. The rule
-being prepared is that a code for the Glovo MCP resource
+is that a code for the Glovo MCP resource
 (`GLOVO_MCP_RESOURCE`) or the Glovo link resource (`GLOVO_LINK_RESOURCE`) is
 issued only to a customers-organization identity proven through Google. An
 access token has no provider claim, so the Glovo service cannot check this;
 the sign-in callback can.
 
-This version only observes. `GLOVO_GOOGLE_ONLY_MODE` has these values:
+`GLOVO_GOOGLE_ONLY_MODE` has these values:
 
 | Value | Behaviour |
 |---|---|
 | `off` (default, also empty) | Nothing is evaluated, logged or counted. |
 | `shadow` | Every sign-in on one of the two Glovo resources is evaluated and logged. Nothing is refused: the response, the redirect and the code are the ones `off` gives. |
-| `enforce` | Not implemented. The boot is refused, like any unknown value, so a refusal that has no tests cannot be switched on. |
+| `enforce` | Only a Google customer sign-in completes on the two Glovo resources (see below). |
 
 The owner switches the mode (a value in mctl-gitops). Resources other than
 the two Glovo ones are never evaluated in any mode.
+
+### Enforce
+
+- `/oauth/authorize` for a Glovo resource draws no chooser and starts the
+  customers Google sign-in. The choice is made from `resource`; `upstream=`
+  is not read.
+- The ZITADEL callback refuses a GitHub customer, a staff or partner account
+  (a password sign-in is one) and a provider it cannot determine. The legacy
+  GitHub callback refuses any Glovo authorization, which can only be one
+  started before the switch.
+- The refusal is `access_denied` on the client's redirect URI, with an
+  `error_description` telling the person to sign in with Google. It happens
+  before a principal is resolved, so nothing is created. It is logged as
+  `oauth: glovo google-only refused`, counted in
+  `oauth_glovo_google_only_refused_total{resource,provider}` and shows as
+  `oauth_upstream_signins_total{result="google_required"}`. No shadow line is
+  written in this mode.
+- Startup is refused unless `OAUTH_UPSTREAM` is `zitadel` or `both`,
+  `TENANT_AUTHZ_MODE` is `principal` and the customers Google sign-in is
+  configured.
+
+Not covered: the token endpoint. A token, an authorization code and a refresh
+session do not record the provider of the sign-in, so what existed when the
+mode was switched on stays valid:
+
+- a consent page already shown (5 minutes) and a code already issued (10
+  minutes);
+- a Glovo MCP refresh session, which keeps rotating until its team or
+  personal grant ends (at most the refresh token lifetime, 30 days by
+  default, not extended by rotation), and the access tokens it mints.
+
+To cut a session signed in another way sooner, revoke it: a token revocation
+request (`/oauth/revoke`) for its refresh token, or, for a personal grant,
+withdrawing the `glovo:c2` consent, which ends it at the next refresh. An
+access token already minted lives until it expires. The link resource has no
+refresh token.
 
 ### Reading the shadow log
 
@@ -85,7 +121,3 @@ How the provider is determined, and its limits:
   reaches the guard and writes no line.
 - A person who abandons the consent page still has a line: it is written at
   sign-in, not when the code is issued.
-
-Before the mode can become enforcing, a later change has to implement the
-refusal with its own tests and start the Google sign-in directly for these
-resources instead of showing the chooser.

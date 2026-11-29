@@ -48,14 +48,13 @@ func TestParseGlovoGoogleOnlyMode(t *testing.T) {
 	for _, tc := range []struct {
 		in   string
 		want GlovoGoogleOnlyMode
-	}{{"", GlovoGoogleOnlyOff}, {"off", GlovoGoogleOnlyOff}, {"shadow", GlovoGoogleOnlyShadow}} {
+	}{{"", GlovoGoogleOnlyOff}, {"off", GlovoGoogleOnlyOff}, {"shadow", GlovoGoogleOnlyShadow}, {"enforce", GlovoGoogleOnlyEnforce}} {
 		if got, err := ParseGlovoGoogleOnlyMode(tc.in); err != nil || got != tc.want {
 			t.Errorf("ParseGlovoGoogleOnlyMode(%q) = %q, %v; want %q", tc.in, got, err, tc.want)
 		}
 	}
-	// enforce is reserved and not implemented: it must stop the boot, and
-	// so must every spelling that could be mistaken for a mode.
-	for _, in := range []string{"enforce", "Enforce", "ENFORCE", "SHADOW", "Shadow", "on", "true", "1", "shadow ", "shadow,enforce", "audit"} {
+	// Every other spelling that could be mistaken for a mode stops the boot.
+	for _, in := range []string{"Enforce", "ENFORCE", "SHADOW", "Shadow", "on", "true", "1", "shadow ", "shadow,enforce", "audit"} {
 		got, err := ParseGlovoGoogleOnlyMode(in)
 		if err == nil || !strings.Contains(err.Error(), "GLOVO_GOOGLE_ONLY_MODE") {
 			t.Errorf("ParseGlovoGoogleOnlyMode(%q) = %q, %v; want an error naming GLOVO_GOOGLE_ONLY_MODE", in, got, err)
@@ -63,9 +62,6 @@ func TestParseGlovoGoogleOnlyMode(t *testing.T) {
 		if got != "" {
 			t.Errorf("ParseGlovoGoogleOnlyMode(%q) returned mode %q beside its error", in, got)
 		}
-	}
-	if _, err := ParseGlovoGoogleOnlyMode("enforce"); err == nil || !strings.Contains(err.Error(), "not implemented") {
-		t.Errorf("enforce: %v, want an error saying it is not implemented", err)
 	}
 }
 

@@ -1911,9 +1911,9 @@ type config struct {
 	// takes its issuer from the MCTL_OIDC_PROVIDERS entry OAuthZitadelProvider
 	// names, the one the link flow writes identities for.
 	OAuthUpstreamRaw string
-	// GlovoGoogleOnlyRaw is GLOVO_GOOGLE_ONLY_MODE as read (off, shadow;
-	// empty is off), parsed by validate. "enforce" is refused: the refusing
-	// mode is not implemented.
+	// GlovoGoogleOnlyRaw is GLOVO_GOOGLE_ONLY_MODE as read (off, shadow,
+	// enforce; empty is off), parsed by validate. enforce also needs the
+	// Google customer sign-in to be configured.
 	GlovoGoogleOnlyRaw       string
 	OAuthZitadelClientID     string
 	OAuthZitadelClientSecret string
@@ -2441,7 +2441,7 @@ func (c config) validate() error {
 	if _, err := mctlmcp.ParseAgentReceiptMaxAge(c.AgentReceiptMaxAgeRaw); err != nil {
 		return err
 	}
-	if _, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw); err != nil {
+	if err := c.validateGlovoGoogleOnly(mode); err != nil {
 		return err
 	}
 	if _, err := parseLegacyApprover(c.LegacyApproverRaw); err != nil {
@@ -2639,9 +2639,34 @@ func (c config) oauthUpstreamMode() mctlapi.OAuthUpstreamMode {
 	return m
 }
 
+// validateGlovoGoogleOnly refuses an unknown GLOVO_GOOGLE_ONLY_MODE, and an
+// enforce under which nobody could sign in to Glovo: it needs the ZITADEL
+// upstream, principal mode (the only mode customers sign in under) and the
+// customers Google IdP.
+func (c config) validateGlovoGoogleOnly(tenantMode mctlapi.TenantAuthzMode) error {
+	m, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw)
+	if err != nil || m != mctlapi.GlovoGoogleOnlyEnforce {
+		return err
+	}
+	var missing []string
+	if c.oauthUpstreamMode() == mctlapi.OAuthUpstreamGitHub {
+		missing = append(missing, "OAUTH_UPSTREAM=zitadel or both")
+	}
+	if tenantMode != mctlapi.TenantAuthzPrincipal {
+		missing = append(missing, "TENANT_AUTHZ_MODE=principal")
+	}
+	if entry, err := c.oauthZitadelProvider(); err != nil || c.customersGoogleIdPID(entry) == "" {
+		missing = append(missing, "the customers Google sign-in (customers_org_id on the OAUTH_ZITADEL_PROVIDER entry of MCTL_OIDC_PROVIDERS, and ZITADEL_HOOK_GOOGLE_IDP_ID of that organization)")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("GLOVO_GOOGLE_ONLY_MODE=enforce needs %s", strings.Join(missing, "; "))
+	}
+	return nil
+}
+
 // glovoGoogleOnlyMode is the parsed GLOVO_GOOGLE_ONLY_MODE. validate has
-// already refused "enforce" and any unknown value, so the fallback is never
-// taken in main; it is off, the mode that does nothing.
+// already refused any unknown value, so the fallback is never taken in main;
+// it is off, the mode that does nothing.
 func (c config) glovoGoogleOnlyMode() mctlapi.GlovoGoogleOnlyMode {
 	m, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw)
 	if err != nil {
