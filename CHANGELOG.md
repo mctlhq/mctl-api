@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.184.2](https://github.com/mctlhq/mctl-api/compare/4.184.1...4.184.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **glovo:** confirm before withdrawing an access request ([dd5cf7c](https://github.com/mctlhq/mctl-api/commit/dd5cf7caa0e88c63743ed9b6526382d82dd54024))
+* **glovo:** confirm before withdrawing an access request ([a4fe513](https://github.com/mctlhq/mctl-api/commit/a4fe51335bba2fbf02e21e3cb19927630a45e7f0))
+
 ## [4.184.1](https://github.com/mctlhq/mctl-api/compare/4.184.0...4.184.1) (2026-11-29)
 
 
