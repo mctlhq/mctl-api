@@ -435,8 +435,12 @@ func (p *glovoAccessSelf) resolve(ctx context.Context, id auth.Identity) (string
 
 // glovoAccessSelfState is the person's own consent and access, as read.
 type glovoAccessSelfState struct {
-	consent bool
-	access  glovoAccessView
+	// consent is an active consent to the current text. outdated is an
+	// active consent to another one: it grants nothing and has to be
+	// recorded again. At most one of the two is set.
+	consent  bool
+	outdated bool
+	access   glovoAccessView
 }
 
 func (s glovoAccessSelfState) pendingNow(now time.Time) bool {
@@ -454,10 +458,11 @@ func (s glovoAccessSelfState) allows(action string, now time.Time) bool {
 	case glovoAccessSelfActionConsent:
 		return !s.consent
 	case glovoAccessSelfActionWithdrawConsent:
-		return s.consent
+		// A consent to an earlier text is still the person's to withdraw.
+		return s.consent || s.outdated
 	case glovoAccessSelfActionRequest:
-		// A request needs the consent first: the owner is asked to approve
-		// someone who has already agreed to the text.
+		// A request needs the consent to the current text first: the owner
+		// is asked to approve someone who has already agreed to it.
 		return s.consent && !s.pendingNow(now) && !s.approved()
 	case glovoAccessSelfActionWithdrawRequest:
 		return s.pendingNow(now)
@@ -477,8 +482,10 @@ func (h *Handlers) readGlovoAccessSelfState(ctx context.Context, pid string) (gl
 		return st, fmt.Errorf("consent read: %w", err)
 	case !activeConsentOf(rec, pid):
 		return st, errors.New("consent read: the store answered with a record that is not an active consent of this principal")
-	default:
+	case rec.Version == glovoconsent.Version:
 		st.consent = true
+	default:
+		st.outdated = true
 	}
 	a, err := g.Access.GetAccess(ctx, pid)
 	if err != nil {
@@ -493,8 +500,11 @@ func (h *Handlers) readGlovoAccessSelfState(ctx context.Context, pid string) (gl
 
 func (s glovoAccessSelfState) lines(pid string, now time.Time) []string {
 	consent := "not recorded"
-	if s.consent {
+	switch {
+	case s.consent:
 		consent = "recorded"
+	case s.outdated:
+		consent = "needs renewal, your recorded consent is to an earlier text"
 	}
 	access := s.access.Status
 	switch {
@@ -513,12 +523,18 @@ func (s glovoAccessSelfState) lines(pid string, now time.Time) []string {
 	switch {
 	case s.approved() && s.consent:
 		out = append(out, "You have access. Link your Glovo account at "+glovoAccessSelfLinkURL)
+	case s.approved() && s.outdated:
+		out = append(out, "Your access is still approved, but the consent text changed. Read it at "+glovoAccessSelfLinkURL+" and record your consent again.")
 	case s.approved():
 		out = append(out, "Your access is approved, but linking also needs your consent.")
+	case s.pendingNow(now) && s.outdated:
+		out = append(out, "Your request is waiting for the owner's decision. The consent text changed: read it at "+glovoAccessSelfLinkURL+" and record your consent again.")
 	case s.pendingNow(now):
 		out = append(out, "Your request is waiting for the owner's decision. Come back later to see it.")
 	case s.consent:
 		out = append(out, "Request access to continue.")
+	case s.outdated:
+		out = append(out, "The consent text changed. Read it at "+glovoAccessSelfLinkURL+" and record your consent again to continue.")
 	default:
 		out = append(out, "Read the consent text at "+glovoAccessSelfLinkURL+" and record your consent to continue.")
 	}
@@ -761,6 +777,9 @@ func (h *Handlers) actGlovoAccessSelf(w http.ResponseWriter, r *http.Request, p 
 			glovoConsentEvents.WithLabelValues("access_request", "consent_required").Inc()
 			h.auditGlovoAccessSelf(r, pid, op, "refused", nil, gcCodeConsentRequired)
 			notice = "Record your consent first; no request was opened."
+			if st.outdated {
+				notice = "Record your consent to the current text first; no request was opened."
+			}
 		}
 		return glovoAccessSelfResult{status: http.StatusConflict, notice: notice}
 	}
@@ -790,7 +809,13 @@ func (h *Handlers) actGlovoAccessSelf(w http.ResponseWriter, r *http.Request, p 
 		}
 		glovoConsentEvents.WithLabelValues("human_record", outcome).Inc()
 		h.auditGlovoAccessSelf(r, pid, op, outcome, &rec, "")
-		return glovoAccessSelfResult{status: http.StatusOK, notice: "Your consent is recorded."}
+		notice := "Your consent is recorded."
+		if st.outdated {
+			// A personal grant lives on the consent it was made under, so
+			// the new record ends the connection made under the old one.
+			notice += " If your assistant was connected before, connect the Glovo connector in it again."
+		}
+		return glovoAccessSelfResult{status: http.StatusOK, notice: notice}
 
 	case glovoAccessSelfActionWithdrawConsent:
 		const op = "glovo.link_consent.revoke"

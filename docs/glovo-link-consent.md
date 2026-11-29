@@ -14,7 +14,7 @@ repository's migration convention):
 |---|---|
 | `consent_id` | `gcn_` + 32 hex characters |
 | `principal_id` | the `prn_` principal (CHECKed) |
-| `consent_version` | the consent text version; always `c2-link-v2` today |
+| `consent_version` | the consent text version; `c2-link-v3` for a new record; older rows keep theirs |
 | `recorded_at`, `recorded_by` | when, and the caller's principal string |
 | `revoked_at`, `revoked_by`, `revoke_reason` | `withdrawn` by the human, or `superseded` by a consent to a newer version |
 
@@ -25,6 +25,19 @@ The version is a constant in `internal/glovoconsent` and must equal
 mctl-glovo's `linkflow.ConsentVersion`. Changing the text there means a new
 version here, in the same release pair: until both match, mctl-glovo refuses
 to issue a link code.
+
+An active consent to an older version stays on record (the bearer read answers
+`active` with that version) but is a consent to nothing current:
+
+- it grants no `glovo:c2`, so no code exchange and no tool call passes, and the
+  next refresh of a personal OAuth grant destroys the grant and its token
+  family;
+- recording the consent again supersedes the old row, keeps its slot and does
+  not touch the access row, so an approved access stays approved;
+- the new record is later than any personal grant made before it, so such a
+  grant never revives: the person connects the MCP client again;
+- the access page shows `needs renewal` and offers to record the consent or to
+  withdraw it, and opens no access request until it is recorded.
 
 ## Routes
 
@@ -137,15 +150,15 @@ from nothing else: no path, form field or query parameter names a principal.
 It is resolved again on every action, so a principal disabled, conflicted or
 re-keyed after the sign-in acts on nothing.
 
-**What it shows.** Consent recorded or not, and access as `not requested`,
-pending with its expiry, `approved`, `rejected` or `revoked`. A request the
+**What it shows.** Consent recorded, not recorded, or needing renewal (it is to
+an earlier text version), and access as `not requested`, pending with its expiry, `approved`, `rejected` or `revoked`. A request the
 person withdrew reads as `not requested`, as on the bearer route. A read that
 fails is a 503 and never a page saying "not recorded" or "not requested". The
 page offers only the actions that apply, and a hand-made form is held to the
-same rule: `request` needs an active consent and no pending or approved
-access. The bearer `PUT /api/v1/glovo/access-request` does not check consent;
-the page is stricter so the owner is asked about someone who has already
-agreed to the text.
+same rule: `request` needs an active consent to the current version and no
+pending or approved access. The bearer `PUT /api/v1/glovo/access-request`
+does not check consent; the page is stricter so the owner is asked about
+someone who has already agreed to the text.
 
 **How long.** There is no session. The sign-in yields a one-time challenge
 and CSRF token bound to the `__Host-mctl_glovo_access_self` cookie, held in
