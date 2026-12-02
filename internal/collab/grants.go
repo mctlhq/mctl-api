@@ -132,6 +132,9 @@ func (s *Store) RequestGrant(ctx context.Context, projectID, actor, grantee, ope
 			(id, project_id, grantee_principal, operation, state, expires_at, granted_by, idempotency_key, created_at)
 			VALUES ($1, $2, $3, $4, 'pending_owner', $5, $6, $7, $8)`,
 			id, projectID, grantee, operation, expiresAt, actor, key, now); err != nil {
+			if uniqueViolationOn(err, "idempotency_key") {
+				return ErrIdempotencyConflict
+			}
 			if isUniqueViolation(err) {
 				return ErrGrantExists
 			}

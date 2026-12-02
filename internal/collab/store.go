@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -168,6 +169,16 @@ func (s *Store) appendEvent(ctx context.Context, tx pgx.Tx, p *Project, kind, ac
 func isUniqueViolation(err error) bool {
 	var pe *pgconn.PgError
 	return errors.As(err, &pe) && pe.Code == "23505"
+}
+
+// uniqueViolationOn reports a unique violation raised by a constraint whose
+// name contains frag. The (actor, idempotency_key) constraints are global per
+// actor while the project lock is per project, so two projects of one owner can
+// race to the same key; the loser must see an idempotency conflict, not the
+// error of an unrelated constraint.
+func uniqueViolationOn(err error, frag string) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) && pe.Code == "23505" && strings.Contains(pe.ConstraintName, frag)
 }
 
 func validPrincipal(p string) bool { return prnRe.MatchString(p) }
