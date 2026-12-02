@@ -707,7 +707,7 @@ func TestPGConcurrentRaces(t *testing.T) {
 	}
 	var members int
 	_ = e.s.pool.QueryRow(ctx, `SELECT count(*) FROM collab_memberships WHERE project_id = $1`, p.ID).Scan(&members)
-	if int32(members) != accepted.Load() {
+	if members != int(accepted.Load()) {
 		t.Fatalf("members=%d accepted=%d", members, accepted.Load())
 	}
 
