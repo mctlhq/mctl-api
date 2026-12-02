@@ -180,6 +180,8 @@ type User struct {
 	supportAudience bool
 	// glovoAudience records that it is exactly the Glovo resource.
 	glovoAudience bool
+	// connectAudience records that it is exactly the Connect resource.
+	connectAudience bool
 	// teamGrantID and selectedTenant are the signed tgr and stn claims of a
 	// Glovo-audience token; empty for every other credential.
 	teamGrantID    string
@@ -1128,7 +1130,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 			// writeErr writes a 401 with WWW-Authenticate header when OAuth is configured.
 			writeErr := func(msg string) {
 				if oauth != nil {
-					writeUnauthorizedOAuth(w, msg, oauth.BaseURL, r.URL.Path)
+					writeUnauthorizedOAuth(w, msg, oauth.BaseURL, r.URL.Path, resourceMetadataURLFromContext(r.Context()))
 				} else {
 					writeUnauthorized(w, msg)
 				}
@@ -1442,6 +1444,7 @@ func userFromVerified(v *Verified) *User {
 		u.tokenPID = v.Claims.TokenPID
 		u.tokenAudience, u.supportAudience = v.Claims.TokenAudience, v.Claims.SupportAudience
 		u.glovoAudience = v.Claims.GlovoAudience
+		u.connectAudience = v.Claims.ConnectAudience
 		if u.glovoAudience {
 			u.teamGrantID, u.selectedTenant = v.Claims.TeamGrant, v.Claims.SelectedTenant
 			u.personalGrant = v.Claims.PersonalGrant
@@ -1453,7 +1456,7 @@ func userFromVerified(v *Verified) *User {
 		// minted for this principal. No groups: principal mode decides them.
 		u := &User{ID: v.Identity.Display, principalID: v.Identity.Subject, tokenPrincipal: true,
 			tokenAudience: v.Claims.TokenAudience, supportAudience: v.Claims.SupportAudience,
-			glovoAudience: v.Claims.GlovoAudience, oauthClientID: v.Claims.OAuthClientID}
+			glovoAudience: v.Claims.GlovoAudience, connectAudience: v.Claims.ConnectAudience, oauthClientID: v.Claims.OAuthClientID}
 		if v.Claims.GlovoAudience {
 			u.teamGrantID, u.selectedTenant = v.Claims.TeamGrant, v.Claims.SelectedTenant
 			u.personalGrant = v.Claims.PersonalGrant
@@ -1566,12 +1569,17 @@ func writeUnauthorized(w http.ResponseWriter, msg string) {
 // — the /mcp-suffixed form for the MCP endpoint itself, the root form for
 // every other protected API route, matching how both are registered in
 // router.go.
-func writeUnauthorizedOAuth(w http.ResponseWriter, msg, baseURL, path string) {
+func writeUnauthorizedOAuth(w http.ResponseWriter, msg, baseURL, path, override string) {
 	metadataURL := baseURL + "/.well-known/oauth-protected-resource"
 	if path == "/mcp" {
 		metadataURL = baseURL + "/.well-known/oauth-protected-resource/mcp"
 	}
-	w.Header().Set("WWW-Authenticate", `Bearer realm="`+baseURL+`", resource_metadata="`+metadataURL+`"`)
+	if override != "" {
+		// A resource served on another host (Connect) names its own document.
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+override+`"`)
+	} else {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+baseURL+`", resource_metadata="`+metadataURL+`"`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
@@ -1604,6 +1612,11 @@ func (u *User) IsSupportAudience() bool { return u != nil && u.supportAudience }
 // IsGlovoAudience reports whether the caller holds an access token whose aud
 // is exactly the Glovo resource.
 func (u *User) IsGlovoAudience() bool { return u != nil && u.glovoAudience }
+
+// IsConnectAudience reports whether the caller holds an access token whose aud
+// is exactly the Connect resource. Read-only; no other caller kind reports
+// true.
+func (u *User) IsConnectAudience() bool { return u != nil && u.connectAudience }
 
 // TeamGrant returns the team grant id and selected tenant a Glovo-audience
 // token was minted under. ok is false for every other caller and for a Glovo

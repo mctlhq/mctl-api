@@ -331,6 +331,10 @@ type Options struct {
 	// GlovoBasket is the dark, host-routed Glovo basket MCP (mctl-api#1006);
 	// nil, or any field unset, mounts nothing.
 	GlovoBasket *GlovoBasketRoutes
+	// Connect is the Agent Connect surface on the reserved host
+	// connect.mctl.ai (mctl-api#1236); nil means not ready, and the host
+	// answers 503 connect_unavailable.
+	Connect *ConnectRoutes
 	// IssueWorkItemTenant is the tenant whose work item a submitted
 	// issue-investigator run is recorded on when the caller names none. ""
 	// means DefaultIssueWorkItemTenant.
@@ -733,6 +737,7 @@ func NewRouter(opts Options) http.Handler {
 		// support-audience token reaches only the routes mctl-support
 		// relays. Both gates run first, so no other gate sees it on a route it may not
 		// reach; this group also mounts /mcp.
+		r.Use(h.connectAudienceGate)
 		r.Use(h.glovoAudienceGate)
 		r.Use(h.supportAudienceGate)
 		// The Glovo join facade reaches only the join prefix, and nothing else
@@ -1480,10 +1485,13 @@ func NewRouter(opts Options) http.Handler {
 		}
 	})
 
+	var routed http.Handler = r
 	if opts.GlovoBasket.complete() {
-		return h.withGlovoBasketHost(r)
+		routed = h.withGlovoBasketHost(r)
 	}
-	return r
+	// Outermost, so the reserved Connect host reaches neither the main router
+	// nor the Glovo basket router.
+	return &connectHostRouter{chiRoutes: r, serve: h.withConnectHost(routed)}
 }
 
 // requestTimeout is middleware.Timeout(def) for every route except POST /mcp,

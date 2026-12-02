@@ -1,0 +1,90 @@
+// Copyright 2026 MCTL Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package mcp
+
+import (
+	"context"
+	"errors"
+	"net/http"
+
+	mcplib "github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+
+	"github.com/mctlhq/mctl-api/internal/auth"
+)
+
+// errConnectAudience is the refusal of a Connect-registry call whose caller
+// does not hold a Connect-audience token.
+var errConnectAudience = errors.New("collab_audience_refused: this token's audience is not the Connect resource")
+
+// connectAudienceMiddleware checks the Connect audience again inside the
+// Connect registry, so a registry reached without the HTTP gate still refuses
+// another audience.
+func connectAudienceMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		if u := auth.UserFromContext(ctx); u == nil || !u.IsConnectAudience() {
+			return nil, errConnectAudience
+		}
+		return next(ctx, req)
+	}
+}
+
+// NewConnectMCPServer creates the isolated Agent Connect registry
+// (mctl-api#1236). It registers no production tool yet and never a tool of
+// the main registry; it does not replace the main registry's server handle.
+func (s *Server) NewConnectMCPServer() *server.MCPServer {
+	srv := server.NewMCPServer(
+		"mctl-connect",
+		"0.1.0",
+		server.WithToolCapabilities(true),
+		// The audience check is outermost, so a refused call runs nothing.
+		server.WithToolHandlerMiddleware(connectAudienceMiddleware),
+		server.WithToolHandlerMiddleware(s.tracingMiddleware),
+		server.WithToolHandlerMiddleware(recoverToolPanic),
+	)
+	if s.connectExtraTools != nil {
+		srv.AddTools(s.connectExtraTools()...)
+	}
+	return srv
+}
+
+// NewConnectStreamableHTTPHandler serves the Connect registry over the
+// stateless Streamable HTTP transport, with the same context function as the
+// main handler.
+func (s *Server) NewConnectStreamableHTTPHandler() http.Handler {
+	return server.NewStreamableHTTPServer(
+		s.NewConnectMCPServer(),
+		server.WithStateLess(true),
+		// The host wrapper in front (api.withConnectHost) already accepts only
+		// the reserved Connect host, so the transport's loopback Host check,
+		// which would reject it on a loopback connection, adds nothing.
+		server.WithDisableLocalhostProtection(true),
+		server.WithHTTPContextFunc(func(ctx context.Context, r *http.Request) context.Context {
+			return r.Context()
+		}),
+	)
+}
+
+// connectRequest calls the REST API of this process on behalf of the caller,
+// with Host set to the Connect host so the Connect router answers. The target
+// is the fixed loopback apiURL; no public DNS is resolved.
+func (s *Server) connectRequest(ctx context.Context, method, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, s.apiURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Host = auth.ConnectHost
+	return s.doRequest(req, s.effectiveToken(ctx))
+}

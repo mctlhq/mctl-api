@@ -46,7 +46,11 @@ type Server struct {
 	publicURL  string // caller-facing base URL shown to users; never loopback
 	apiToken   string
 	httpClient *http.Client
-	mcpServer  *server.MCPServer
+	// connectExtraTools is a test hook: tools the isolated Connect registry
+	// registers besides its production set (none in M1b). Never set in
+	// production.
+	connectExtraTools func() []server.ServerTool
+	mcpServer         *server.MCPServer
 
 	// ownerChecker answers the tools/list filter for owner-only tools. Unset
 	// (stdio) means no filtering; see ownerOnlyToolFilter.
