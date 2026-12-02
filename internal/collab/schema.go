@@ -1,0 +1,103 @@
+// Copyright 2026 MCTL Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package collab
+
+import (
+	"context"
+	"fmt"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS collab_projects (
+  id TEXT PRIMARY KEY,
+  owner_principal TEXT NOT NULL,
+  owner_tenant TEXT NOT NULL,
+  title TEXT NOT NULL CHECK (char_length(title) BETWEEN 1 AND 200),
+  authority_revision BIGINT NOT NULL DEFAULT 1 CHECK (authority_revision >= 1),
+  created_at TIMESTAMPTZ NOT NULL,
+  archived_at TIMESTAMPTZ);
+CREATE INDEX IF NOT EXISTS collab_projects_owner ON collab_projects (owner_principal) WHERE archived_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS collab_invitations (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES collab_projects(id),
+  inviter_principal TEXT NOT NULL,
+  recipient_principal TEXT NOT NULL CHECK (recipient_principal <> inviter_principal),
+  state TEXT NOT NULL CHECK (state IN ('pending_owner','pending_recipient','accepted','declined','revoked')),
+  expires_at TIMESTAMPTZ NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL,
+  decided_at TIMESTAMPTZ, accepted_at TIMESTAMPTZ,
+  idempotency_key TEXT NOT NULL,
+  UNIQUE (inviter_principal, idempotency_key));
+CREATE INDEX IF NOT EXISTS collab_invitations_project_pending ON collab_invitations (project_id)
+  WHERE state IN ('pending_owner','pending_recipient');
+
+CREATE TABLE IF NOT EXISTS collab_memberships (
+  project_id TEXT NOT NULL REFERENCES collab_projects(id),
+  principal_id TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('active','removed')),
+  invitation_id TEXT NOT NULL REFERENCES collab_invitations(id),
+  created_at TIMESTAMPTZ NOT NULL, removed_at TIMESTAMPTZ,
+  PRIMARY KEY (project_id, principal_id));
+
+CREATE TABLE IF NOT EXISTS collab_grants (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES collab_projects(id),
+  grantee_principal TEXT NOT NULL,
+  operation TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending_owner','active','revoked')),
+  expires_at TIMESTAMPTZ NOT NULL,
+  granted_by TEXT NOT NULL,
+  activated_revision BIGINT,
+  idempotency_key TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL, activated_at TIMESTAMPTZ, revoked_at TIMESTAMPTZ,
+  UNIQUE (granted_by, idempotency_key));
+CREATE UNIQUE INDEX IF NOT EXISTS collab_grants_one_live ON collab_grants (project_id, grantee_principal, operation)
+  WHERE state IN ('pending_owner','active');
+
+CREATE TABLE IF NOT EXISTS collab_events (
+  project_id TEXT NOT NULL REFERENCES collab_projects(id),
+  seq BIGINT NOT NULL,
+  kind TEXT NOT NULL,
+  actor_principal TEXT NOT NULL,
+  owner_principal TEXT NOT NULL,
+  recipient_principal TEXT,
+  revision_after BIGINT NOT NULL,
+  detail JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (project_id, seq));
+`
+
+// ensureSchema creates the tables in one transaction under a schema advisory
+// lock so replicas starting together do not race the DDL.
+func ensureSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("collab: begin schema: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('collab-schema'))`); err != nil {
+		return fmt.Errorf("collab: schema lock: %w", err)
+	}
+	if _, err := tx.Exec(ctx, schema); err != nil {
+		return fmt.Errorf("collab: create schema: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("collab: commit schema: %w", err)
+	}
+	return nil
+}
