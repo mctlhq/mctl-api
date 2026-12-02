@@ -584,9 +584,9 @@ func TestPGGrantsAndAccess(t *testing.T) {
 	// Fence: revoke raises the revision and denies.
 	g3 := e.grant(p, b)
 	rev0 = e.revision(p.ID)
-	_, rev, err := e.s.RevokeGrant(ctx, g3.ID, b, false)
+	_, _, err = e.s.RevokeGrant(ctx, g3.ID, b, false)
 	wantErr(t, err, ErrNotOwner)
-	_, rev, err = e.s.RevokeGrant(ctx, g3.ID, e.owner, false)
+	_, rev, err := e.s.RevokeGrant(ctx, g3.ID, e.owner, false)
 	if err != nil || rev != rev0+1 {
 		t.Fatalf("revoke: %d %v", rev, err)
 	}

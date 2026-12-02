@@ -62,7 +62,7 @@ func NewStore(ctx context.Context, connStr string, opts ...Option) (*Store, erro
 		pgshared.Release(pool)
 		return nil, err
 	}
-	s := &Store{pool: pool, clock: func() time.Time { return time.Now() }, timeout: defaultTimeout}
+	s := &Store{pool: pool, clock: time.Now, timeout: defaultTimeout}
 	for _, o := range opts {
 		o(s)
 	}

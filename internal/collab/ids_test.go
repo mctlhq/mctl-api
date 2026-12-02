@@ -46,7 +46,7 @@ func TestULIDOrdering(t *testing.T) {
 	base := time.Now()
 	a, _ := newULID(base)
 	b, _ := newULID(base.Add(5 * time.Millisecond))
-	if !(a < b) {
+	if a >= b {
 		t.Fatalf("ULIDs not ordered by time: %s %s", a, b)
 	}
 }
