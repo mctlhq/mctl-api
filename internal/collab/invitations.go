@@ -114,6 +114,9 @@ func (s *Store) RequestInvitation(ctx context.Context, projectID, inviter, recip
 			(id, project_id, inviter_principal, recipient_principal, state, expires_at, created_at, idempotency_key)
 			VALUES ($1, $2, $3, $4, 'pending_owner', $5, $6, $7)`,
 			id, projectID, inviter, recipient, expiresAt, now, key); err != nil {
+			if uniqueViolationOn(err, "idempotency_key") {
+				return ErrIdempotencyConflict
+			}
 			return fmt.Errorf("collab: insert invitation: %w", err)
 		}
 		out = Invitation{ID: id, ProjectID: projectID, InviterPrincipal: inviter, RecipientPrincipal: recipient,
@@ -149,6 +152,23 @@ func (s *Store) refuseInvitation(ctx context.Context, tx pgx.Tx, id string, want
 	return ErrStateConflict
 }
 
+// archivedRefusal answers a signature against an archived project. Only the
+// bound signer learns the project is archived; anyone else gets the same
+// ErrWrongSigner as for a live project.
+func (s *Store) archivedRefusal(ctx context.Context, tx pgx.Tx, id string, bound func(Invitation) string, signer string, now time.Time) error {
+	inv, err := s.scanInvitation(tx.QueryRow(ctx, `SELECT `+invCols+` FROM collab_invitations WHERE id = $1`, id), now)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("collab: reread invitation: %w", err)
+	}
+	if bound(inv) != signer {
+		return ErrWrongSigner
+	}
+	return ErrArchived
+}
+
 func inviterOf(i Invitation) string   { return i.InviterPrincipal }
 func recipientOf(i Invitation) string { return i.RecipientPrincipal }
 
@@ -166,7 +186,7 @@ func (s *Store) ConfirmInvitation(ctx context.Context, id, signer string) (Invit
 	err = s.withProjectTx(ctx, pid, func(ctx context.Context, tx pgx.Tx, p *Project) error {
 		now := s.now()
 		if p.ArchivedAt != nil {
-			return ErrArchived
+			return s.archivedRefusal(ctx, tx, id, inviterOf, signer, now)
 		}
 		inv, err := s.scanInvitation(tx.QueryRow(ctx, `UPDATE collab_invitations SET state = 'pending_recipient'
 			WHERE id = $1 AND project_id = $2 AND state = 'pending_owner' AND inviter_principal = $3 AND expires_at > $4
@@ -200,7 +220,7 @@ func (s *Store) AcceptInvitation(ctx context.Context, id, signer string) (Invita
 	err = s.withProjectTx(ctx, pid, func(ctx context.Context, tx pgx.Tx, p *Project) error {
 		now := s.now()
 		if p.ArchivedAt != nil {
-			return ErrArchived
+			return s.archivedRefusal(ctx, tx, id, recipientOf, signer, now)
 		}
 		inv, err := s.scanInvitation(tx.QueryRow(ctx, `UPDATE collab_invitations
 			SET state = 'accepted', decided_at = $4, accepted_at = $4

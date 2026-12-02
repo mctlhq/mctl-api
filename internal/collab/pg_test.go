@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type testEnv struct {
@@ -803,4 +805,158 @@ func TestPGRemovedMemberCannotReinstateViaStaleInvitation(t *testing.T) {
 	// After removal the stale invitation is revoked and cannot reinstate b.
 	_, err = e.s.AcceptInvitation(ctx, ids[1], b)
 	wantErr(t, err, ErrStateConflict)
+}
+
+func TestUniqueViolationOnClassifiesByConstraint(t *testing.T) {
+	idem := &pgconn.PgError{Code: "23505", ConstraintName: "collab_grants_granted_by_idempotency_key_key"}
+	live := &pgconn.PgError{Code: "23505", ConstraintName: "collab_grants_one_live"}
+	other := &pgconn.PgError{Code: "23503", ConstraintName: "collab_grants_idempotency_key_fk"}
+	if !uniqueViolationOn(fmt.Errorf("wrapped: %w", idem), "idempotency_key") {
+		t.Fatal("idempotency constraint not recognised")
+	}
+	if uniqueViolationOn(live, "idempotency_key") {
+		t.Fatal("live-grant index must not read as an idempotency conflict")
+	}
+	if uniqueViolationOn(other, "idempotency_key") {
+		t.Fatal("a non-unique violation must not match")
+	}
+	if uniqueViolationOn(errors.New("plain"), "idempotency_key") {
+		t.Fatal("a plain error must not match")
+	}
+}
+
+// One owner, one key, two projects: the project lock is per project, so both
+// transactions can miss the pre-insert lookup. Exactly one wins and the loser
+// must read as an idempotency conflict, never as another error class.
+func TestPGCrossProjectIdempotencyRaceIsConflict(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p1 := e.project(e.owner)
+	p2 := e.project(e.owner)
+	exp := e.clock().Add(time.Hour)
+
+	race := func(a, b func() error) (error, error) {
+		start := make(chan struct{})
+		var ra, rb error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; ra = a() }()
+		go func() { defer wg.Done(); <-start; rb = b() }()
+		close(start)
+		wg.Wait()
+		return ra, rb
+	}
+	one := func(what string, ra, rb error) {
+		t.Helper()
+		switch {
+		case ra == nil && errors.Is(rb, ErrIdempotencyConflict):
+		case rb == nil && errors.Is(ra, ErrIdempotencyConflict):
+		default:
+			t.Fatalf("%s: want one success and one ErrIdempotencyConflict, got %v / %v", what, ra, rb)
+		}
+	}
+
+	// A principal who is an active member of both projects, for the grant race.
+	g := e.prn()
+	for _, p := range []Project{p1, p2} {
+		inv, err := e.s.RequestInvitation(ctx, p.ID, e.owner, g, exp, key())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.ConfirmInvitation(ctx, inv.ID, e.owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.AcceptInvitation(ctx, inv.ID, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for i := 0; i < 40; i++ {
+		k := key()
+		var w1, w2 Invitation
+		ra, rb := race(
+			func() error {
+				var err error
+				w1, err = e.s.RequestInvitation(ctx, p1.ID, e.owner, e.prn(), exp, k)
+				return err
+			},
+			func() error {
+				var err error
+				w2, err = e.s.RequestInvitation(ctx, p2.ID, e.owner, e.prn(), exp, k)
+				return err
+			},
+		)
+		one("invitation", ra, rb)
+		win := w1
+		if ra != nil {
+			win = w2
+		}
+		if _, _, err := e.s.RevokeInvitation(ctx, win.ID, e.owner); err != nil { // keep the pending cap clear
+			t.Fatal(err)
+		}
+
+		k = key()
+		var g1, g2 Grant
+		ra, rb = race(
+			func() error {
+				var err error
+				g1, err = e.s.RequestGrant(ctx, p1.ID, e.owner, g, OperationQuery, exp, k)
+				return err
+			},
+			func() error {
+				var err error
+				g2, err = e.s.RequestGrant(ctx, p2.ID, e.owner, g, OperationQuery, exp, k)
+				return err
+			},
+		)
+		one("grant", ra, rb)
+		gw := g1
+		if ra != nil {
+			gw = g2
+		}
+		if _, _, err := e.s.RevokeGrant(ctx, gw.ID, e.owner, false); err != nil { // free the live-grant slot
+			t.Fatal(err)
+		}
+	}
+}
+
+// An archived project must not tell a stranger that it is archived: only the
+// bound signer gets ErrArchived, everyone else the same ErrWrongSigner as a
+// live project would give.
+func TestPGArchivedInvitationRefusalDoesNotLeakToWrongSigner(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	b, stranger := e.prn(), e.prn()
+	exp := e.clock().Add(time.Hour)
+
+	// pending_owner: confirm path.
+	inv1, err := e.s.RequestInvitation(ctx, p.ID, e.owner, b, exp, key())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// pending_recipient: accept path.
+	inv2, err := e.s.RequestInvitation(ctx, p.ID, e.owner, e.prn(), exp, key())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.ConfirmInvitation(ctx, inv2.ID, e.owner); err != nil {
+		t.Fatal(err)
+	}
+	var recipient2 string
+	if err := e.s.pool.QueryRow(ctx, `SELECT recipient_principal FROM collab_invitations WHERE id = $1`, inv2.ID).Scan(&recipient2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.ArchiveProject(ctx, p.ID, e.owner); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = e.s.ConfirmInvitation(ctx, inv1.ID, stranger)
+	wantErr(t, err, ErrWrongSigner)
+	_, err = e.s.ConfirmInvitation(ctx, inv1.ID, e.owner)
+	wantErr(t, err, ErrArchived)
+	_, err = e.s.AcceptInvitation(ctx, inv2.ID, stranger)
+	wantErr(t, err, ErrWrongSigner)
+	_, err = e.s.AcceptInvitation(ctx, inv2.ID, recipient2)
+	wantErr(t, err, ErrArchived)
 }
