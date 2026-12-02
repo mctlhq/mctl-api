@@ -212,6 +212,16 @@ func (s *Store) AcceptInvitation(ctx context.Context, id, signer string) (Invita
 		if err != nil {
 			return fmt.Errorf("collab: accept invitation: %w", err)
 		}
+		// A second pending invitation must not overwrite a live membership;
+		// the transaction rolls back and the invitation stays pending.
+		var already bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM collab_memberships
+			WHERE project_id = $1 AND principal_id = $2 AND state = 'active')`, pid, signer).Scan(&already); err != nil {
+			return fmt.Errorf("collab: check membership: %w", err)
+		}
+		if already {
+			return ErrAlreadyMember
+		}
 		// The limit is checked after the CAS and, on refusal, the whole
 		// transaction rolls back, so the invitation stays pending_recipient.
 		var active int

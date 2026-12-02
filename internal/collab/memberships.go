@@ -46,6 +46,12 @@ func (s *Store) RemoveMember(ctx context.Context, projectID, member, actor strin
 			WHERE project_id = $1 AND grantee_principal = $2 AND state IN ('pending_owner','active')`, projectID, member, now); err != nil {
 			return fmt.Errorf("collab: revoke member grants: %w", err)
 		}
+		// A stale pending invitation must not let a removed member reinstate
+		// themselves without a new owner decision.
+		if _, err := tx.Exec(ctx, `UPDATE collab_invitations SET state = 'revoked', decided_at = $3
+			WHERE project_id = $1 AND recipient_principal = $2 AND state IN ('pending_owner','pending_recipient')`, projectID, member, now); err != nil {
+			return fmt.Errorf("collab: revoke member invitations: %w", err)
+		}
 		if err := bumpRevision(ctx, tx, p); err != nil {
 			return err
 		}

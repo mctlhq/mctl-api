@@ -188,12 +188,12 @@ func TestPGSchemaGuardAndIdempotentNewStore(t *testing.T) {
 		"collab_projects":    "archived_at,authority_revision,created_at,id,owner_principal,owner_tenant,title",
 		"collab_invitations": "accepted_at,created_at,decided_at,expires_at,id,idempotency_key,inviter_principal,project_id,recipient_principal,state",
 		"collab_memberships": "created_at,invitation_id,principal_id,project_id,removed_at,state",
-		"collab_grants":      "activated_at,activated_revision,created_at,expires_at,grantee_principal,granted_by,id,idempotency_key,operation,project_id,revoked_at,state",
+		"collab_grants":      "activated_at,activated_revision,created_at,expires_at,granted_by,grantee_principal,id,idempotency_key,operation,project_id,revoked_at,state",
 		"collab_events":      "actor_principal,created_at,detail,kind,owner_principal,project_id,recipient_principal,revision_after,seq",
 	}
 	for tbl, cols := range want {
 		var got string
-		err := e.s.pool.QueryRow(context.Background(), `SELECT string_agg(column_name, ',' ORDER BY column_name)
+		err := e.s.pool.QueryRow(context.Background(), `SELECT string_agg(column_name, ',' ORDER BY column_name COLLATE "C")
 			FROM information_schema.columns WHERE table_name = $1 AND table_schema = current_schema()`, tbl).Scan(&got)
 		if err != nil || got != cols {
 			t.Errorf("%s columns = %q (err %v), want %q", tbl, got, err, cols)
@@ -319,18 +319,25 @@ func TestPGInvitationFlowReplayExpiryAndSigner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inv3, err := e.s.RequestInvitation(ctx, p.ID, e.owner, c, exp, key())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.ConfirmInvitation(ctx, inv3.ID, e.owner); err != nil {
+		t.Fatal(err)
+	}
 	e.advance(2 * time.Hour)
 	for name, f := range map[string]func() error{
 		"confirm": func() error { _, err := e.s.ConfirmInvitation(ctx, inv2.ID, e.owner); return err },
-		"accept":  func() error { _, err := e.s.AcceptInvitation(ctx, inv2.ID, c); return err },
-		"decline": func() error { _, err := e.s.DeclineInvitation(ctx, inv2.ID, c); return err },
+		"accept":  func() error { _, err := e.s.AcceptInvitation(ctx, inv3.ID, c); return err },
+		"decline": func() error { _, err := e.s.DeclineInvitation(ctx, inv3.ID, c); return err },
 	} {
 		if err := f(); !errors.Is(err, ErrExpired) {
 			t.Errorf("%s after expiry: %v", name, err)
 		}
 	}
 	list, err := e.s.ListInvitationsFor(ctx, c)
-	if err != nil || len(list) != 1 || list[0].State != StatePendingOwner || list[0].EffectiveState != StateExpired {
+	if err != nil || len(list) != 2 || list[0].EffectiveState != StateExpired || list[1].EffectiveState != StateExpired {
 		t.Fatalf("list: %+v %v", list, err)
 	}
 }
@@ -764,4 +771,36 @@ func TestPGEventsAttribution(t *testing.T) {
 	if got := e.eventCount(p.ID); got != 4 {
 		t.Fatalf("events = %d, want 4", got)
 	}
+}
+
+func TestPGRemovedMemberCannotReinstateViaStaleInvitation(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	b := e.prn()
+	exp := e.clock().Add(time.Hour)
+	var ids []string
+	for i := 0; i < 2; i++ {
+		inv, err := e.s.RequestInvitation(ctx, p.ID, e.owner, b, exp, key())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.ConfirmInvitation(ctx, inv.ID, e.owner); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, inv.ID)
+	}
+	if _, err := e.s.AcceptInvitation(ctx, ids[0], b); err != nil {
+		t.Fatal(err)
+	}
+	// A second accept while active must neither overwrite the membership nor
+	// consume the invitation.
+	_, err := e.s.AcceptInvitation(ctx, ids[1], b)
+	wantErr(t, err, ErrAlreadyMember)
+	if _, err := e.s.RemoveMember(ctx, p.ID, b, e.owner); err != nil {
+		t.Fatal(err)
+	}
+	// After removal the stale invitation is revoked and cannot reinstate b.
+	_, err = e.s.AcceptInvitation(ctx, ids[1], b)
+	wantErr(t, err, ErrStateConflict)
 }
