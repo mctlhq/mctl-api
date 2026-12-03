@@ -170,7 +170,8 @@ func (h *Handlers) collabCaller(w http.ResponseWriter, r *http.Request, op strin
 	user := auth.UserFromContext(r.Context())
 	status, code := decideCollabCaller(user, h.opts.TenantAuthzMode, write)
 	if status == 0 {
-		return user, user.PrincipalID(), true
+		prn := user.PrincipalID()
+		return user, prn, true
 	}
 	h.collabRefuse(w, r, user, op, status, code, "request refused", collabAuditFields{})
 	return nil, "", false
@@ -581,8 +582,8 @@ func (a *collabAPI) listInvitations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]collabInvitationView, 0, len(is))
-	for _, i := range is {
-		out = append(out, invitationView(i))
+	for i := range is {
+		out = append(out, invitationView(is[i]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"invitations": out})
 }
@@ -729,8 +730,8 @@ func (a *collabAPI) listGrants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]collabGrantView, 0, len(gs))
-	for _, g := range gs {
-		out = append(out, grantView(g))
+	for i := range gs {
+		out = append(out, grantView(gs[i]))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"grants": out})
 }

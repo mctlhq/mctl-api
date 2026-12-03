@@ -117,12 +117,6 @@ func (p *pgCollab) createProject(owner, title string) string {
 	return m["id"].(string)
 }
 
-func (p *pgCollab) revisionOf(owner, id string) float64 {
-	p.t.Helper()
-	m := p.mustStatus(p.do(owner, http.MethodGet, "/projects/"+id, ""), http.StatusOK)
-	return m["authority_revision"].(float64)
-}
-
 func (p *pgCollab) access(caller, id string) map[string]any {
 	p.t.Helper()
 	return p.mustStatus(p.do(caller, http.MethodGet, "/projects/"+id+"/access?operation=agent.context.query", ""), http.StatusOK)
