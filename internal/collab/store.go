@@ -121,10 +121,10 @@ func (s *Store) begin(ctx context.Context, opts pgx.TxOptions) (context.Context,
 // connection. Without a deadline of its own, though, a rollback on a stalled
 // connection blocks for as long as the socket does, holding the connection and,
 // in a bounded fence, its slots.
-func rollback(ctx context.Context, tx pgx.Tx) {
+func rollback(ctx context.Context, tx pgx.Tx) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
-	_ = tx.Rollback(ctx)
+	return tx.Rollback(ctx)
 }
 
 func (s *Store) run(ctx context.Context, lock func(context.Context, pgx.Tx) error, fn func(context.Context, pgx.Tx) error) error {

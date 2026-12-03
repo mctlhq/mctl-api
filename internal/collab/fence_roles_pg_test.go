@@ -175,6 +175,33 @@ func TestPGFenceLoadsTheOwnerRoleOnce(t *testing.T) {
 	}
 }
 
+// A refused run whose rollback fails may leave the project lock held on the
+// server, so nothing is loaded or run again after it.
+func TestPGFenceDoesNotRetryAfterAFailedRollback(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	s := e.store(nil)
+	other := e.store(nil)
+	roles := &fileRoles{}
+	s.roles = roles
+	runs := 0
+	err := s.withFence(ctx, p.ID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, _ time.Time) error {
+		runs++
+		var pid int
+		if err := tx.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			return err
+		}
+		if _, err := other.pool.Exec(ctx, `SELECT pg_terminate_backend($1, 5000)`, pid); err != nil {
+			t.Fatal(err)
+		}
+		return s.requireOwnerInTx(p, p.OwnerPrincipal, true)
+	})
+	if !errors.Is(err, ErrOwnerRoleUnavailable) || runs != 1 || roles.loads.Load() != 0 {
+		t.Fatalf("%v after %d runs and %d loads", err, runs, roles.loads.Load())
+	}
+}
+
 // The slot wait is one bound for the whole call, so the run after a load gets
 // only what the first one left.
 func TestPGFenceSlotWaitSpansTheRetry(t *testing.T) {
@@ -191,8 +218,9 @@ func TestPGFenceSlotWaitSpansTheRetry(t *testing.T) {
 	err := s.withFence(ctx, p.ID, fenceBounded, func(_ context.Context, _ pgx.Tx, p *Project, _ time.Time) error {
 		return s.requireOwnerInTx(p, p.OwnerPrincipal, true)
 	})
-	if elapsed := time.Since(start); !errors.Is(err, ErrBusy) || elapsed > 3*time.Second {
-		t.Fatalf("%v after %s, want busy after 2s in total", err, elapsed)
+	// Without a turn for the second run the call reports what it observed.
+	if elapsed := time.Since(start); !errors.Is(err, ErrOwnerRoleUnavailable) || errors.Is(err, ErrBusy) || elapsed > 3*time.Second {
+		t.Fatalf("%v after %s, want the unreadable role after 2s in total", err, elapsed)
 	}
 }
 

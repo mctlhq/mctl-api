@@ -128,11 +128,14 @@ func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, 
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	if class == fenceDeescalate {
-		return s.fenceTx(ctx, projectID, false, before, fn)
+		_, err := s.fenceTx(ctx, projectID, false, before, fn)
+		return err
 	}
 	wait := fenceSlotWait
-	err := s.boundedFence(ctx, projectID, &wait, before, fn)
-	if !errors.Is(err, ErrOwnerRoleUnavailable) || s.roles == nil || ctx.Err() != nil {
+	ended, err := s.boundedFence(ctx, projectID, &wait, before, fn)
+	// A transaction that is not known to have ended may still hold the project
+	// lock on the server, so nothing is read or run again after it.
+	if !ended || !errors.Is(err, ErrOwnerRoleUnavailable) || s.roles == nil || ctx.Err() != nil {
 		return err
 	}
 	// The owner role is decided under the lock, from memory, and none was
@@ -140,61 +143,71 @@ func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, 
 	// no slot, connection or lock, and decide everything again, once. A fence
 	// that needs no role, or finds one loaded, reads no file.
 	s.roles.LoadPrincipalMembership()
-	return s.boundedFence(ctx, projectID, &wait, before, fn)
+	if _, again := s.boundedFence(ctx, projectID, &wait, before, fn); !errors.Is(again, ErrBusy) {
+		return again
+	}
+	// No turn for the second run: what the call knows is that the role was not
+	// readable, which a persistent fault also reports as such.
+	return err
 }
 
 // boundedFence is one attempt of a bounded fence. wait is what is left of the
-// slot wait of the whole call.
-func (s *Store) boundedFence(ctx context.Context, projectID string, wait *time.Duration, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) error {
+// slot wait of the whole call. ended is as for fenceTx.
+func (s *Store) boundedFence(ctx context.Context, projectID string, wait *time.Duration, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) (ended bool, err error) {
 	// Slots come before the pool connection: a waiter holds none.
 	start := time.Now()
 	release, err := s.slots.acquire(ctx, projectID, s.globalFenceSlots, *wait)
 	*wait -= time.Since(start)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer release()
-	err = s.fenceTx(ctx, projectID, true, before, fn)
+	ended, err = s.fenceTx(ctx, projectID, true, before, fn)
 	if isLockTimeout(err) {
-		return fmt.Errorf("%w: lock timeout", ErrBusy)
+		err = fmt.Errorf("%w: lock timeout", ErrBusy)
 	}
-	return err
+	return ended, err
 }
 
-func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) error {
+// fenceTx runs one fence transaction. ended reports that it is over on the
+// server: committed, rolled back or never begun.
+func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) (ended bool, err error) {
 	ctx, cancel, tx, err := s.begin(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer cancel()
-	defer rollback(ctx, tx)
+	defer func() {
+		rerr := rollback(ctx, tx)
+		ended = rerr == nil || errors.Is(rerr, pgx.ErrTxClosed)
+	}()
 	if bounded {
 		if _, err := tx.Exec(ctx, fenceLockTimeoutSQL); err != nil {
-			return fmt.Errorf("collab: lock timeout setting: %w", err)
+			return false, fmt.Errorf("collab: lock timeout setting: %w", err)
 		}
 	}
 	var owner string
 	if before != nil {
 		if owner, err = before(ctx, tx); err != nil {
-			return err
+			return false, err
 		}
 	}
 	p, err := lockProject(ctx, tx, projectID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if before != nil && p.OwnerPrincipal != owner {
-		return errors.New("collab: project owner changed while locking")
+		return false, errors.New("collab: project owner changed while locking")
 	}
 	s.hook(fencePointLocked)
 	if err := fn(ctx, tx, &p, s.now()); err != nil {
-		return err
+		return false, err
 	}
 	s.hook(fencePointBeforeCommit)
 	if err := tx.Commit(ctx); err != nil {
-		return fmt.Errorf("collab: commit: %w", err)
+		return false, fmt.Errorf("collab: commit: %w", err)
 	}
-	return nil
+	return false, nil
 }
 
 func (s *Store) hook(point string) {
@@ -263,12 +276,16 @@ type projectSlot struct {
 // context error.
 func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() int, budget time.Duration) (func(), error) {
 	deadline := f.clock().Add(budget)
+	// Armed once, before either wait: a caller paused in between does not get
+	// the time again.
+	wait := time.NewTimer(budget)
+	defer wait.Stop()
 	p, global := f.ref(projectID, size)
-	if err := f.takeSlot(ctx, p.ch, deadline); err != nil {
+	if err := f.takeSlot(ctx, p.ch, deadline, wait.C); err != nil {
 		f.unref(projectID, p)
 		return nil, err
 	}
-	if err := f.takeSlot(ctx, global, deadline); err != nil {
+	if err := f.takeSlot(ctx, global, deadline, wait.C); err != nil {
 		<-p.ch
 		f.unref(projectID, p)
 		return nil, err
@@ -298,11 +315,11 @@ func (f *fenceSlots) clock() time.Time {
 	return time.Now()
 }
 
-// takeSlot waits for slot until deadline, which one call shares between its
-// waits. A deadline already passed is refused without waiting.
-func (f *fenceSlots) takeSlot(ctx context.Context, slot chan struct{}, deadline time.Time) error {
-	left := deadline.Sub(f.clock())
-	if left <= 0 {
+// takeSlot waits for slot until deadline, which expired signals and one call
+// shares between its waits. A deadline already passed is refused without
+// waiting.
+func (f *fenceSlots) takeSlot(ctx context.Context, slot chan struct{}, deadline time.Time, expired <-chan time.Time) error {
+	if !f.clock().Before(deadline) {
 		return fmt.Errorf("%w: no fence slot", ErrBusy)
 	}
 	select {
@@ -310,12 +327,10 @@ func (f *fenceSlots) takeSlot(ctx context.Context, slot chan struct{}, deadline 
 		return nil
 	default:
 	}
-	expired := time.NewTimer(left)
-	defer expired.Stop()
 	select {
 	case slot <- struct{}{}:
 		return nil
-	case <-expired.C:
+	case <-expired:
 		return fmt.Errorf("%w: no fence slot", ErrBusy)
 	case <-ctx.Done():
 		return fmt.Errorf("collab: fence slot: %w", ctx.Err())
