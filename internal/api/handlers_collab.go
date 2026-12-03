@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strconv"
 	"time"
 
@@ -403,6 +404,9 @@ func parseCollabExpiry(s string) (time.Time, bool) {
 	return t, err == nil
 }
 
+// collabTenantRe is the tenant (namespace) name shape: DNS-label-like, at most 63 characters.
+var collabTenantRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
 // handlers
 
 func (a *collabAPI) createProject(w http.ResponseWriter, r *http.Request) {
@@ -417,6 +421,11 @@ func (a *collabAPI) createProject(w http.ResponseWriter, r *http.Request) {
 	}
 	if !decodeCollabBody(w, r, &body) || body.Tenant == "" || body.Title == "" {
 		a.invalid(w, r, user, op, "tenant and title are required", collabAuditFields{})
+		return
+	}
+	// A malformed tenant never reaches the membership reader.
+	if !collabTenantRe.MatchString(body.Tenant) {
+		a.invalid(w, r, user, op, "tenant is not a valid tenant name", collabAuditFields{})
 		return
 	}
 	// The owner is the caller and the tenant the body's. The role is read

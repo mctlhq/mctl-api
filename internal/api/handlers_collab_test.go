@@ -345,6 +345,21 @@ type collabHarness struct {
 
 func newCollabHarness(t *testing.T, store *fakeCollab, roles collabRoles) *collabHarness {
 	t.Helper()
+	var cs CollabStore
+	if store != nil {
+		cs = store
+	}
+	h := newCollabHarnessWith(t, cs, roles)
+	h.store = store
+	return h
+}
+
+// newCollabHarnessWith builds the harness over any CollabStore (the real one in the Postgres tests).
+func newCollabHarnessWith(t *testing.T, store CollabStore, roles interface {
+	TryNamespacesForPrincipal(string) (gitops.PrincipalMembership, bool, error)
+	MemberRolesForPrincipal(ns, prn string) ([][]string, error)
+}) *collabHarness {
+	t.Helper()
 	t.Setenv("AUTH_REQUIRED", "true")
 	o := auth.NewOAuthServer(connectTestBase, "gh-client", "gh-secret", connectTestSecret,
 		[]string{testClientRedirect}, auth.NewGitHubValidator(nil))
@@ -374,7 +389,7 @@ func newCollabHarness(t *testing.T, store *fakeCollab, roles collabRoles) *colla
 	if store != nil {
 		opts.CollabStore = store
 	}
-	return &collabHarness{t: t, router: NewRouter(opts), store: store, log: log}
+	return &collabHarness{t: t, router: NewRouter(opts), log: log}
 }
 
 func (h *collabHarness) token(prn string) string {
