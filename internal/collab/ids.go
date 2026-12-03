@@ -25,6 +25,8 @@ const (
 	projectPrefix    = "cprj_"
 	invitationPrefix = "cinv_"
 	grantPrefix      = "cgr_"
+	snapshotPrefix   = "csn_"
+	requestPrefix    = "creq_"
 )
 
 var (
@@ -32,6 +34,8 @@ var (
 	projectRe = regexp.MustCompile(`^cprj_[0-9A-HJKMNP-TV-Z]{26}$`)
 	invRe     = regexp.MustCompile(`^cinv_[0-9A-HJKMNP-TV-Z]{26}$`)
 	grantRe   = regexp.MustCompile(`^cgr_[0-9A-HJKMNP-TV-Z]{26}$`)
+	csnRe     = regexp.MustCompile(`^csn_[0-9A-HJKMNP-TV-Z]{26}$`)
+	creqRe    = regexp.MustCompile(`^creq_[0-9A-HJKMNP-TV-Z]{26}$`)
 )
 
 // crockford is the ULID alphabet: Crockford base32, no I, L, O or U.

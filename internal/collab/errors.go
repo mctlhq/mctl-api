@@ -14,7 +14,10 @@
 
 package collab
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // Typed refusals. Any other error is a database or environment failure and is
 // never one of these.
@@ -37,4 +40,54 @@ var (
 	ErrLimitPendingInvitations = errors.New("collab: pending invitation limit reached")
 	ErrLimitMembers            = errors.New("collab: member limit reached")
 	ErrOwnerRoleUnavailable    = errors.New("collab: owner role unavailable")
+
+	// Fence, snapshot and request refusals (mctl-api#1231, #1232).
+	ErrAccessDenied        = errors.New("collab: access denied")
+	ErrBusy                = errors.New("collab: busy")
+	ErrSnapshotNotFound    = errors.New("collab: snapshot not found")
+	ErrSnapshotSuperseded  = errors.New("collab: snapshot superseded")
+	ErrSnapshotUnavailable = errors.New("collab: snapshot unavailable")
+	ErrDigestMismatch      = errors.New("collab: digest mismatch")
+	ErrUnsafePath          = errors.New("collab: unsafe path")
+	ErrProhibitedContent   = errors.New("collab: prohibited content")
+	ErrContentTooLarge     = errors.New("collab: content too large")
+	ErrLimitSnapshots      = errors.New("collab: snapshot limit reached")
+	ErrRequestNotFound     = errors.New("collab: request not found")
+	ErrRequestClaimed      = errors.New("collab: request claimed")
+	ErrStaleFence          = errors.New("collab: stale claim fence")
+	ErrRequestClosed       = errors.New("collab: request closed")
+	ErrAuthorityLost       = errors.New("collab: authority lost")
+	ErrCitationInvalid     = errors.New("collab: citation invalid")
+	ErrLimitRequests       = errors.New("collab: request limit reached")
+	ErrHopLimit            = errors.New("collab: hop limit reached")
 )
+
+// DeniedError is ErrAccessDenied with the reason of the refused decision.
+type DeniedError struct{ Reason Reason }
+
+func (e *DeniedError) Error() string { return ErrAccessDenied.Error() + ": " + string(e.Reason) }
+
+// Unwrap makes errors.Is(err, ErrAccessDenied) true.
+func (e *DeniedError) Unwrap() error { return ErrAccessDenied }
+
+// ContentError refuses one document of an input. It names the document index
+// and the rule, never content or a path.
+type ContentError struct {
+	Index int
+	Rule  string
+	// Kind is ErrUnsafePath or ErrProhibitedContent; anything else, including
+	// nil, reads as ErrProhibitedContent.
+	Kind error
+}
+
+func (e *ContentError) Error() string {
+	return fmt.Sprintf("%s: document %d, rule %s", e.Unwrap(), e.Index, e.Rule)
+}
+
+// Unwrap returns the sentinel of the refusal, and never another error.
+func (e *ContentError) Unwrap() error {
+	if e.Kind == ErrUnsafePath {
+		return ErrUnsafePath
+	}
+	return ErrProhibitedContent
+}
