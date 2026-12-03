@@ -80,8 +80,6 @@ type fakeStore struct {
 	expires  []time.Time
 	keys     []string
 	members  []string
-	owner    string
-	badGrant bool
 }
 
 func (f *fakeStore) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
