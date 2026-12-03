@@ -309,6 +309,13 @@ func (h *Handlers) collabRoutes(store CollabStore) http.Handler {
 		r.Delete("/grants/{id}", a.revokeGrant)
 		r.Get("/projects/{id}/access", a.access)
 		r.Get("/identity", a.identity)
+		// A feature without its service registers no route.
+		if svc := h.opts.CollabSnapshots; svc != nil {
+			a.mountSnapshots(r, svc)
+		}
+		if svc := h.opts.CollabInbox; svc != nil {
+			a.mountInbox(r, svc)
+		}
 	})
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})

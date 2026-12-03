@@ -29,6 +29,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/agentregistry"
 	"github.com/mctlhq/mctl-api/internal/alerts"
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/decisions"
 	"github.com/mctlhq/mctl-api/internal/delegation"
@@ -339,6 +340,14 @@ type Options struct {
 	// set and Connect.Collab nil, the collaboration REST handler is mounted
 	// into the Connect router's Collab slot. Nil mounts nothing.
 	CollabStore CollabStore
+	// CollabSnapshots serves the published-snapshot routes of the
+	// collaboration surface (mctl-api#1231). Nil mounts none. It has no effect
+	// without CollabStore.
+	CollabSnapshots collab.SnapshotService
+	// CollabInbox serves the question-inbox routes of the collaboration
+	// surface (mctl-api#1232). Nil mounts none. It has no effect without
+	// CollabStore.
+	CollabInbox collab.InboxService
 	// CollabPages configures the trusted decide pages of Agent Connect
 	// (mctl-api#1238). With Connect set and Connect.Pages nil, and every
 	// field complete, the pages are mounted into the Connect router.
