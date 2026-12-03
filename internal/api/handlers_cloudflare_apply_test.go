@@ -41,6 +41,7 @@ type fakeAllowlistGit struct {
 	vendored []byte
 	opens    int
 	permErr  bool
+	branch   bool
 }
 
 func (f *fakeAllowlistGit) Current(context.Context) (portalallowlist.Snapshot, error) {
@@ -59,6 +60,9 @@ func (f *fakeAllowlistGit) OpenPullRequest(_ context.Context, _ portalallowlist.
 	f.opened = append([]byte(nil), content...)
 	if f.permErr {
 		return "", fmt.Errorf("%w: github answered 403 creating the pull request (needs contents:write and pull-requests:write on mctlhq/mctl-api)", portalallowlist.ErrAppPermission)
+	}
+	if f.branch {
+		return "", fmt.Errorf("%w: portal-allowlist/abc", portalallowlist.ErrBranchConflict)
 	}
 	return f.prURL, nil
 }
@@ -317,6 +321,27 @@ func TestCloudflareApplyGrantNamesAMissingAppPermission(t *testing.T) {
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "github_app_missing_permission") ||
 		!strings.Contains(w.Body.String(), "contents:write") || !strings.Contains(w.Body.String(), "pull-requests:write") {
 		t.Fatalf("missing permission: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestCloudflareApplyGrantRefusesTheOtherPaths(t *testing.T) {
+	f := newAllowlistFixture(t)
+	if w := post(t, f.router, "/api/v1/release/grants", allowlistBody()); w.Code != http.StatusUnauthorized {
+		t.Fatalf("no user: %d %s", w.Code, w.Body)
+	}
+	if w := postAsRaw(t, f.router, "/api/v1/release/grants/not-an-id/execute", map[string]any{}, adminUser); w.Code != http.StatusBadRequest {
+		t.Fatalf("malformed id: %d %s", w.Code, w.Body)
+	}
+	f.git.branch = true
+	if w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "cloudflare_apply_branch_conflict") {
+		t.Fatalf("branch conflict: %d %s", w.Code, w.Body)
+	}
+	f.git.branch = false
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", map[string]any{
+		"kind": "cloudflare-apply", "disable": []string{"mctl_deploy_service"}, "reason": allowlistReason,
+	}, adminUser)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "cloudflare_apply_mutating_tool") {
+		t.Fatalf("vouched disable: %d %s", w.Code, w.Body)
 	}
 }
 

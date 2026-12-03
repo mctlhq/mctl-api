@@ -97,7 +97,7 @@ func TestCloudflareApplyPageDispatchesWhenVendored(t *testing.T) {
 	id := e.pendingApply(t, string(raw))
 	_, ck, form := e.signIn(id, deciderClaims())
 	done := e.confirm(ck, form, "approve")
-	if done.Code != http.StatusOK || !strings.Contains(done.Body.String(), "was dispatched") {
+	if done.Code != http.StatusOK || !strings.Contains(done.Body.String(), "was dispatched") || !strings.Contains(done.Body.String(), "(consumed)") {
 		t.Fatalf("approve: %d %s", done.Code, done.Body)
 	}
 	if !strings.Contains(done.Body.String(), portalServerAuthRunsURL) {
@@ -129,6 +129,91 @@ func TestCloudflareApplyPageRejectDoesNotDispatch(t *testing.T) {
 	}
 	if st := e.approval(id).State; st != workitems.ApprovalDenied {
 		t.Fatalf("state %s, want denied", st)
+	}
+}
+
+func TestCloudflareApplyPageRefusesSignIns(t *testing.T) {
+	e := newCloudflareApplyPageEnv(t)
+	id := e.pendingApply(t, "refusals")
+	with := func(over map[string]any) map[string]any {
+		c := deciderClaims()
+		for k, v := range over {
+			c[k] = v
+		}
+		return c
+	}
+	cases := []struct {
+		name   string
+		claims map[string]any
+		idp    func(*fakeIdP)
+		deci   []string
+		want   int
+		body   string
+	}{
+		{name: "not an admin", claims: with(map[string]any{"sub": "z-owner"}), want: http.StatusNotFound},
+		{name: "admin not a decider", claims: deciderClaims(), deci: []string{glovoOwnerPRN}, want: http.StatusNotFound},
+		{name: "no amr", claims: with(map[string]any{"amr": nil}), want: http.StatusForbidden, body: "amr: none"},
+		{name: "password only", claims: with(map[string]any{"amr": []string{"pwd", "user"}}), want: http.StatusForbidden, body: "amr: pwd, user"},
+		{name: "several audiences without azp", claims: with(map[string]any{"aud": []string{"release-client", "mcp-client"}}), want: http.StatusBadRequest},
+		{name: "authorized party is another client", claims: with(map[string]any{"azp": "mcp-client"}), want: http.StatusBadRequest},
+		{name: "audience is another client", claims: with(map[string]any{"aud": "mcp-client"}), want: http.StatusBadRequest},
+		{name: "stale sign-in", claims: deciderClaims(), idp: func(f *fakeIdP) { f.authTime = time.Now().Add(-time.Hour) }, want: http.StatusBadRequest},
+		{name: "other nonce", claims: deciderClaims(), idp: func(f *fakeIdP) { f.nonceOverride = "someone-elses" }, want: http.StatusBadRequest},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e.idp.mu.Lock()
+			at, no := e.idp.authTime, e.idp.nonceOverride
+			if c.idp != nil {
+				c.idp(e.idp)
+			}
+			e.idp.mu.Unlock()
+			if c.deci != nil {
+				prev := e.ropts.Deciders
+				e.ropts.Deciders = c.deci
+				t.Cleanup(func() { e.ropts.Deciders = prev })
+			}
+			rec, _, form := e.signIn(id, c.claims)
+			e.idp.mu.Lock()
+			e.idp.authTime, e.idp.nonceOverride = at, no
+			e.idp.mu.Unlock()
+			b := rec.Body.String()
+			if rec.Code != c.want || form.Get("csrf") != "" || strings.Contains(b, "mctl_list_tenants") {
+				t.Fatalf("%d %s", rec.Code, b)
+			}
+			if c.body != "" && !strings.Contains(b, c.body) {
+				t.Fatalf("body %s, want %q", b, c.body)
+			}
+		})
+	}
+	if e.approval(id).State != workitems.ApprovalPending || len(e.dispatch.calls) != 0 {
+		t.Fatal("a refused sign-in decided or dispatched")
+	}
+}
+
+func TestCloudflareApplyPageConfirmRefusesABadBrowser(t *testing.T) {
+	e := newCloudflareApplyPageEnv(t)
+	id := e.pendingApply(t, "csrf")
+	_, ck, form := e.signIn(id, deciderClaims())
+	if got := e.confirm(nil, form, "approve"); got.Code != http.StatusBadRequest {
+		t.Fatalf("no cookie: %d %s", got.Code, got.Body)
+	}
+	bad := url.Values{"challenge": {form.Get("challenge")}, "csrf": {"not-the-token"}, "decision": {"approve"}}
+	if got := e.send(http.MethodPost, cloudflareApplyConfirmPath, ck, bad); got.Code != http.StatusBadRequest {
+		t.Fatalf("wrong csrf: %d %s", got.Code, got.Body)
+	}
+	if e.approval(id).State != workitems.ApprovalPending || len(e.dispatch.calls) != 0 {
+		t.Fatal("a bad confirm decided or dispatched")
+	}
+	ok := e.confirm(ck, form, "approve")
+	if ok.Code != http.StatusOK {
+		t.Fatalf("real confirm: %d %s", ok.Code, ok.Body)
+	}
+	if again := e.confirm(ck, form, "approve"); again.Code != http.StatusBadRequest {
+		t.Fatalf("replayed confirm: %d %s", again.Code, again.Body)
+	}
+	if len(e.dispatch.calls) != 0 {
+		t.Fatal("unvendored confirm dispatched")
 	}
 }
 
