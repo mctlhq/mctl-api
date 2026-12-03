@@ -75,11 +75,11 @@ func sameSet(got, want []string) bool {
 
 // fakeStore implements api.CollabStore and records every call.
 type fakeStore struct {
-	mu       sync.Mutex
-	calls    []string
-	expires  []time.Time
-	keys     []string
-	members  []string
+	mu      sync.Mutex
+	calls   []string
+	expires []time.Time
+	keys    []string
+	members []string
 }
 
 func (f *fakeStore) rec(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
