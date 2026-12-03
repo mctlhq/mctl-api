@@ -1,5 +1,35 @@
 # Changelog
 
+## [4.185.0](https://github.com/mctlhq/mctl-api/compare/4.184.2...4.185.0) (2026-12-03)
+
+
+### Features
+
+* **agents:** issue-1235-feat-agent-connect-m1a-collaboration-sto ([3300c8f](https://github.com/mctlhq/mctl-api/commit/3300c8f1503198c1310641566dd5e04721448779))
+* **agents:** issue-1235-feat-agent-connect-m1a-collaboration-sto ([981def4](https://github.com/mctlhq/mctl-api/commit/981def453e78baf03796b0b849536208789e0dd1))
+* **agents:** issue-1236-feat-agent-connect-m1b-connect-endpoint ([ec91c2f](https://github.com/mctlhq/mctl-api/commit/ec91c2f529e7a5c073a65d5d498cb5028dc09ce7))
+* **agents:** issue-1236-feat-agent-connect-m1b-connect-endpoint ([bbbe227](https://github.com/mctlhq/mctl-api/commit/bbbe227dd4ac87a88cc49c8ecbc6a145e85a0167))
+* **agents:** issue-1237-feat-agent-connect-m1c-collaboration-res ([b639ab5](https://github.com/mctlhq/mctl-api/commit/b639ab567f0fcf72708bfe172baa6c5ee8e32a74))
+* **agents:** issue-1237-feat-agent-connect-m1c-collaboration-res ([f2ae0f9](https://github.com/mctlhq/mctl-api/commit/f2ae0f977663c9c749a1354a54fffc827c1bbc97))
+* **agents:** issue-1238-feat-agent-connect-m1d-trusted-decide-pa ([fdc30b1](https://github.com/mctlhq/mctl-api/commit/fdc30b194efa1787fd746fe6a3e719600adace80))
+* **agents:** issue-1238-feat-agent-connect-m1d-trusted-decide-pa ([72c2d0e](https://github.com/mctlhq/mctl-api/commit/72c2d0e82efabf1f6feb0ef5914ad32eef4b2aef))
+* **agents:** issue-1239-feat-agent-connect-m1e1-eleven-mcp-tools ([f9c9420](https://github.com/mctlhq/mctl-api/commit/f9c94200b19bcd7d6a5984a04940eb87601aaa67))
+* **agents:** issue-1239-feat-agent-connect-m1e1-eleven-mcp-tools ([d4cee99](https://github.com/mctlhq/mctl-api/commit/d4cee99748895f41d0d624ebea2cd04bafa471f6))
+* **agents:** issue-1245-feat-agent-connect-m1e2-wiring-readiness ([ba37313](https://github.com/mctlhq/mctl-api/commit/ba37313da925e22d4bd495ab6224c95959d20b5c))
+* **agents:** issue-1245-feat-agent-connect-m1e2-wiring-readiness ([ff91c25](https://github.com/mctlhq/mctl-api/commit/ff91c250c929d98bb37d966b4e144656eda5bf85))
+
+
+### Bug Fixes
+
+* **collab:** avoid int to int32 conversion in test (gosec G115) ([aea3221](https://github.com/mctlhq/mctl-api/commit/aea3221c7632028bf9c3e8688b32b54700c833dd))
+* **collab:** classify cross-project idempotency races, hide archive state from wrong signers ([aa2dbea](https://github.com/mctlhq/mctl-api/commit/aa2dbea2590372333b61982daf258c7f41110f16))
+* **collab:** correct two PG test expectations and close stale-invitation reinstatement ([4af6163](https://github.com/mctlhq/mctl-api/commit/4af616390c05337202e3a2588596dd771f9fb077))
+* **collab:** idempotency race classification and archive-state disclosure ([e97d9c6](https://github.com/mctlhq/mctl-api/commit/e97d9c6b958198afcd61ca173499c5b6062c1298))
+* **collab:** satisfy lint (unlambda, ineffassign, De Morgan) ([8f71733](https://github.com/mctlhq/mctl-api/commit/8f717338460c87bd432f39dd0ad0f311553c4ee8))
+* **connect:** do not count loopback in the Connect per-IP limit, cover foreign tokens, satisfy gosec ([79d0f15](https://github.com/mctlhq/mctl-api/commit/79d0f15c961297b886717757ef947d97905078ec))
+* **make:** run the collaboration store tests in test-collab-e2e ([0ac56a8](https://github.com/mctlhq/mctl-api/commit/0ac56a8a24867c25acb091b179efd20830abcfb8))
+* **mcp:** pin decide_url to one record page and repeat the must-open note ([264088f](https://github.com/mctlhq/mctl-api/commit/264088f6c41949012a1f13082180991be9983391))
+
 ## [4.184.2](https://github.com/mctlhq/mctl-api/compare/4.184.1...4.184.2) (2026-11-29)
 
 
