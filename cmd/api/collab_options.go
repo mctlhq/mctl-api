@@ -112,11 +112,17 @@ func collabPagesOptions(cfg config, env collabEnv, ready bool, pr auth.Principal
 // "the same": a failure to read one side is not evidence that they coincide, so
 // it answers false and the caller's own validation of that URL decides.
 func sameDatabase(a, b string) bool {
-	ca, err := pgconn.ParseConfig(strings.TrimSpace(a))
+	// ParseConfig("") does not fail: it returns the driver defaults (localhost,
+	// PGHOST, PGDATABASE), which could coincide with a real URL.
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ca, err := pgconn.ParseConfig(a)
 	if err != nil {
 		return false
 	}
-	cb, err := pgconn.ParseConfig(strings.TrimSpace(b))
+	cb, err := pgconn.ParseConfig(b)
 	if err != nil {
 		return false
 	}

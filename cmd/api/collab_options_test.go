@@ -76,6 +76,19 @@ func TestCollabEnvNeverFallsBackToAudit(t *testing.T) {
 	}
 }
 
+// An unset AUDIT_DB_URL must not resolve to the driver defaults: with PGHOST and
+// PGDATABASE in the environment an empty string would "equal" a real URL.
+func TestCollabEnvEmptyAuditIsNeverTheSame(t *testing.T) {
+	t.Setenv("PGHOST", "db.example")
+	t.Setenv("PGDATABASE", "x")
+	for _, audit := range []string{"", "   "} {
+		env := map[string]string{"COLLAB_DB_URL": "postgres://a@db.example:5432/x?sslmode=require", "AUDIT_DB_URL": audit}
+		if collabEnvFromLookup(lookupMap(env)).SharesAuditDB {
+			t.Errorf("audit %q reported as the same database as the collab URL", audit)
+		}
+	}
+}
+
 func TestCollabEnvSharesAuditDB(t *testing.T) {
 	for name, c := range map[string]struct {
 		collab, audit string
