@@ -21,6 +21,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/argoarchive"
 	"github.com/mctlhq/mctl-api/internal/argocd"
 	"github.com/mctlhq/mctl-api/internal/audit"
+	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/deployplan"
 	"github.com/mctlhq/mctl-api/internal/erpactsites"
 	"github.com/mctlhq/mctl-api/internal/gitops"
@@ -209,3 +210,26 @@ type DeployPlanGitops interface {
 	// revision ServiceValuesAt reported; any other revision is an error.
 	BaseServiceChartValuesAt(rev string) ([]byte, error)
 }
+
+// CollabStore is the part of the M1a collaboration store the REST handlers
+// call (mctl-api#1237). ConfirmInvitation, AcceptInvitation and ConfirmGrant
+// belong to the decide pages and are deliberately absent: no REST route can
+// confirm or accept.
+type CollabStore interface {
+	CreateProject(ctx context.Context, owner, tenant, title string) (collab.Project, error)
+	RenameProject(ctx context.Context, id, actor, title string) (collab.Project, error)
+	ArchiveProject(ctx context.Context, id, actor string) (collab.Project, error)
+	ListProjectsFor(ctx context.Context, principal string) ([]collab.Project, error)
+	GetProjectFor(ctx context.Context, id, principal string) (collab.Project, error)
+	RequestInvitation(ctx context.Context, projectID, inviter, recipient string, expiresAt time.Time, key string) (collab.Invitation, error)
+	DeclineInvitation(ctx context.Context, id, signer string) (collab.Invitation, error)
+	RevokeInvitation(ctx context.Context, id, actor string) (collab.Invitation, int64, error)
+	ListInvitationsFor(ctx context.Context, principal string) ([]collab.Invitation, error)
+	RemoveMember(ctx context.Context, projectID, member, actor string) (int64, error)
+	RequestGrant(ctx context.Context, projectID, actor, grantee, operation string, expiresAt time.Time, key string) (collab.Grant, error)
+	RevokeGrant(ctx context.Context, id, actor string, adminBreakGlass bool) (collab.Grant, int64, error)
+	ListGrantsFor(ctx context.Context, principal string) ([]collab.Grant, error)
+	Access(ctx context.Context, projectID, callerPrincipal, operation string, now time.Time) (collab.Decision, error)
+}
+
+var _ CollabStore = (*collab.Store)(nil)

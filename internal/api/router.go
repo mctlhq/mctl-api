@@ -335,6 +335,10 @@ type Options struct {
 	// connect.mctl.ai (mctl-api#1236); nil means not ready, and the host
 	// answers 503 connect_unavailable.
 	Connect *ConnectRoutes
+	// CollabStore is the collaboration store (mctl-api#1237). With Connect
+	// set and Connect.Collab nil, the collaboration REST handler is mounted
+	// into the Connect router's Collab slot. Nil mounts nothing.
+	CollabStore CollabStore
 	// IssueWorkItemTenant is the tenant whose work item a submitted
 	// issue-investigator run is recorded on when the caller names none. ""
 	// means DefaultIssueWorkItemTenant.
@@ -510,6 +514,13 @@ type Handlers struct {
 // NewRouter creates the HTTP router with all API routes.
 func NewRouter(opts Options) http.Handler {
 	h := &Handlers{opts: opts}
+	if opts.Connect != nil && opts.Connect.Collab == nil && opts.CollabStore != nil {
+		// Copy, so the caller's ConnectRoutes is not mutated.
+		c := *opts.Connect
+		c.Collab = h.collabRoutes(opts.CollabStore)
+		opts.Connect = &c
+		h.opts = opts
+	}
 	if opts.TenantAuthzMode == TenantAuthzShadow {
 		h.principalSets = newPrincipalSetCache(principalSetCacheTTL)
 	}

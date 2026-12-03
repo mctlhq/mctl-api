@@ -948,6 +948,90 @@ components:
           type: string
       required: [error]
 
+    CollabError:
+      type: object
+      description: Refusal body of the collaboration routes. `code` is one of connect_unavailable, collab_audience_refused, collab_caller_refused, collab_principal_unavailable, tenant_role_forbidden, collab_role_unavailable, collab_store_unavailable, collab_rate_limited, collab_invalid, collab_not_owner, collab_wrong_recipient, collab_project_not_found, collab_invitation_not_found, collab_grant_not_found, collab_state_conflict, collab_expired, collab_project_archived, collab_self_invitation, collab_self_grant, collab_already_member, collab_not_member, collab_operation_not_allowed, collab_grant_exists, collab_idempotency_conflict, collab_limit_projects, collab_limit_pending_invitations, collab_limit_members.
+      properties:
+        error: {type: string}
+        code: {type: string}
+      required: [error, code]
+    CollabProjectCreate:
+      type: object
+      description: Owner and tenant owner fields are ignored; the owner is the caller.
+      properties:
+        tenant: {type: string}
+        title: {type: string}
+      required: [tenant, title]
+    CollabProjectPatch:
+      type: object
+      description: Exactly one of `title` or `archived` true.
+      properties:
+        title: {type: string}
+        archived: {type: boolean, enum: [true]}
+    CollabInvitationRequest:
+      type: object
+      properties:
+        recipient_principal: {type: string}
+        expires_at: {type: string, format: date-time}
+        idempotency_key: {type: string}
+      required: [recipient_principal, expires_at, idempotency_key]
+    CollabGrantRequest:
+      type: object
+      properties:
+        grantee_principal: {type: string}
+        operation: {type: string, description: "Allowlisted operation, agent.context.query"}
+        expires_at: {type: string, format: date-time}
+        idempotency_key: {type: string}
+      required: [grantee_principal, operation, expires_at, idempotency_key]
+    CollabProject:
+      type: object
+      properties:
+        id: {type: string}
+        owner_principal: {type: string}
+        owner_tenant: {type: string}
+        title: {type: string}
+        authority_revision: {type: integer, format: int64}
+        created_at: {type: string, format: date-time}
+        archived_at: {type: string, format: date-time}
+    CollabInvitation:
+      type: object
+      properties:
+        id: {type: string}
+        project_id: {type: string}
+        inviter_principal: {type: string}
+        recipient_principal: {type: string}
+        state: {type: string}
+        expires_at: {type: string, format: date-time}
+        created_at: {type: string, format: date-time}
+        decided_at: {type: string, format: date-time}
+        accepted_at: {type: string, format: date-time}
+        decide_url: {type: string, description: Present on a request response}
+        authority_revision: {type: integer, format: int64, description: Present on a revoke response}
+    CollabGrant:
+      type: object
+      properties:
+        id: {type: string}
+        project_id: {type: string}
+        grantee_principal: {type: string}
+        operation: {type: string}
+        state: {type: string}
+        expires_at: {type: string, format: date-time}
+        granted_by: {type: string}
+        created_at: {type: string, format: date-time}
+        activated_at: {type: string, format: date-time}
+        revoked_at: {type: string, format: date-time}
+        decide_url: {type: string, description: Present on a request response}
+        authority_revision: {type: integer, format: int64, description: Present on a revoke response}
+    CollabAccessDecision:
+      type: object
+      properties:
+        allowed: {type: boolean}
+        reason: {type: string, description: Present when denied}
+        authority_revision: {type: integer, format: int64}
+        grant_id: {type: string}
+        expires_at: {type: string, format: date-time}
+      required: [allowed, authority_revision]
+
     WorkItemError:
       type: object
       description: Error with a typed code a client can branch on.
@@ -7703,7 +7787,222 @@ paths:
         '200': {description: contract_version, contract_digest, api_version, dependencies and deploy_ready, content: {application/json: {schema: {type: object}}}}
         '401': {description: not_authorized, content: {application/json: {schema: {$ref: '#/components/schemas/GlovoJoinError'}}}}
 
+  /api/v1/collab/projects:
+    post:
+      summary: Create a collaboration project
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CollabProjectCreate'}
+      responses:
+        '201': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabProject'}}}}
+        '400': {description: 'collab_invalid', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'tenant_role_forbidden', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_limit_projects', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+    get:
+      summary: List my projects
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {type: object, properties: {projects: {type: array, items: {$ref: '#/components/schemas/CollabProject'}}}}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/projects/{id}:
+    get:
+      summary: Get a project
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabProject'}}}}
+        '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+    patch:
+      summary: Rename or archive a project (owner)
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CollabProjectPatch'}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabProject'}}}}
+        '400': {description: 'collab_invalid', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_project_archived', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/projects/{id}/invitations:
+    post:
+      summary: Request an invitation (owner); 200 on an idempotent replay
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CollabInvitationRequest'}
+      responses:
+        '201': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabInvitation'}}}}
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabInvitation'}}}}
+        '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_limit_pending_invitations', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/invitations:
+    get:
+      summary: List my invitations
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {type: object, properties: {invitations: {type: array, items: {$ref: '#/components/schemas/CollabInvitation'}}}}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/invitations/{id}:
+    delete:
+      summary: Revoke an invitation (inviter)
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabInvitation'}}}}
+        '404': {description: 'collab_invitation_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/invitations/{id}/decline:
+    post:
+      summary: Decline an invitation (bound recipient)
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabInvitation'}}}}
+        '403': {description: 'collab_wrong_recipient', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '404': {description: 'collab_invitation_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_state_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/projects/{id}/members/{prn}:
+    delete:
+      summary: Remove a member or leave a project
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: prn, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {type: object, properties: {authority_revision: {type: integer, format: int64}}}}}}
+        '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_not_member', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/projects/{id}/grants:
+    post:
+      summary: Request a grant (owner); 200 on an idempotent replay
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CollabGrantRequest'}
+      responses:
+        '201': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabGrant'}}}}
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabGrant'}}}}
+        '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_grant_exists', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '422': {description: 'collab_operation_not_allowed', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/grants:
+    get:
+      summary: List my grants
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {type: object, properties: {grants: {type: array, items: {$ref: '#/components/schemas/CollabGrant'}}}}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/grants/{id}:
+    delete:
+      summary: Revoke a grant (owner, or platform admin break-glass)
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabGrant'}}}}
+        '404': {description: 'collab_grant_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/projects/{id}/access:
+    get:
+      summary: Check my access to an operation
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      parameters:
+        - {name: id, in: path, required: true, schema: {type: string}}
+        - {name: operation, in: query, required: false, schema: {type: string}}
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {$ref: '#/components/schemas/CollabAccessDecision'}}}}
+        '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+  /api/v1/collab/identity:
+    get:
+      summary: My principal id and display name
+      description: served only on connect.mctl.ai when Connect is ready; any other host answers 404
+      tags: [collab]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {type: object, properties: {principal_id: {type: string}, display_name: {type: string}}}}}}
+        '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused or a route refusal', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable or collab_store_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+
 tags:
+  - name: collab
+    description: Agent Connect collaboration REST API (connect.mctl.ai only)
   - name: GlovoJoin
     description: The Glovo join facade routes (contract glovo-facade-mctl-api/v1alpha1; default OFF, GLOVO_JOIN_ENABLED)
   - name: Glovo
