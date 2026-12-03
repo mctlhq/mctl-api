@@ -1399,3 +1399,21 @@ func TestSlotsRenderIndependently(t *testing.T) {
 		t.Errorf("podSecurityContext alone: %+v", d.Spec.Template.Spec)
 	}
 }
+
+// Agent Connect collaboration ships dark (mctl-api#1245): both flags "false",
+// and the page client secret is never a plain value.
+func TestCollabDefaultsAreDark(t *testing.T) {
+	d, _ := renderDeployment(t)
+	c := mainContainer(t, d)
+	for _, name := range []string{"COLLAB_ENABLED", "COLLAB_UI_ENABLED"} {
+		e, ok := findEnv(c, name)
+		if !ok || e.Value != "false" {
+			t.Errorf("%s = %q (present %v), want \"false\"", name, e.Value, ok)
+		}
+	}
+	for _, name := range []string{"COLLAB_UI_CLIENT_SECRET", "COLLAB_UI_CLIENT_ID"} {
+		if _, ok := findEnv(c, name); ok {
+			t.Errorf("%s must arrive through envFromSecret, not a plain env value", name)
+		}
+	}
+}

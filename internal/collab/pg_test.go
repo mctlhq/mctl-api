@@ -58,6 +58,9 @@ func newEnv(t *testing.T) *testEnv {
 	t.Helper()
 	conn := os.Getenv("TEST_DATABASE_URL")
 	if conn == "" {
+		if os.Getenv("COLLAB_E2E_REQUIRE_DB") == "1" {
+			t.Fatal("TEST_DATABASE_URL not set and COLLAB_E2E_REQUIRE_DB=1")
+		}
 		t.Skip("TEST_DATABASE_URL not set; skipping Postgres-backed collab test")
 	}
 	e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}}

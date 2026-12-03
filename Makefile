@@ -1,7 +1,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS  = -ldflags "-s -w -X main.version=$(VERSION)"
 
-.PHONY: build build-api build-mcp run run-mcp test clean fmt
+.PHONY: build build-api build-mcp run run-mcp test test-collab-e2e clean fmt
 
 build: build-api build-mcp
 
@@ -22,6 +22,12 @@ run-mcp: build-mcp
 # binaries must not run in parallel (same reason as validate.yml).
 test:
 	go test -p 1 ./... -v
+
+# Agent Connect end-to-end run (mctl-api#1245): needs TEST_DATABASE_URL, and
+# with COLLAB_E2E_REQUIRE_DB=1 a missing database fails the Postgres-backed
+# collaboration tests instead of skipping them.
+test-collab-e2e:
+	COLLAB_E2E_REQUIRE_DB=1 go test -p 1 -count=1 -v ./cmd/api ./internal/collab ./internal/api ./internal/mcp -run 'Collab|Connect'
 
 clean:
 	rm -rf bin/

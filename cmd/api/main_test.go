@@ -619,7 +619,7 @@ func TestMainWiresEveryStoreIntoReadiness(t *testing.T) {
 		t.Fatalf("found %d initStore calls in main.go, expected every store (>= 14)", len(calls))
 	}
 	for _, c := range calls {
-		if (c[1] != "initCtx" && c[1] != "bridgeInitCtx" && c[1] != "consentInitCtx") || c[2] != "storeFailures" {
+		if (c[1] != "initCtx" && c[1] != "bridgeInitCtx" && c[1] != "consentInitCtx" && c[1] != "collabInitCtx") || c[2] != "storeFailures" {
 			t.Errorf("initStore(%s, %s, ...) in main.go: every store must report into storeFailures", c[1], c[2])
 		}
 	}
