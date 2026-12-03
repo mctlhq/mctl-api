@@ -34,6 +34,7 @@ import (
 // read files, and onLoad stands for that reading.
 type fileRoles struct {
 	loaded      atomic.Bool
+	broken      atomic.Bool // a load no longer makes anything readable
 	loads, live atomic.Int32
 	onLoad      func()
 }
@@ -48,7 +49,7 @@ func (r *fileRoles) LoadPrincipalMembership() {
 	if r.onLoad != nil {
 		r.onLoad()
 	}
-	r.loaded.Store(true)
+	r.loaded.Store(!r.broken.Load())
 }
 
 func (r *fileRoles) LoadedMemberRolesForPrincipal(string, string) ([][]string, error) {
@@ -65,8 +66,8 @@ func slotsInUse(s *Store) int {
 	return len(s.slots.global) + len(s.slots.projects)
 }
 
-// A bounded fence reads whatever the owner role needs from files before it
-// holds a slot, a connection or the project lock, and decides under the lock
+// A bounded fence that finds no owner role loaded reads it from files while it
+// holds no slot, connection or project lock, and decides again under the lock
 // from memory.
 func TestPGFenceLoadsTheOwnerRoleBeforeItHoldsAnything(t *testing.T) {
 	e := newEnv(t)
@@ -101,6 +102,24 @@ func TestPGFenceLoadsTheOwnerRoleBeforeItHoldsAnything(t *testing.T) {
 		if n := roles.loads.Load() - before; n != 1 || roles.live.Load() != 0 {
 			t.Errorf("%s: %d loads, %d reads that may touch files", c.name, n, roles.live.Load())
 		}
+		// With the role in memory nothing is read.
+		before = roles.loads.Load()
+		if err := c.run(); err != nil || roles.loads.Load() != before {
+			t.Errorf("%s, loaded: %v, %d loads", c.name, err, roles.loads.Load()-before)
+		}
+	}
+
+	// A bounded fence that needs no role reads none, loaded or not, and
+	// neither does one whose caller has gone.
+	roles.loaded.Store(false)
+	idle := roles.loads.Load()
+	if err := s.withFence(ctx, p.ID, fenceBounded, noop); err != nil || roles.loads.Load() != idle {
+		t.Errorf("role-free fence: %v, %d loads", err, roles.loads.Load()-idle)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.withFence(gone, p.ID, fenceBounded, owner); !errors.Is(err, context.Canceled) || roles.loads.Load() != idle {
+		t.Errorf("canceled call: %v, %d loads", err, roles.loads.Load()-idle)
 	}
 
 	// A de-escalation needs no role and must not wait for the file system.
@@ -130,6 +149,53 @@ func TestPGFenceLoadsTheOwnerRoleBeforeItHoldsAnything(t *testing.T) {
 	}
 }
 
+// A role that one load does not bring into memory, as when a refresh replaces
+// the snapshot with one it cannot keep, fails the call after one more run.
+func TestPGFenceLoadsTheOwnerRoleOnce(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	b := e.member(p)
+	e.grant(p, b)
+	s := e.store(nil)
+	roles := &fileRoles{}
+	s.roles = roles
+	roles.onLoad = func() { roles.broken.Store(true) }
+	runs := 0
+	err := s.withFence(ctx, p.ID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		runs++
+		_, err := s.requireGrantInTx(ctx, tx, p, b, OperationQuery, now)
+		return err
+	})
+	if !errors.Is(err, ErrOwnerRoleUnavailable) || runs != 2 || roles.loads.Load() != 1 {
+		t.Fatalf("%v after %d runs and %d loads", err, runs, roles.loads.Load())
+	}
+	if n := slotsInUse(s); n != 0 {
+		t.Fatalf("%d slots kept", n)
+	}
+}
+
+// The slot wait is one bound for the whole call, so the run after a load gets
+// only what the first one left.
+func TestPGFenceSlotWaitSpansTheRetry(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	s := e.store(map[string]string{"pool_max_conns": "4"})
+	taken, _ := s.slots.ref(p.ID, s.globalFenceSlots)
+	taken.ch <- struct{}{}
+	time.AfterFunc(1500*time.Millisecond, func() { <-taken.ch })
+	// The load takes the slot again and keeps it.
+	s.roles = &fileRoles{onLoad: func() { taken.ch <- struct{}{} }}
+	start := time.Now()
+	err := s.withFence(ctx, p.ID, fenceBounded, func(_ context.Context, _ pgx.Tx, p *Project, _ time.Time) error {
+		return s.requireOwnerInTx(p, p.OwnerPrincipal, true)
+	})
+	if elapsed := time.Since(start); !errors.Is(err, ErrBusy) || elapsed > 3*time.Second {
+		t.Fatalf("%v after %s, want busy after 2s in total", err, elapsed)
+	}
+}
+
 // A load stalled on the file system holds up its own call only: a revoke and
 // other fences on the project go ahead, and the stalled call, once its caller
 // has gone, runs nothing.
@@ -154,12 +220,12 @@ func TestPGStalledRoleLoadHoldsNothing(t *testing.T) {
 	}}
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var ran atomic.Bool
+	var runs atomic.Int32
 	done := make(chan error, 1)
 	go func() {
-		done <- s.withFence(cctx, p.ID, fenceBounded, func(context.Context, pgx.Tx, *Project, time.Time) error {
-			ran.Store(true)
-			return nil
+		done <- s.withFence(cctx, p.ID, fenceBounded, func(_ context.Context, _ pgx.Tx, p *Project, _ time.Time) error {
+			runs.Add(1)
+			return s.requireOwnerInTx(p, p.OwnerPrincipal, true)
 		})
 	}()
 	select {
@@ -177,8 +243,8 @@ func TestPGStalledRoleLoadHoldsNothing(t *testing.T) {
 	}
 	cancel()
 	release()
-	if err := recv(t, done); !errors.Is(err, context.Canceled) || ran.Load() {
-		t.Fatalf("abandoned fence: %v, ran=%v", err, ran.Load())
+	if err := recv(t, done); !errors.Is(err, context.Canceled) || runs.Load() != 1 {
+		t.Fatalf("abandoned fence: %v after %d runs", err, runs.Load())
 	}
 }
 
@@ -214,6 +280,21 @@ func TestPGStoresOnOnePoolShareFenceSlots(t *testing.T) {
 	e.store(params).Close()
 	c := e.store(params)
 	wantErr(t, c.withFence(ctx, p3.ID, fenceBounded, noop), ErrBusy)
+	// So does the last of them: its fences still hold connections of a pool
+	// that another service keeps open.
+	other, err := pgshared.Open(ctx, a.pool.Config().ConnString())
+	if err != nil || other != a.pool {
+		t.Fatalf("second holder of the pool: %v", err)
+	}
+	defer pgshared.Release(other)
+	for _, s := range []*Store{a, b, c} {
+		s.Close()
+	}
+	b = e.store(params)
+	if b.pool != other {
+		t.Fatal("the reopened store does not share the pool")
+	}
+	wantErr(t, b.withFence(ctx, p3.ID, fenceBounded, noop), ErrBusy)
 	h2.finish(t)
 	wantErr(t, b.withFence(ctx, p1.ID, fenceBounded, noop), ErrBusy) // the project slot
 	h1.finish(t)

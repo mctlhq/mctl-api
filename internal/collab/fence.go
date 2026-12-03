@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
+	"weak"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -33,6 +35,10 @@ import (
 // Releases and revocations hold the same row lock, so once a revoke, removal,
 // archive or unshare has returned success no release linearized later
 // succeeds. Content of an earlier release may still be in transit.
+//
+// A bounded fence that finds the owner role not loaded rolls back, loads it
+// holding nothing and runs fn once more, so fn must set its results afresh on
+// every run and have no effect outside tx.
 //
 // Rules for fn: do no network or file I/O, take no other project lock and never acquire
 // a second pool connection (that includes calling Access or another Store
@@ -121,23 +127,35 @@ func (s *Store) lockAskPrincipals(ctx context.Context, tx pgx.Tx, projectID, sen
 func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	bounded := class != fenceDeescalate
-	if bounded {
-		// The owner role is decided under the lock, from memory. Whatever has
-		// to be read for that is read here, where a stalled file system holds
-		// no slot, connection or lock. De-escalations read no role.
-		if s.roles != nil {
-			s.roles.LoadPrincipalMembership()
-		}
-		// Slots come before the pool connection: a waiter holds none.
-		release, err := s.slots.acquire(ctx, projectID, s.globalFenceSlots)
-		if err != nil {
-			return err
-		}
-		defer release()
+	if class == fenceDeescalate {
+		return s.fenceTx(ctx, projectID, false, before, fn)
 	}
-	err := s.fenceTx(ctx, projectID, bounded, before, fn)
-	if bounded && isLockTimeout(err) {
+	wait := fenceSlotWait
+	err := s.boundedFence(ctx, projectID, &wait, before, fn)
+	if !errors.Is(err, ErrOwnerRoleUnavailable) || s.roles == nil || ctx.Err() != nil {
+		return err
+	}
+	// The owner role is decided under the lock, from memory, and none was
+	// loaded that may answer. Load it here, where a stalled file system holds
+	// no slot, connection or lock, and decide everything again, once. A fence
+	// that needs no role, or finds one loaded, reads no file.
+	s.roles.LoadPrincipalMembership()
+	return s.boundedFence(ctx, projectID, &wait, before, fn)
+}
+
+// boundedFence is one attempt of a bounded fence. wait is what is left of the
+// slot wait of the whole call.
+func (s *Store) boundedFence(ctx context.Context, projectID string, wait *time.Duration, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) error {
+	// Slots come before the pool connection: a waiter holds none.
+	start := time.Now()
+	release, err := s.slots.acquire(ctx, projectID, s.globalFenceSlots, *wait)
+	*wait -= time.Since(start)
+	if err != nil {
+		return err
+	}
+	defer release()
+	err = s.fenceTx(ctx, projectID, true, before, fn)
+	if isLockTimeout(err) {
 		return fmt.Errorf("%w: lock timeout", ErrBusy)
 	}
 	return err
@@ -204,38 +222,35 @@ type fenceSlots struct {
 	global   chan struct{}
 	projects map[string]*projectSlot
 	now      func() time.Time // tests only; nil is time.Now
-	stores   int              // open stores on the pool, guarded by poolSlots
 }
 
 // poolSlots holds the limiter of each pool. The reserved connections are a
-// property of the pool, so stores that share one (pgshared) share its limiter.
+// property of the pool, so stores that share one (pgshared) share its limiter,
+// and it lasts as long as the pool does: fences of a closing store still hold
+// connections of a pool that others go on using.
 var poolSlots = struct {
 	sync.Mutex
-	byPool map[*pgxpool.Pool]*fenceSlots
-}{byPool: map[*pgxpool.Pool]*fenceSlots{}}
+	byPool map[weak.Pointer[pgxpool.Pool]]*fenceSlots
+}{byPool: map[weak.Pointer[pgxpool.Pool]]*fenceSlots{}}
 
-// openFenceSlots returns the limiter of pool. Each call is paired with one
-// closeFenceSlots.
-func openFenceSlots(pool *pgxpool.Pool) *fenceSlots {
+// fenceSlotsFor returns the limiter of pool.
+func fenceSlotsFor(pool *pgxpool.Pool) *fenceSlots {
+	key := weak.Make(pool)
 	poolSlots.Lock()
 	defer poolSlots.Unlock()
-	f := poolSlots.byPool[pool]
+	f := poolSlots.byPool[key]
 	if f == nil {
 		f = &fenceSlots{}
-		poolSlots.byPool[pool] = f
+		poolSlots.byPool[key] = f
+		runtime.AddCleanup(pool, dropFenceSlots, key)
 	}
-	f.stores++
 	return f
 }
 
-func closeFenceSlots(pool *pgxpool.Pool) {
+func dropFenceSlots(key weak.Pointer[pgxpool.Pool]) {
 	poolSlots.Lock()
 	defer poolSlots.Unlock()
-	if f := poolSlots.byPool[pool]; f != nil {
-		if f.stores--; f.stores == 0 {
-			delete(poolSlots.byPool, pool)
-		}
-	}
+	delete(poolSlots.byPool, key)
 }
 
 type projectSlot struct {
@@ -243,19 +258,17 @@ type projectSlot struct {
 	refs int // holders and waiters; the entry is dropped at zero
 }
 
-// acquire takes the project slot, then a global one, waiting at most
-// fenceSlotWait for both together. No slot in time is ErrBusy; a cancelled
-// caller gets its context error.
-func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() int) (func(), error) {
-	deadline := f.clock().Add(fenceSlotWait)
-	wait := time.NewTimer(fenceSlotWait)
-	defer wait.Stop()
+// acquire takes the project slot, then a global one, waiting at most budget for
+// both together. No slot in time is ErrBusy; a cancelled caller gets its
+// context error.
+func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() int, budget time.Duration) (func(), error) {
+	deadline := f.clock().Add(budget)
 	p, global := f.ref(projectID, size)
-	if err := takeSlot(ctx, p.ch, wait.C); err != nil {
+	if err := f.takeSlot(ctx, p.ch, deadline); err != nil {
 		f.unref(projectID, p)
 		return nil, err
 	}
-	if err := takeSlot(ctx, global, wait.C); err != nil {
+	if err := f.takeSlot(ctx, global, deadline); err != nil {
 		<-p.ch
 		f.unref(projectID, p)
 		return nil, err
@@ -265,8 +278,8 @@ func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() 
 		<-p.ch
 		f.unref(projectID, p)
 	}
-	// A select picks at random among ready cases, so a slot may have been
-	// taken by a caller that is already late or gone.
+	// A free slot is taken without looking at the caller, and a select picks
+	// at random among ready cases, so the caller may be late or gone.
 	if err := ctx.Err(); err != nil {
 		release()
 		return nil, fmt.Errorf("collab: fence slot: %w", err)
@@ -285,11 +298,24 @@ func (f *fenceSlots) clock() time.Time {
 	return time.Now()
 }
 
-func takeSlot(ctx context.Context, slot chan struct{}, expired <-chan time.Time) error {
+// takeSlot waits for slot until deadline, which one call shares between its
+// waits. A deadline already passed is refused without waiting.
+func (f *fenceSlots) takeSlot(ctx context.Context, slot chan struct{}, deadline time.Time) error {
+	left := deadline.Sub(f.clock())
+	if left <= 0 {
+		return fmt.Errorf("%w: no fence slot", ErrBusy)
+	}
 	select {
 	case slot <- struct{}{}:
 		return nil
-	case <-expired:
+	default:
+	}
+	expired := time.NewTimer(left)
+	defer expired.Stop()
+	select {
+	case slot <- struct{}{}:
+		return nil
+	case <-expired.C:
 		return fmt.Errorf("%w: no fence slot", ErrBusy)
 	case <-ctx.Done():
 		return fmt.Errorf("collab: fence slot: %w", ctx.Err())

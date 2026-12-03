@@ -31,8 +31,8 @@ type OwnerRoleReader interface {
 	// nothing.
 	MemberRolesForPrincipal(tenant, principalID string) ([][]string, error)
 	// LoadPrincipalMembership does whatever reading a following
-	// LoadedMemberRolesForPrincipal needs. A bounded fence calls it before it
-	// takes a slot, a connection or the project lock.
+	// LoadedMemberRolesForPrincipal needs. A bounded fence that finds nothing
+	// loaded calls it holding no slot, connection or lock.
 	LoadPrincipalMembership()
 	// LoadedMemberRolesForPrincipal answers as MemberRolesForPrincipal does
 	// but from memory only: no I/O and no waiting. What it would have to read

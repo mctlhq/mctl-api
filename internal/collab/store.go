@@ -92,14 +92,13 @@ func NewStore(ctx context.Context, connStr string, opts ...Option) (*Store, erro
 		return nil, err
 	}
 	s.pool = pool
-	s.slots = openFenceSlots(pool)
+	s.slots = fenceSlotsFor(pool)
 	return s, nil
 }
 
 // Close releases the pool.
 func (s *Store) Close() {
 	s.releaseOnce.Do(func() {
-		closeFenceSlots(s.pool)
 		pgshared.Release(s.pool)
 	})
 }

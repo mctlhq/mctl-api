@@ -17,9 +17,11 @@ package collab
 import (
 	"context"
 	"errors"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -229,7 +231,7 @@ func TestRequireOwnerInTxReadsTheStoredOwner(t *testing.T) {
 func TestFenceSlotWaitCoversBothSlots(t *testing.T) {
 	var f fenceSlots
 	size := func() int { return 1 }
-	release, err := f.acquire(context.Background(), "a", size)
+	release, err := f.acquire(context.Background(), "a", size, fenceSlotWait)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +243,7 @@ func TestFenceSlotWaitCoversBothSlots(t *testing.T) {
 	time.AfterFunc(1500*time.Millisecond, func() { <-b.ch })
 
 	start := time.Now()
-	_, err = f.acquire(context.Background(), "b", size)
+	_, err = f.acquire(context.Background(), "b", size, fenceSlotWait)
 	if elapsed := time.Since(start); !errors.Is(err, ErrBusy) || elapsed < 1900*time.Millisecond || elapsed > 3*time.Second {
 		t.Fatalf("project slot late, global slot full: %v after %s, want busy after 2s", err, elapsed)
 	}
@@ -267,7 +269,7 @@ func TestFenceSlotAdmissionIsRechecked(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	for range 200 {
-		if _, err := f.acquire(ctx, "a", size); !errors.Is(err, context.Canceled) || errors.Is(err, ErrBusy) {
+		if _, err := f.acquire(ctx, "a", size, fenceSlotWait); !errors.Is(err, context.Canceled) || errors.Is(err, ErrBusy) {
 			t.Fatalf("cancelled caller: %v", err)
 		}
 		idle(&f)
@@ -286,7 +288,7 @@ func TestFenceSlotAdmissionIsRechecked(t *testing.T) {
 			}
 			return start.Add(c.after)
 		}}
-		release, err := f.acquire(context.Background(), "a", size)
+		release, err := f.acquire(context.Background(), "a", size, fenceSlotWait)
 		if c.busy != errors.Is(err, ErrBusy) || c.busy != (release == nil) {
 			t.Fatalf("resumed after %s: %v", c.after, err)
 		}
@@ -297,32 +299,63 @@ func TestFenceSlotAdmissionIsRechecked(t *testing.T) {
 	}
 }
 
-// The limiter of a pool lives while a store on the pool is open.
+// One deadline covers both waits: what is past when the second one starts is
+// refused at once, not waited for again.
+func TestFenceSlotDeadlineIsAbsolute(t *testing.T) {
+	size := func() int { return 1 }
+	start := time.Now()
+	calls := 0
+	// The deadline is set and the project slot taken at start; the caller
+	// resumes only after the deadline, with the global slot still occupied.
+	f := fenceSlots{now: func() time.Time {
+		if calls++; calls <= 2 {
+			return start
+		}
+		return start.Add(fenceSlotWait)
+	}}
+	_, global := f.ref("other", size)
+	global <- struct{}{}
+	_, err := f.acquire(context.Background(), "a", size, fenceSlotWait)
+	if elapsed := time.Since(start); !errors.Is(err, ErrBusy) || elapsed > time.Second {
+		t.Fatalf("expired deadline: %v after %s, want busy at once", err, elapsed)
+	}
+}
+
+// A pool has one limiter for as long as it lives, whatever stores come and go.
 func TestFenceSlotsArePerPool(t *testing.T) {
 	one, two := &pgxpool.Pool{}, &pgxpool.Pool{}
-	a, b := openFenceSlots(one), openFenceSlots(one)
-	other := openFenceSlots(two)
-	if a != b || a == other {
+	a := fenceSlotsFor(one)
+	if fenceSlotsFor(one) != a || fenceSlotsFor(two) == a {
 		t.Fatal("limiters are not one per pool")
 	}
-	closeFenceSlots(one)
-	if openFenceSlots(one) != a {
-		t.Fatal("limiter dropped while a store was open")
+	runtime.KeepAlive(two)
+
+	// The entry goes with the pool.
+	var key weak.Pointer[pgxpool.Pool]
+	func() {
+		p := &pgxpool.Pool{}
+		fenceSlotsFor(p)
+		key = weak.Make(p)
+	}()
+	held := func() bool {
+		poolSlots.Lock()
+		defer poolSlots.Unlock()
+		_, ok := poolSlots.byPool[key]
+		return ok
 	}
-	closeFenceSlots(one)
-	closeFenceSlots(one)
-	closeFenceSlots(two)
-	poolSlots.Lock()
-	defer poolSlots.Unlock()
-	if poolSlots.byPool[one] != nil || poolSlots.byPool[two] != nil {
-		t.Fatal("limiter of a closed pool kept")
+	for deadline := time.Now().Add(5 * time.Second); held(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("limiter of a collected pool kept")
+		}
+		runtime.GC()
 	}
+	runtime.KeepAlive(one)
 }
 
 func TestFenceSlotsForgetIdleProjects(t *testing.T) {
 	var f fenceSlots
 	size := func() int { return 1 }
-	release, err := f.acquire(context.Background(), "a", size)
+	release, err := f.acquire(context.Background(), "a", size, fenceSlotWait)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -331,7 +364,7 @@ func TestFenceSlotsForgetIdleProjects(t *testing.T) {
 	for _, project := range []string{"a", "b"} {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if _, err := f.acquire(ctx, project, size); !errors.Is(err, context.Canceled) || errors.Is(err, ErrBusy) {
+		if _, err := f.acquire(ctx, project, size, fenceSlotWait); !errors.Is(err, context.Canceled) || errors.Is(err, ErrBusy) {
 			t.Fatalf("cancelled waiter on %s: %v", project, err)
 		}
 	}
