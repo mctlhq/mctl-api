@@ -72,8 +72,16 @@ var (
 	collabPrincipalRe = regexp.MustCompile(`^prn_[0-9A-HJKMNP-TV-Z]{26}$`)
 )
 
-// collabDecideURLPrefix is the only prefix a returned decide_url may have.
-var collabDecideURLPrefix = auth.ConnectBaseURL + "/collab/"
+// Decide pages a request tool may return, by tool: the host is fixed and the
+// path is the page prefix plus one record id of the matching kind.
+var (
+	collabInvitationIDRe = regexp.MustCompile(`^cinv_[0-9A-HJKMNP-TV-Z]{26}$`)
+)
+
+const (
+	collabInvitationPage = "/collab/invitations/"
+	collabGrantPage      = "/collab/grants/"
+)
 
 const collabRequestNote = `The record stays pending. The person must open the returned decide_url and sign in to confirm it; this tool cannot confirm, accept or activate anything.`
 
@@ -136,9 +144,35 @@ func collabRouteFor(tool string) collabRoute {
 	panic("collab: no route for tool " + tool) // programming error, caught by tests
 }
 
-// collabCheckDecideURL refuses a REST body whose decide_url is not under the
-// Connect base. needURL also refuses a body without one.
-func collabCheckDecideURL(body []byte, needURL bool) *mcplib.CallToolResult {
+// collabDecideURLValid reports whether raw is exactly the decide page of one
+// record of the kind the tool creates: https, the Connect host with no port,
+// no userinfo, query or fragment, and a path that is the page prefix plus a
+// well-formed record id. A prefix match alone would accept any path under
+// /collab/ and any query string.
+func collabDecideURLValid(raw, tool string) bool {
+	if strings.ContainsAny(raw, "#?") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Host != auth.ConnectHost || u.User != nil ||
+		u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" {
+		return false
+	}
+	switch tool {
+	case "mctl_request_collab_invitation":
+		id, ok := strings.CutPrefix(u.Path, collabInvitationPage)
+		return ok && collabInvitationIDRe.MatchString(id)
+	case "mctl_request_collab_grant":
+		id, ok := strings.CutPrefix(u.Path, collabGrantPage)
+		return ok && collabGrantIDRe.MatchString(id)
+	}
+	return false
+}
+
+// collabCheckDecideURL refuses a REST body whose decide_url is not the decide
+// page of a record of the kind the tool creates. needURL also refuses a body
+// without one.
+func collabCheckDecideURL(body []byte, tool string, needURL bool) *mcplib.CallToolResult {
 	var v struct {
 		DecideURL *string `json:"decide_url"`
 	}
@@ -149,7 +183,7 @@ func collabCheckDecideURL(body []byte, needURL bool) *mcplib.CallToolResult {
 		}
 		return nil
 	}
-	if !strings.HasPrefix(*v.DecideURL, collabDecideURLPrefix) {
+	if !collabDecideURLValid(*v.DecideURL, tool) {
 		return mcplib.NewToolResultError("collab_decide_url_untrusted: the response decide_url is not a Connect decide page")
 	}
 	return nil
@@ -167,9 +201,18 @@ func (s *Server) collabCall(ctx context.Context, rt collabRoute, vars map[string
 	}
 	needURL := rt.tool == "mctl_request_collab_invitation" || rt.tool == "mctl_request_collab_grant"
 	if rt.class == collabClassRequest {
-		if errRes := collabCheckDecideURL(out, needURL); errRes != nil {
+		if errRes := collabCheckDecideURL(out, rt.tool, needURL); errRes != nil {
 			return errRes, nil
 		}
+	}
+	if needURL {
+		// The first block is the REST body unchanged; the second is a fixed
+		// reminder that reaches the model on every call, not only in the tool
+		// description, so a decide_url is never mistaken for a decision.
+		return &mcplib.CallToolResult{Content: []mcplib.Content{
+			mcplib.NewTextContent(string(out)),
+			mcplib.NewTextContent(collabRequestNote),
+		}}, nil
 	}
 	return mcplib.NewToolResultText(string(out)), nil
 }

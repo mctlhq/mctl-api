@@ -34,3 +34,6 @@ func (s *Server) ConnectRequest(ctx context.Context, method, path string) ([]byt
 func (s *Server) ConnectCall(ctx context.Context, method, path string, body any) ([]byte, error) {
 	return s.connectCall(ctx, method, path, body)
 }
+
+// CollabRequestNote exposes the fixed must-open reminder to the external tests.
+const CollabRequestNote = collabRequestNote

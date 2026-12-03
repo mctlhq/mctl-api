@@ -578,28 +578,111 @@ func TestLeaveUsesCallersOwnPrincipal(t *testing.T) {
 	}
 }
 
+// decideEnv answers every non-/mcp request with one fixed JSON body.
+func decideEnv(t *testing.T, body string) *collabEnv {
+	t.Helper()
+	e := newCollabEnv(t, envOpts{})
+	e.rewire = func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/mcp" {
+			return false
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(body))
+		return true
+	}
+	return e
+}
+
+// callBlocks returns the text content blocks of one tool call.
+func (e *collabEnv) callBlocks(tok, name string, args map[string]any) (bool, []string) {
+	e.t.Helper()
+	code, body := isoRPC(e.t, e.ts.URL, auth.ConnectHost, "/mcp", tok, "tools/call", map[string]any{"name": name, "arguments": args})
+	if code != http.StatusOK {
+		return true, []string{body}
+	}
+	if i := strings.Index(body, "data:"); i >= 0 {
+		body = strings.TrimSpace(body[i+5:])
+	}
+	var rpc struct {
+		Result *mcplib.CallToolResult `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(body), &rpc); err != nil || rpc.Result == nil {
+		e.t.Fatalf("decode %s: %v", body, err)
+	}
+	var out []string
+	for _, c := range rpc.Result.Content {
+		if tc, ok := c.(mcplib.TextContent); ok {
+			out = append(out, tc.Text)
+		}
+	}
+	return rpc.Result.IsError, out
+}
+
 func TestCollabDecideURLOnlyFromRESTWithConnectPrefix(t *testing.T) {
-	for _, bad := range []string{
-		`{"id":"cgr_1","decide_url":"https://evil.example/collab/grants/cgr_1"}`,
-		`{"id":"cgr_1","decide_url":"https://connect.mctl.ai/other"}`,
-		`{"id":"cgr_1"}`,
-	} {
-		e := newCollabEnv(t, envOpts{})
-		e.rewire = func(w http.ResponseWriter, r *http.Request) bool {
-			if r.URL.Path == "/mcp" {
-				return false
-			}
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(bad))
-			return true
+	const inv, grant = "mctl_request_collab_invitation", "mctl_request_collab_grant"
+	invURL := auth.ConnectBaseURL + "/collab/invitations/" + cInvite
+	grantURL := auth.ConnectBaseURL + "/collab/grants/" + cGrant
+	bad := []struct{ tool, url string }{
+		{grant, "https://evil.example/collab/grants/" + cGrant},
+		{grant, auth.ConnectBaseURL + "/other"},
+		{grant, auth.ConnectBaseURL + "/collab/anything"},
+		{grant, auth.ConnectBaseURL + "/collab/grants/cgr_1"},
+		{grant, grantURL + "?next=https://evil.example"},
+		{grant, grantURL + "#x"},
+		{grant, grantURL + "/extra"},
+		{grant, "http://connect.mctl.ai/collab/grants/" + cGrant},
+		{grant, "https://connect.mctl.ai:8443/collab/grants/" + cGrant},
+		{grant, "https://user@connect.mctl.ai/collab/grants/" + cGrant},
+		{grant, "https://connect.mctl.ai.evil.example/collab/grants/" + cGrant},
+		{grant, "https://CONNECT.mctl.ai/collab/grants/" + cGrant},
+		{grant, invURL}, // the right host and shape, the wrong kind for this tool
+		{inv, grantURL},
+		{inv, auth.ConnectBaseURL + "/collab/invitations/cinv_1"},
+		{inv, invURL + "?x=1"},
+	}
+	for _, c := range bad {
+		e := decideEnv(t, `{"id":"x","decide_url":"`+c.url+`"}`)
+		isErr, text := e.call(e.token(cPrnA), c.tool, validArgs(c.tool))
+		if !isErr || strings.Contains(text, "evil.example") || strings.Contains(text, "/collab/") {
+			t.Fatalf("%s accepted decide_url %q: err=%v text=%s", c.tool, c.url, isErr, text)
 		}
-		for _, name := range []string{"mctl_request_collab_grant", "mctl_request_collab_invitation"} {
-			isErr, text := e.call(e.token(cPrnA), name, validArgs(name))
-			if !isErr || strings.Contains(text, "evil.example") || strings.Contains(text, "connect.mctl.ai/other") {
-				t.Fatalf("%s with %s: err=%v text=%s", name, bad, isErr, text)
-			}
+	}
+	for _, tool := range []string{grant, inv} {
+		e := decideEnv(t, `{"id":"cgr_1"}`)
+		if isErr, _ := e.call(e.token(cPrnA), tool, validArgs(tool)); !isErr {
+			t.Fatalf("%s accepted a body without decide_url", tool)
 		}
+	}
+	for _, c := range []struct{ tool, url string }{{grant, grantURL}, {inv, invURL}} {
+		e := decideEnv(t, `{"id":"x","decide_url":"`+c.url+`"}`)
+		if isErr, text := e.call(e.token(cPrnA), c.tool, validArgs(c.tool)); isErr {
+			t.Fatalf("%s refused its own decide page %q: %s", c.tool, c.url, text)
+		}
+	}
+}
+
+func TestCollabRequestToolsCarryMustOpenNoteEveryCall(t *testing.T) {
+	grantURL := auth.ConnectBaseURL + "/collab/grants/" + cGrant
+	invURL := auth.ConnectBaseURL + "/collab/invitations/" + cInvite
+	for _, c := range []struct{ tool, url string }{{"mctl_request_collab_grant", grantURL}, {"mctl_request_collab_invitation", invURL}} {
+		body := `{"id":"x","decide_url":"` + c.url + `"}`
+		e := decideEnv(t, body)
+		isErr, blocks := e.callBlocks(e.token(cPrnA), c.tool, validArgs(c.tool))
+		if isErr || len(blocks) != 2 {
+			t.Fatalf("%s: err=%v blocks=%q", c.tool, isErr, blocks)
+		}
+		if blocks[0] != body {
+			t.Fatalf("%s: first block is not the REST body unchanged: %q", c.tool, blocks[0])
+		}
+		if blocks[1] != mctlmcp.CollabRequestNote || !strings.Contains(blocks[1], "must open") || !strings.Contains(blocks[1], "cannot confirm") {
+			t.Fatalf("%s: second block = %q", c.tool, blocks[1])
+		}
+	}
+	// A read tool gets exactly one block: the note belongs to the request tools.
+	e := newCollabEnv(t, envOpts{})
+	if isErr, blocks := e.callBlocks(e.token(cPrnA), "mctl_list_collab_projects", map[string]any{}); isErr || len(blocks) != 1 {
+		t.Fatalf("list tool: err=%v blocks=%q", isErr, blocks)
 	}
 }
 
