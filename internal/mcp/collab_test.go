@@ -201,6 +201,8 @@ type envOpts struct {
 	apiToken string
 	notReady bool
 	noStore  bool
+	// writeTimeout is the WriteTimeout of the server under test.
+	writeTimeout time.Duration
 }
 
 func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
@@ -224,7 +226,7 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 		})
 	}
 	var router http.Handler
-	e.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	e.ts = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(strings.NewReader(string(b)))
 		e.mu.Lock()
@@ -236,6 +238,8 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 		}
 		router.ServeHTTP(w, r)
 	}))
+	e.ts.Config.WriteTimeout = eo.writeTimeout
+	e.ts.Start()
 	t.Cleanup(e.ts.Close)
 	e.srv = mctlmcp.NewServer(e.ts.URL, eo.apiToken)
 	opts := api.Options{OAuthServer: e.o, AuthMiddleware: mw, AuditLog: audit.NewLogger(),

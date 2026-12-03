@@ -51,6 +51,8 @@ type collabRoute struct {
 }
 
 // collabToolRoutes is the single source of what the eleven tools can reach.
+// The tools of a feature list theirs in collabSnapshotRoutes and
+// collabInboxRoutes.
 var collabToolRoutes = []collabRoute{
 	{"mctl_list_collab_projects", http.MethodGet, "/api/v1/collab/projects", collabClassRead},
 	{"mctl_get_collab_project", http.MethodGet, "/api/v1/collab/projects/{id}", collabClassRead},
@@ -72,16 +74,28 @@ var (
 	collabPrincipalRe = regexp.MustCompile(`^prn_[0-9A-HJKMNP-TV-Z]{26}$`)
 )
 
-// Decide pages a request tool may return, by tool: the host is fixed and the
-// path is the page prefix plus one record id of the matching kind.
 var (
 	collabInvitationIDRe = regexp.MustCompile(`^cinv_[0-9A-HJKMNP-TV-Z]{26}$`)
+	collabSnapshotIDRe   = regexp.MustCompile(`^csn_[0-9A-HJKMNP-TV-Z]{26}$`)
+	collabRequestIDRe    = regexp.MustCompile(`^creq_[0-9A-HJKMNP-TV-Z]{26}$`)
 )
 
-const (
-	collabInvitationPage = "/collab/invitations/"
-	collabGrantPage      = "/collab/grants/"
-)
+// collabDecidePage is the page of one kind of record: the path prefix and the
+// shape of the record id after it.
+type collabDecidePage struct {
+	prefix string
+	id     *regexp.Regexp
+}
+
+// collabDecidePages lists the tools whose record a person decides on a page.
+// Such a tool's response must carry a decide_url of its own page; no other
+// tool may return one. The host is fixed.
+var collabDecidePages = map[string]collabDecidePage{
+	"mctl_request_collab_invitation": {"/collab/invitations/", collabInvitationIDRe},
+	"mctl_request_collab_grant":      {"/collab/grants/", collabGrantIDRe},
+	"mctl_stage_collab_snapshot":     {"/collab/publications/", collabSnapshotIDRe},
+	"mctl_stage_collab_reply":        {"/collab/replies/", collabRequestIDRe},
+}
 
 const collabRequestNote = `The record stays pending. The person must open the returned decide_url and sign in to confirm it; this tool cannot confirm, accept or activate anything.`
 
@@ -136,9 +150,11 @@ func collabPath(template string, vars map[string]string) string {
 }
 
 func collabRouteFor(tool string) collabRoute {
-	for _, r := range collabToolRoutes {
-		if r.tool == tool {
-			return r
+	for _, table := range [][]collabRoute{collabToolRoutes, collabSnapshotRoutes, collabInboxRoutes} {
+		for _, r := range table {
+			if r.tool == tool {
+				return r
+			}
 		}
 	}
 	panic("collab: no route for tool " + tool) // programming error, caught by tests
@@ -158,15 +174,12 @@ func collabDecideURLValid(raw, tool string) bool {
 		u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || u.RawPath != "" {
 		return false
 	}
-	switch tool {
-	case "mctl_request_collab_invitation":
-		id, ok := strings.CutPrefix(u.Path, collabInvitationPage)
-		return ok && collabInvitationIDRe.MatchString(id)
-	case "mctl_request_collab_grant":
-		id, ok := strings.CutPrefix(u.Path, collabGrantPage)
-		return ok && collabGrantIDRe.MatchString(id)
+	page, ok := collabDecidePages[tool]
+	if !ok {
+		return false
 	}
-	return false
+	id, ok := strings.CutPrefix(u.Path, page.prefix)
+	return ok && page.id.MatchString(id)
 }
 
 // collabCheckDecideURL refuses a REST body whose decide_url is not the decide
@@ -199,8 +212,8 @@ func (s *Server) collabCall(ctx context.Context, rt collabRoute, vars map[string
 	if err != nil {
 		return mcplib.NewToolResultError(err.Error()), nil
 	}
-	needURL := rt.tool == "mctl_request_collab_invitation" || rt.tool == "mctl_request_collab_grant"
-	if rt.class == collabClassRequest {
+	_, needURL := collabDecidePages[rt.tool]
+	if needURL || rt.class == collabClassRequest {
 		if errRes := collabCheckDecideURL(out, rt.tool, needURL); errRes != nil {
 			return errRes, nil
 		}

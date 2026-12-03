@@ -128,6 +128,25 @@ The tools are the single source `collabToolRoutes` in `internal/mcp/collab.go`.
 No tool confirms an invitation or activates a grant; those happen only on the decide
 pages after a fresh interactive sign-in.
 
+## Connect transport limits
+
+A `POST /mcp` body on the Connect host is read and checked before mcp-go decodes
+it (`connectMCPRawInput` in `internal/api/connect_host.go`):
+
+- more than 2 MiB: HTTP 413 `collab_content_too_large`;
+- not strict JSON (invalid UTF-8, a lone surrogate escape, a duplicate key, a BOM,
+  trailing bytes, nesting deeper than 32), or not readable in full: HTTP 400
+  `collab_invalid`.
+
+An accepted body is passed on byte for byte. Each tool's loopback call
+(`connectCall`) has its own bounds, reported as tool errors:
+
+- `collab_transport_timeout`: no complete answer within 20 seconds. This is not a
+  refusal. The outcome is unknown: read the current state before retrying.
+- `collab_response_too_large`: the answer exceeds 4 MiB. It is not relayed, so a
+  cut answer is never presented as a shorter one. The request itself may have been
+  applied.
+
 ## Connecting a client
 
 These are the intended commands for a later, separately approved pilot; they were
