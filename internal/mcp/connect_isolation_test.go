@@ -96,7 +96,7 @@ func TestConnectRegistryIsolationAndLoopback(t *testing.T) {
 	collab := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		collabCalls++
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"collab":"pong","host":"` + r.Host + `"}`))
+		_ = json.NewEncoder(w).Encode(map[string]string{"collab": "pong", "host": r.Host})
 	})
 	// The Server's loopback target is the test server itself, which serves the
 	// real router once the Server (and so the Connect handler) exists.

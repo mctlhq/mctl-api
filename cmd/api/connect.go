@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"strings"
 
 	"github.com/mctlhq/mctl-api/internal/api"
 	"github.com/mctlhq/mctl-api/internal/auth"
@@ -32,12 +31,17 @@ import (
 // host collides with the reserved Connect host.
 func configureConnect(o *auth.OAuthServer, basket *api.GlovoBasketRoutes, mcp http.Handler) (*api.ConnectRoutes, error) {
 	const ready = false // M1e derives it from COLLAB_ENABLED and principal mode.
+	if o == nil {
+		return nil, fmt.Errorf("connect: no OAuth server")
+	}
 	o.ConnectReady = ready
 	if err := o.ValidateConnectCollisions(); err != nil {
 		return nil, err
 	}
-	if basket != nil && strings.EqualFold(strings.TrimSuffix(basket.Host, "."), auth.ConnectHost) {
-		return nil, fmt.Errorf("the Glovo basket host %q equals the reserved Connect host", basket.Host)
+	if basket != nil {
+		if isConnect, _ := auth.NormalizeConnectHost(basket.Host); isConnect {
+			return nil, fmt.Errorf("the Glovo basket host %q equals the reserved Connect host", basket.Host)
+		}
 	}
 	slog.Info("connect: not ready (COLLAB_ENABLED not wired until M1e); connect.mctl.ai answers 503")
 	return &api.ConnectRoutes{Ready: ready, MCP: mcp}, nil

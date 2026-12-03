@@ -379,3 +379,71 @@ func TestDefaultConnectIsNotReady(t *testing.T) {
 		}
 	}
 }
+
+// Condition C1 of the M1b review: tool-to-REST calls arrive over loopback, so
+// the Connect router's per-IP budget must not count loopback peers (it would be
+// one bucket shared by every user), while a real client address is still
+// limited.
+func TestConnectRouterLoopbackNotCountedByPerIPLimit(t *testing.T) {
+	h := newConnectHarness(t, true, nil, false)
+	probe := func(remote string) (limited int) {
+		for i := 0; i < 150; i++ {
+			req := httptest.NewRequest("GET", "/.well-known/oauth-protected-resource", nil)
+			req.Host = auth.ConnectHost
+			req.RemoteAddr = remote
+			rec := httptest.NewRecorder()
+			h.router.ServeHTTP(rec, req)
+			if rec.Code == http.StatusTooManyRequests {
+				limited++
+			}
+		}
+		return limited
+	}
+	if n := probe("127.0.0.1:4000"); n != 0 {
+		t.Fatalf("loopback peer was rate limited %d times", n)
+	}
+	if n := probe("192.0.2.7:4000"); n == 0 {
+		t.Fatal("a non-loopback peer was never rate limited: the per-IP limiter is not active")
+	}
+}
+
+// forgeConnectVariant signs an otherwise valid Connect token with the given
+// secret, issuer and expiry, to stand for a token this server did not mint.
+func forgeConnectVariant(secret []byte, iss string, exp time.Time) string {
+	enc := base64.RawURLEncoding
+	hdr, _ := json.Marshal(map[string]string{"alg": "HS256", "typ": "JWT"})
+	body, _ := json.Marshal(map[string]any{"iss": iss, "sub": "dan", "groups": []string{},
+		"aud": []string{auth.ConnectResource}, "iat": time.Now().Add(-time.Hour).Unix(), "exp": exp.Unix()})
+	in := enc.EncodeToString(hdr) + "." + enc.EncodeToString(body)
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte(in))
+	return in + "." + enc.EncodeToString(mac.Sum(nil))
+}
+
+// Condition C3: a Connect-audience token this server did not mint, or that has
+// expired, is an authentication failure on the Connect host (401 with the exact
+// metadata hint), not an audience refusal (403), and never reaches a handler.
+func TestConnectForeignTokenIsUnauthorizedWithHint(t *testing.T) {
+	h := newConnectHarness(t, true, nil, false)
+	const want = `Bearer resource_metadata="https://connect.mctl.ai/.well-known/oauth-protected-resource/mcp"`
+	cases := map[string]string{
+		"bad signature": forgeConnectVariant([]byte("another-secret"), connectTestBase, time.Now().Add(time.Hour)),
+		"wrong issuer":  forgeConnectVariant(connectTestSecret, "https://elsewhere.example", time.Now().Add(time.Hour)),
+		"expired":       forgeConnectVariant(connectTestSecret, connectTestBase, time.Now().Add(-time.Minute)),
+	}
+	for name, tok := range cases {
+		for _, p := range []string{"/mcp", "/api/v1/collab/x"} {
+			rec := h.do(auth.ConnectHost, "POST", p, tok)
+			if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != want {
+				t.Errorf("%s on %s = %d %q, want 401 %q", name, p, rec.Code, rec.Header().Get("WWW-Authenticate"), want)
+			}
+		}
+	}
+	if h.connect != 0 || h.collab != 0 || h.mainHits != 0 {
+		t.Fatalf("a foreign token reached a handler: connect=%d collab=%d main=%d", h.connect, h.collab, h.mainHits)
+	}
+	// Control: the same shape signed correctly is admitted, so the refusals above are not a harness artefact.
+	if rec := h.do(auth.ConnectHost, "POST", "/mcp", forgeConnectVariant(connectTestSecret, connectTestBase, time.Now().Add(time.Hour))); rec.Code != http.StatusOK {
+		t.Fatalf("a valid connect token = %d", rec.Code)
+	}
+}

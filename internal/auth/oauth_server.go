@@ -2580,6 +2580,9 @@ func (s *OAuthServer) verifyAccessToken(token string) (*jwtPayload, error) {
 			// Wins over an API entry in the same aud: fail closed.
 			payload.support = true
 		case payload.Audience.contains(s.accessAudience()):
+			// Deliberate second check: unreachable while the first case holds,
+			// and the only thing standing if that case is ever moved (the
+			// mutation run in docs/collaboration.md exercises exactly that).
 			if payload.Audience.contains(ConnectResource) {
 				return fail("aud_mismatch", errors.New("JWT audience is the connect resource, not this API"))
 			}

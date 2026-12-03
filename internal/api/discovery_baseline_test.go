@@ -75,12 +75,12 @@ func TestDiscoveryBaseline(t *testing.T) {
 				rec.Header().Get("Cache-Control"), rec.Body.String())
 			file := filepath.Join("testdata", "discovery", c.name+".golden")
 			if os.Getenv("UPDATE_DISCOVERY_BASELINE") == "1" {
-				if err := os.WriteFile(file, []byte(got), 0o644); err != nil {
+				if err := os.WriteFile(file, []byte(got), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
-			want, err := os.ReadFile(file)
+			want, err := os.ReadFile(filepath.Clean(file))
 			if err != nil {
 				t.Fatal(err)
 			}

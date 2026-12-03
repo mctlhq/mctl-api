@@ -104,7 +104,11 @@ func (h *Handlers) connectRouter() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders())
 	r.Use(metricsMiddleware())
-	r.Use(httprate.Limit(120, time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
+	// Connect tools call the collaboration routes back over loopback, so the
+	// per-IP budget would be one bucket shared by every user. Loopback peers
+	// are not counted here (as on the main router); the collaboration routes
+	// carry their own per-user limit.
+	r.Use(skipLoopbackRateLimit(httprate.Limit(120, time.Minute, httprate.WithKeyFuncs(keyByTrustedIP))))
 	r.Get("/.well-known/oauth-protected-resource", h.handleConnectResourceMeta)
 	r.Get("/.well-known/oauth-protected-resource/mcp", h.handleConnectResourceMeta)
 	authed := func(r chi.Router) {

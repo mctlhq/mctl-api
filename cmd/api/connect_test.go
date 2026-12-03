@@ -55,4 +55,12 @@ func TestConfigureConnectRefusesCollisions(t *testing.T) {
 	if _, err := configureConnect(o, &api.GlovoBasketRoutes{Host: "Connect.Mctl.AI"}, nil); err == nil {
 		t.Fatal("a Glovo basket host equal to the connect host was accepted")
 	}
+	// A port-qualified basket host names the reserved host too.
+	o = auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
+	if _, err := configureConnect(o, &api.GlovoBasketRoutes{Host: "connect.mctl.ai:443"}, nil); err == nil {
+		t.Fatal("a port-qualified Glovo basket host equal to the connect host was accepted")
+	}
+	if _, err := configureConnect(nil, nil, nil); err == nil {
+		t.Fatal("a nil OAuth server was accepted")
+	}
 }
