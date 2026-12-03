@@ -35,6 +35,9 @@ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:c
 .logo path{stroke:var(--primary)}.logo circle{fill:var(--primary)}.logo text{fill:var(--font)}
 h1{font-size:1.375rem;line-height:1.3;margin:1.5rem 0 .75rem}
 p{margin:0 0 .75rem;overflow-wrap:anywhere}
+.block h2{font-size:1rem;margin:1.25rem 0 .5rem;overflow-wrap:anywhere}
+.block pre{margin:0;padding:.75rem;border:1px solid var(--line);border-radius:.5rem;white-space:pre-wrap;overflow-wrap:anywhere;font:.875rem/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+.block mark{border:1px solid var(--warn);border-radius:.25rem;padding:0 .125rem;background:transparent;color:var(--warn)}
 .actions{display:flex;flex-direction:column;gap:.625rem;margin:1.5rem 0 0}
 .actions a,.actions button{display:block;width:100%;padding:.75rem 1rem;border:1px solid var(--primary);border-radius:.5rem;background:var(--primary);color:var(--on-primary);font:inherit;font-weight:600;text-align:center;text-decoration:none;cursor:pointer}
 .actions a.secondary,.actions button.secondary{background:transparent;color:var(--primary)}

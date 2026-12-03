@@ -16,9 +16,7 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -46,6 +44,9 @@ import (
 // are those of deploy_approval_page.go. Every link and the redirect URI use
 // auth.ConnectBaseURL, never the request's Host. Dark by default: mounted only
 // through Options.CollabPages into ConnectRoutes.Pages.
+//
+// What a page decides is a page kind (collab_page_kinds.go). The invitation
+// and grant kinds are in this file.
 
 // CollabPagesOptions configures the pages. All fields are needed; with any
 // missing the pages are not mounted.
@@ -61,8 +62,15 @@ type CollabPagesOptions struct {
 	Flow         flowstore.Store
 	Store        CollabPageStore
 
+	// Publications and Replies are the services of the snapshot publication
+	// and reply pages. A nil service leaves its pages out.
+	Publications collab.PublicationService
+	Replies      collab.ReplyApprovalService
+
 	// clock replaces time.Now in tests.
 	clock func() time.Time
+	// kinds adds page kinds in tests.
+	kinds []collabPageKind
 }
 
 func (o *CollabPagesOptions) enabled() bool {
@@ -79,6 +87,9 @@ type CollabPageStore interface {
 	AcceptInvitation(ctx context.Context, id, signer string) (collab.Invitation, error)
 	DeclineInvitation(ctx context.Context, id, signer string) (collab.Invitation, error)
 	ConfirmGrant(ctx context.Context, id, signer string) (collab.Grant, error)
+	// Access is how the grant page learns that the store does not allow a
+	// grant's operation, so that it does not offer to confirm it.
+	Access(ctx context.Context, projectID, callerPrincipal, operation string, now time.Time) (collab.Decision, error)
 }
 
 var _ CollabPageStore = (*collab.Store)(nil)
@@ -99,6 +110,8 @@ const (
 	collabUnknownSignIn   = "This sign-in is unknown, expired, already used, started in another browser, or replaced by a newer one started in this browser."
 	collabUnknownConfirm  = "This page is unknown, expired, already used, or was opened in another browser."
 
+	collabDecisionUnavailable = "That decision is not available here; nothing was decided."
+
 	collabKindInvitation = "invitation"
 	collabKindGrant      = "grant"
 )
@@ -107,16 +120,6 @@ var (
 	collabInvIDRe   = regexp.MustCompile(`^cinv_[0-9A-HJKMNP-TV-Z]{26}$`)
 	collabGrantIDRe = regexp.MustCompile(`^cgr_[0-9A-HJKMNP-TV-Z]{26}$`)
 )
-
-func collabIDValid(kind, id string) bool {
-	switch kind {
-	case collabKindInvitation:
-		return collabInvIDRe.MatchString(id)
-	case collabKindGrant:
-		return collabGrantIDRe.MatchString(id)
-	}
-	return false
-}
 
 type collabStartEntry struct {
 	Kind      string    `json:"kind"`
@@ -139,7 +142,8 @@ type collabDecider struct {
 	h    *Handlers
 	opts *CollabPagesOptions
 	lazyOIDCProvider
-	now func() time.Time
+	now   func() time.Time
+	kinds map[string]collabPageKind // by Kind
 }
 
 func newCollabDecider(h *Handlers, opts *CollabPagesOptions) *collabDecider {
@@ -147,7 +151,19 @@ func newCollabDecider(h *Handlers, opts *CollabPagesOptions) *collabDecider {
 	if opts.clock != nil {
 		now = opts.clock
 	}
-	return &collabDecider{h: h, opts: opts, lazyOIDCProvider: lazyOIDCProvider{issuer: opts.Issuer}, now: now}
+	d := &collabDecider{h: h, opts: opts, lazyOIDCProvider: lazyOIDCProvider{issuer: opts.Issuer}, now: now,
+		kinds: map[string]collabPageKind{}}
+	kinds := []collabPageKind{d.invitationKind(), d.grantKind()}
+	if opts.Publications != nil {
+		kinds = append(kinds, publicationPageKinds(d, opts.Publications)...)
+	}
+	if opts.Replies != nil {
+		kinds = append(kinds, replyPageKinds(d, opts.Replies)...)
+	}
+	for _, k := range append(kinds, opts.kinds...) {
+		d.kinds[k.Kind] = k
+	}
+	return d
 }
 
 func (d *collabDecider) put(ctx context.Context, kind, key string, v any, ttl time.Duration) error {
@@ -195,7 +211,13 @@ func setCollabCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
-var collabPage = shellPage("collab-decide", `{{if .SignIn}}<form class="actions" method="post" action="{{.SignIn.Action}}">
+// The newline after <pre> is deliberate: an HTML parser drops the first one,
+// which would otherwise be the first newline of the content.
+var collabPage = shellPage("collab-decide", `{{range .Blocks}}<section class="block"><h2>{{.Heading}}</h2>
+<p>{{.CountLine}}</p>
+<pre>
+{{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</pre></section>
+{{end}}{{if .SignIn}}<form class="actions" method="post" action="{{.SignIn.Action}}">
 <input type="hidden" name="kind" value="{{.SignIn.Kind}}">
 <input type="hidden" name="id" value="{{.SignIn.ID}}">
 <button type="submit">Sign in to review this</button></form>{{end}}
@@ -211,6 +233,8 @@ type collabButton struct {
 }
 
 type collabPageData struct {
+	Blocks []collabPageBlock
+	Wide   bool
 	SignIn *struct{ Action, Kind, ID string }
 	Decide *struct {
 		Action, Challenge, CSRF string
@@ -224,7 +248,7 @@ func (d *collabDecider) render(w http.ResponseWriter, status int, title string, 
 		formAction += " https://" + u.Host
 	}
 	renderShellPage(w, status, "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'",
-		collabPage, shellData{Title: title, Lines: lines, Page: p})
+		collabPage, shellData{Title: title, Lines: lines, Wide: p.Wide, Page: p})
 }
 
 func (d *collabDecider) failed(w http.ResponseWriter, status int, msg string) {
@@ -256,11 +280,14 @@ func (h *Handlers) collabPageGuard(d *collabDecider, w http.ResponseWriter) bool
 func (h *Handlers) collabPageRoutes() http.Handler {
 	d := newCollabDecider(h, h.opts.CollabPages)
 	r := chi.NewRouter()
-	r.Get(collabInvitationPagePrefix+"{id}", func(w http.ResponseWriter, r *http.Request) {
-		d.linkPage(w, r, collabKindInvitation)
-	})
-	r.Get(collabGrantPagePrefix+"{id}", func(w http.ResponseWriter, r *http.Request) {
-		d.linkPage(w, r, collabKindGrant)
+	for _, k := range d.kinds {
+		r.Get(k.PathPrefix+"{id}", func(w http.ResponseWriter, r *http.Request) {
+			d.linkPage(w, r, k.Kind)
+		})
+	}
+	// A page of a kind this server does not have is a page about nothing.
+	r.Get("/collab/{section}/{id}", func(w http.ResponseWriter, r *http.Request) {
+		d.linkPage(w, r, "")
 	})
 	r.Post(collabStartPath, d.start)
 	r.Get(collabCallbackPath, d.callback)
@@ -276,8 +303,13 @@ func (d *collabDecider) linkPage(w http.ResponseWriter, r *http.Request, kind st
 	if !d.h.collabPageGuard(d, w) {
 		return
 	}
+	k, ok := d.kinds[kind]
+	if !ok {
+		d.collabPageNotFound(w)
+		return
+	}
 	id := chi.URLParam(r, "id")
-	if !collabIDValid(kind, id) {
+	if !k.ValidID(id) {
 		d.failed(w, http.StatusBadRequest, "This link is malformed.")
 		return
 	}
@@ -298,7 +330,12 @@ func (d *collabDecider) start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	kind, id := r.PostForm.Get("kind"), r.PostForm.Get("id")
-	if !collabIDValid(kind, id) {
+	k, ok := d.kinds[kind]
+	if !ok {
+		d.collabPageNotFound(w)
+		return
+	}
+	if !k.ValidID(id) {
 		d.failed(w, http.StatusBadRequest, "This link is malformed.")
 		return
 	}
@@ -352,12 +389,6 @@ func collabFacts(v *collabPageView, p collab.ProjectFacts) {
 	v.AuthorityRevision, v.Archived = p.AuthorityRevision, p.Archived
 }
 
-func collabShownDigest(v collabPageView) string {
-	b, _ := json.Marshal(v)
-	sum := sha256.Sum256(b)
-	return "sha256:" + hex.EncodeToString(sum[:])
-}
-
 // collabAllowed lists the decisions the signer may take now.
 func collabAllowed(v collabPageView, now time.Time) []string {
 	if v.Archived || !now.Before(v.expires) {
@@ -386,9 +417,9 @@ func collabAllowed(v collabPageView, now time.Time) []string {
 	return nil
 }
 
-func (v collabPageView) lines(display string) []string {
+// lines are the record as the page prints it, without the greeting.
+func (v collabPageView) lines() []string {
 	out := []string{
-		"Signed in as " + display + ".",
 		"Project: " + v.ProjectTitle + " (" + v.ProjectID + "), owner team: " + v.OwnerTenant,
 		"Owner: " + v.OwnerPrincipal,
 	}
@@ -398,6 +429,9 @@ func (v collabPageView) lines(display string) []string {
 	} else {
 		out = append(out, "Grant "+v.ID+" ("+v.State+"), expires "+v.expires.UTC().Format(time.RFC3339),
 			"Grantee: "+v.Grantee, "Operation: "+v.Operation)
+		if sentence := collabOperationSentence(v.Operation); sentence != "" {
+			out = append(out, sentence)
+		}
 	}
 	if v.Archived {
 		out = append(out, "This project is archived.")
@@ -405,68 +439,176 @@ func (v collabPageView) lines(display string) []string {
 	return out
 }
 
-// collabRefusal is a page answer instead of a record.
-type collabRefusal struct {
-	status   int
-	notFound bool
-	msg      string
-	audit    string
+// collabOperationSentence says what a grant of operation allows. It is empty
+// for an operation these pages do not know.
+func collabOperationSentence(operation string) string {
+	switch operation {
+	case collab.OperationQuery:
+		return "This operation lets the grantee list, search and read the project's current published snapshot, only while the publication names them in its audience."
+	case collab.OperationAsk:
+		return "This operation lets the grantee ask the project owner questions; asking also needs a live " + collab.OperationQuery + " grant, and no reply reaches the grantee before the owner approves it."
+	}
+	return ""
+}
+
+const collabOperationUnavailable = "This operation is not available on this server, so the grant cannot be confirmed here."
+
+var collabM1Buttons = []collabButton{
+	{Value: "confirm", Label: "Confirm"},
+	{Value: "accept", Label: "Accept"},
+	{Value: "decline", Label: "Decline", Secondary: true},
+}
+
+// record is the page record of an invitation or a grant. Its shown digest is
+// that of the view alone.
+func (d *collabDecider) record(v collabPageView) collabPageRecord {
+	v.ExpiresAt = v.expires.UTC().Format(time.RFC3339Nano)
+	return collabPageRecord{
+		View: v, viewDigestOnly: true,
+		Title: "Decide this " + v.Kind, Lines: v.lines(), Archived: v.Archived,
+		Allowed: collabAllowed(v, d.now()), Buttons: collabM1Buttons,
+	}
+}
+
+func (d *collabDecider) invitationKind() collabPageKind {
+	return collabPageKind{
+		Kind: collabKindInvitation, PathPrefix: collabInvitationPagePrefix, ValidID: collabInvIDRe.MatchString,
+		Identify: func(f *collabAuditFields, id string) { f.InvitationID = id },
+		Read: func(ctx context.Context, id, signer string) (collabPageRecord, *collabRefusal) {
+			det, err := d.opts.Store.GetInvitationFor(ctx, id, signer)
+			if err != nil {
+				return collabPageRecord{}, collabM1ReadRefusal(collabKindInvitation, collabCodeWrongRecip, err)
+			}
+			v := collabPageView{Kind: collabKindInvitation, ID: id, signer: signer,
+				State: det.EffectiveState, expires: det.ExpiresAt,
+				Inviter: det.InviterPrincipal, Recipient: det.RecipientPrincipal}
+			collabFacts(&v, det.Project)
+			rec := d.record(v)
+			rec.Audit = func(f *collabAuditFields) {
+				f.ProjectID, f.OwnerPrincipal, f.RecipientPrincipal = v.ProjectID, v.OwnerPrincipal, v.Recipient
+			}
+			rec.Apply = func(ctx context.Context, decision string) (err error) {
+				switch decision {
+				case "confirm":
+					_, err = d.opts.Store.ConfirmInvitation(ctx, id, signer)
+				case "accept":
+					_, err = d.opts.Store.AcceptInvitation(ctx, id, signer)
+				case "decline":
+					_, err = d.opts.Store.DeclineInvitation(ctx, id, signer)
+				default:
+					err = errCollabNoSuchDecision
+				}
+				return err
+			}
+			rec.Failure = collabM1Failure(collabResInvitation)
+			return rec, nil
+		},
+	}
+}
+
+func (d *collabDecider) grantKind() collabPageKind {
+	return collabPageKind{
+		Kind: collabKindGrant, PathPrefix: collabGrantPagePrefix, ValidID: collabGrantIDRe.MatchString,
+		Identify: func(f *collabAuditFields, id string) { f.GrantID = id },
+		Read: func(ctx context.Context, id, signer string) (collabPageRecord, *collabRefusal) {
+			det, err := d.opts.Store.GetGrantFor(ctx, id, signer)
+			if err != nil {
+				return collabPageRecord{}, collabM1ReadRefusal(collabKindGrant, collabCodeNotOwner, err)
+			}
+			v := collabPageView{Kind: collabKindGrant, ID: id, signer: signer,
+				State: det.EffectiveState, expires: det.ExpiresAt,
+				Grantee: det.GranteePrincipal, Operation: det.Operation}
+			collabFacts(&v, det.Project)
+			rec := d.record(v)
+			// Only a decision that would be offered needs the store's answer.
+			// A refusal for any other reason says nothing about the operation:
+			// ConfirmGrant decides it.
+			if len(rec.Allowed) > 0 {
+				dec, err := d.opts.Store.Access(ctx, v.ProjectID, v.Grantee, v.Operation, d.now())
+				if err != nil {
+					return collabPageRecord{}, collabReadUnavailable(collabKindGrant, err)
+				}
+				if dec.Reason == collab.ReasonOperationNotAllowed {
+					rec.Allowed = nil
+					rec.Lines = append(rec.Lines, collabOperationUnavailable)
+				}
+			}
+			rec.Audit = func(f *collabAuditFields) {
+				f.ProjectID, f.OwnerPrincipal, f.RecipientPrincipal = v.ProjectID, v.OwnerPrincipal, v.Grantee
+			}
+			rec.Apply = func(ctx context.Context, decision string) error {
+				if decision != "confirm" {
+					return errCollabNoSuchDecision
+				}
+				_, err := d.opts.Store.ConfirmGrant(ctx, id, signer)
+				return err
+			}
+			rec.Failure = collabM1Failure(collabResGrant)
+			return rec, nil
+		},
+	}
+}
+
+// collabM1ReadRefusal answers a failed invitation or grant read. signerCode
+// is the audit code of ErrWrongSigner.
+func collabM1ReadRefusal(kind, signerCode string, err error) *collabRefusal {
+	switch {
+	case errors.Is(err, collab.ErrNotFound):
+		return collabReadNotFound("collab_" + kind + "_not_found")
+	case errors.Is(err, collab.ErrWrongSigner):
+		return collabReadNotFound(signerCode)
+	case errors.Is(err, collab.ErrNotOwner):
+		return collabReadNotFound(collabCodeNotOwner)
+	}
+	return collabReadUnavailable(kind, err)
+}
+
+// collabM1Failure names the refusals of an invitation or grant decision.
+func collabM1Failure(res collabResource) func(error) (collabPageFailure, bool) {
+	return func(err error) (collabPageFailure, bool) {
+		status, code := collabErrorCode(err, res, collabCodeWrongRecip)
+		f := collabPageFailure{Status: status, Code: code}
+		switch {
+		case errors.Is(err, collab.ErrNotFound), errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
+			f.NotFound = true
+		case errors.Is(err, collab.ErrStateConflict), errors.Is(err, collab.ErrExpired):
+			f.Message = "This was already decided or has expired; nothing was decided."
+		case errors.Is(err, collab.ErrLimitMembers):
+			f.Message = "The project already has the maximum number of members; nothing was decided."
+		case errors.Is(err, collab.ErrArchived):
+			f.Message = "This project is archived; nothing was decided."
+		case errors.Is(err, collab.ErrAlreadyMember):
+			f.Message = "You are already a member of this project; nothing was decided."
+		case errors.Is(err, collab.ErrNotMember):
+			f.Message = "The grantee is no longer a member of the project; nothing was decided."
+		case errors.Is(err, collab.ErrOperationNotAllowed):
+			f.Message = "This operation is not available on this server; nothing was decided."
+		default:
+			return collabPageFailure{}, false
+		}
+		return f, true
+	}
 }
 
 // readCollab reads the record as signer. Every "not yours" reads like "no
 // such record".
-func (d *collabDecider) readCollab(r *http.Request, user *auth.User, kind, id string) (collabPageView, *collabRefusal) {
+func (d *collabDecider) readCollab(ctx context.Context, user *auth.User, k collabPageKind, id string) (collabPageRecord, *collabRefusal) {
 	if !isGlovoOwnerCandidate(user) {
-		return collabPageView{}, &collabRefusal{status: http.StatusNotFound, notFound: true, audit: "not a human principal"}
+		return collabPageRecord{}, collabReadNotFound("not a human principal")
 	}
-	signer := user.PrincipalID()
-	v := collabPageView{Kind: kind, ID: id, signer: signer}
-	var err error
-	switch kind {
-	case collabKindInvitation:
-		var det collab.InvitationDetail
-		det, err = d.opts.Store.GetInvitationFor(r.Context(), id, signer)
-		if err == nil {
-			collabFacts(&v, det.Project)
-			v.State, v.expires = det.EffectiveState, det.ExpiresAt
-			v.Inviter, v.Recipient = det.InviterPrincipal, det.RecipientPrincipal
-		}
-	case collabKindGrant:
-		var det collab.GrantDetail
-		det, err = d.opts.Store.GetGrantFor(r.Context(), id, signer)
-		if err == nil {
-			collabFacts(&v, det.Project)
-			v.State, v.expires = det.EffectiveState, det.ExpiresAt
-			v.Grantee, v.Operation = det.GranteePrincipal, det.Operation
-		}
-	default:
-		err = collab.ErrNotFound
+	rec, ref := k.Read(ctx, id, user.PrincipalID())
+	if ref != nil {
+		return collabPageRecord{}, ref
 	}
-	switch {
-	case err == nil:
-		v.ExpiresAt = v.expires.UTC().Format(time.RFC3339Nano)
-		return v, nil
-	case errors.Is(err, collab.ErrNotFound):
-		return collabPageView{}, &collabRefusal{status: http.StatusNotFound, notFound: true, audit: "collab_" + kind + "_not_found"}
-	case errors.Is(err, collab.ErrWrongSigner):
-		code := collabCodeWrongRecip
-		if kind == collabKindGrant {
-			code = collabCodeNotOwner
-		}
-		return collabPageView{}, &collabRefusal{status: http.StatusNotFound, notFound: true, audit: code}
-	case errors.Is(err, collab.ErrNotOwner):
-		return collabPageView{}, &collabRefusal{status: http.StatusNotFound, notFound: true, audit: collabCodeNotOwner}
-	}
-	slog.Error("collab page: read failed", "kind", kind, "error", err)
-	return collabPageView{}, &collabRefusal{status: http.StatusServiceUnavailable, msg: "This cannot be read right now; nothing was decided. Try again later.", audit: collabCodeStoreUnavail}
+	return rec, nil
 }
 
-func (d *collabDecider) refuse(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, kind, rid string, ref *collabRefusal) {
+func (d *collabDecider) refuse(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, k collabPageKind, rid string, ref *collabRefusal) {
 	st := "denied"
 	if ref.status >= 500 {
 		st = "error"
 	}
-	d.auditPage(r, user, id, "page.signin", st, kind, rid, collabPageView{}, ref.audit)
+	d.auditPage(r, user, id, "page.signin", st, k, rid, collabPageRecord{}, ref.audit)
 	if ref.notFound {
 		d.collabPageNotFound(w)
 		return
@@ -474,15 +616,18 @@ func (d *collabDecider) refuse(w http.ResponseWriter, r *http.Request, user *aut
 	d.failed(w, ref.status, ref.msg)
 }
 
-func (d *collabDecider) auditPage(r *http.Request, user *auth.User, id auth.Identity, op, status, kind, rid string, v collabPageView, refusal string) {
+// auditPage audits a page event on the record rid. rec is zero when the
+// record was not read.
+func (d *collabDecider) auditPage(r *http.Request, user *auth.User, id auth.Identity, op, status string, k collabPageKind, rid string, rec collabPageRecord, refusal string) {
 	f := collabAuditFields{
-		ProjectID: v.ProjectID, OwnerPrincipal: v.OwnerPrincipal, Refusal: refusal,
-		Extra: map[string]string{"surface": "collab-decide-page", "provider": id.Provider, "subject": id.Subject},
+		Refusal: refusal,
+		Extra:   map[string]string{"surface": "collab-decide-page", "provider": id.Provider, "subject": id.Subject},
 	}
-	if kind == collabKindInvitation {
-		f.InvitationID, f.RecipientPrincipal = rid, v.Recipient
-	} else {
-		f.GrantID, f.RecipientPrincipal = rid, v.Grantee
+	if k.Identify != nil {
+		k.Identify(&f, rid)
+	}
+	if rec.Audit != nil {
+		rec.Audit(&f)
 	}
 	d.h.auditCollab(r, user, op, status, f)
 }
@@ -506,6 +651,11 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	if !found || d.remaining(c.StartedAt) <= 0 {
 		d.failed(w, http.StatusBadRequest, collabUnknownSignIn)
+		return
+	}
+	k, ok := d.kinds[c.Kind]
+	if !ok {
+		d.kindGone(w, c.Kind)
 		return
 	}
 	if q.Get("error") != "" {
@@ -556,24 +706,37 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 	id := stored.identity()
 	user, err := auth.UserForSignIn(r.Context(), id, d.opts.Principals, d.opts.Authz)
 	if err != nil {
-		d.auditPage(r, nil, id, "page.signin", "denied", c.Kind, c.ID, collabPageView{}, "sign-in refused")
+		d.auditPage(r, nil, id, "page.signin", "denied", k, c.ID, collabPageRecord{}, "sign-in refused")
 		d.collabPageNotFound(w)
 		return
 	}
-	v, ref := d.readCollab(r, user, c.Kind, c.ID)
+	rec, ref := d.readCollab(r.Context(), user, k, c.ID)
 	if ref != nil {
-		d.refuse(w, r, user, id, c.Kind, c.ID, ref)
+		d.refuse(w, r, user, id, k, c.ID, ref)
 		return
 	}
-	allowed := collabAllowed(v, d.now())
-	if v.Archived {
-		d.auditPage(r, user, id, "page.signin", "denied", c.Kind, c.ID, v, "collab_project_archived")
-		d.render(w, http.StatusConflict, "This project is archived", append(v.lines(display), "There is nothing to decide here."), collabPageData{})
+	lines := append([]string{"Signed in as " + display + "."}, rec.Lines...)
+	shown := collabPageData{Blocks: rec.Blocks, Wide: rec.Wide}
+	if rec.Archived {
+		d.auditPage(r, user, id, "page.signin", "denied", k, c.ID, rec, "collab_project_archived")
+		d.render(w, http.StatusConflict, "This project is archived", append(lines, "There is nothing to decide here."), shown)
 		return
 	}
-	if len(allowed) == 0 {
-		d.auditPage(r, user, id, "page.signin", "succeeded", c.Kind, c.ID, v, "")
-		d.render(w, http.StatusOK, "Nothing to decide", append(v.lines(display), "There is nothing to decide here."), collabPageData{})
+	if len(rec.Allowed) == 0 {
+		d.auditPage(r, user, id, "page.signin", "succeeded", k, c.ID, rec, "")
+		d.render(w, http.StatusOK, "Nothing to decide", append(lines, "There is nothing to decide here."), shown)
+		return
+	}
+	buttons, err := rec.offered()
+	if err != nil {
+		slog.Error("collab page: record cannot be offered", "kind", k.Kind, "error", err)
+		d.failed(w, http.StatusInternalServerError, "Internal error.")
+		return
+	}
+	digest, err := rec.shownDigest()
+	if err != nil {
+		slog.Error("collab page: record cannot be digested", "kind", k.Kind, "error", err)
+		d.failed(w, http.StatusInternalServerError, "Internal error.")
 		return
 	}
 	left := d.remaining(c.StartedAt)
@@ -587,25 +750,16 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 		d.failed(w, http.StatusBadRequest, "This page expired while ZITADEL was being verified.")
 		return
 	}
-	entry := collabDecideEntry{Kind: c.Kind, ID: c.ID, StartedAt: c.StartedAt, Identity: stored, Allowed: allowed, ShownDigest: collabShownDigest(v)}
+	entry := collabDecideEntry{Kind: c.Kind, ID: c.ID, StartedAt: c.StartedAt, Identity: stored, Allowed: rec.Allowed, ShownDigest: digest}
 	if err := d.put(r.Context(), collabKindDecide, basketDecideKey(challenge, csrf, browser), entry, left); err != nil {
 		d.storeDown(w, err)
 		return
 	}
-	labels := map[string]collabButton{
-		"confirm": {Value: "confirm", Label: "Confirm"},
-		"accept":  {Value: "accept", Label: "Accept"},
-		"decline": {Value: "decline", Label: "Decline", Secondary: true},
-	}
-	page := collabPageData{}
-	page.Decide = &struct {
+	shown.Decide = &struct {
 		Action, Challenge, CSRF string
 		Buttons                 []collabButton
-	}{Action: collabConfirmPath, Challenge: challenge, CSRF: csrf}
-	for _, a := range allowed {
-		page.Decide.Buttons = append(page.Decide.Buttons, labels[a])
-	}
-	d.render(w, http.StatusOK, "Decide this "+c.Kind, v.lines(display), page)
+	}{Action: collabConfirmPath, Challenge: challenge, CSRF: csrf, Buttons: buttons}
+	d.render(w, http.StatusOK, rec.Title, lines, shown)
 }
 
 // confirm: POST /collab/confirm.
@@ -635,81 +789,81 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setCollabCookie(w, "", -1)
+	k, ok := d.kinds[c.Kind]
+	if !ok {
+		d.kindGone(w, c.Kind)
+		return
+	}
 	if !slices.Contains(c.Allowed, decision) {
-		d.failed(w, http.StatusBadRequest, "That decision is not available here; nothing was decided.")
+		d.failed(w, http.StatusBadRequest, collabDecisionUnavailable)
 		return
 	}
 	id := c.Identity.identity()
 	user, err := auth.UserForSignIn(r.Context(), id, d.opts.Principals, d.opts.Authz)
 	if err != nil {
-		d.auditPage(r, nil, id, "page.signin", "denied", c.Kind, c.ID, collabPageView{}, "sign-in refused")
+		d.auditPage(r, nil, id, "page.signin", "denied", k, c.ID, collabPageRecord{}, "sign-in refused")
 		d.collabPageNotFound(w)
 		return
 	}
-	v, ref := d.readCollab(r, user, c.Kind, c.ID)
+	rec, ref := d.readCollab(r.Context(), user, k, c.ID)
 	if ref != nil {
-		d.refuse(w, r, user, id, c.Kind, c.ID, ref)
+		d.refuse(w, r, user, id, k, c.ID, ref)
 		return
 	}
-	op := "page." + c.Kind + "." + decision
-	if subtle.ConstantTimeCompare([]byte(collabShownDigest(v)), []byte(c.ShownDigest)) != 1 {
-		d.auditPage(r, user, id, op, "denied", c.Kind, c.ID, v, "collab_changed_since_shown")
+	op := "page." + k.Kind + "." + decision
+	digest, err := rec.shownDigest()
+	if err != nil {
+		slog.Error("collab page: record cannot be digested", "kind", k.Kind, "error", err)
+		d.failed(w, http.StatusInternalServerError, "Internal error; nothing was decided.")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(digest), []byte(c.ShownDigest)) != 1 {
+		d.auditPage(r, user, id, op, "denied", k, c.ID, rec, "collab_changed_since_shown")
 		d.failed(w, http.StatusConflict, "What you were shown changed; nothing was decided.")
 		return
 	}
-	signer := user.PrincipalID()
-	ctx := r.Context()
-	switch {
-	case c.Kind == collabKindInvitation && decision == "confirm":
-		_, err = d.opts.Store.ConfirmInvitation(ctx, c.ID, signer)
-	case c.Kind == collabKindInvitation && decision == "accept":
-		_, err = d.opts.Store.AcceptInvitation(ctx, c.ID, signer)
-	case c.Kind == collabKindInvitation && decision == "decline":
-		_, err = d.opts.Store.DeclineInvitation(ctx, c.ID, signer)
-	case c.Kind == collabKindGrant && decision == "confirm":
-		_, err = d.opts.Store.ConfirmGrant(ctx, c.ID, signer)
-	default:
-		d.failed(w, http.StatusBadRequest, "That decision is not available here; nothing was decided.")
+	err = errCollabNoSuchDecision
+	if rec.Apply != nil {
+		err = rec.Apply(r.Context(), decision)
+	}
+	if errors.Is(err, errCollabNoSuchDecision) {
+		d.failed(w, http.StatusBadRequest, collabDecisionUnavailable)
 		return
 	}
 	if err != nil {
-		d.confirmFailed(w, r, user, id, op, c, v, err)
+		d.confirmFailed(w, r, user, id, op, k, c.ID, rec, err)
 		return
 	}
-	d.auditPage(r, user, id, op, "succeeded", c.Kind, c.ID, v, "")
+	d.auditPage(r, user, id, op, "succeeded", k, c.ID, rec, "")
 	d.render(w, http.StatusOK, "Done: "+decision, []string{"Your decision was recorded.", "You can close this tab."}, collabPageData{})
 }
 
-func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, c collabDecideEntry, v collabPageView, err error) {
-	res := collabResInvitation
-	if c.Kind == collabKindGrant {
-		res = collabResGrant
+// confirmFailed answers a decision the kind could not apply. An error the
+// kind does not name is a failure of the store, never a refusal.
+func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, k collabPageKind, rid string, rec collabPageRecord, err error) {
+	var f collabPageFailure
+	known := false
+	if rec.Failure != nil {
+		f, known = rec.Failure(err)
 	}
-	status, code := collabErrorCode(err, res, collabCodeWrongRecip)
 	st := "failed"
-	var msg string
 	switch {
-	case errors.Is(err, collab.ErrNotFound), errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
-		d.auditPage(r, user, id, op, "denied", c.Kind, c.ID, v, code)
+	case !known:
+		slog.Error("collab page: decide failed", "kind", k.Kind, "error", err)
+		st = "error"
+		f = collabPageFailure{Status: http.StatusServiceUnavailable, Code: collabCodeStoreUnavail, Message: "Nothing was decided. Try again later."}
+	case f.NotFound:
+		d.auditPage(r, user, id, op, "denied", k, rid, rec, f.Code)
 		d.collabPageNotFound(w)
 		return
-	case errors.Is(err, collab.ErrStateConflict), errors.Is(err, collab.ErrExpired):
-		msg = "This was already decided or has expired; nothing was decided."
-	case errors.Is(err, collab.ErrLimitMembers):
-		msg = "The project already has the maximum number of members; nothing was decided."
-	case errors.Is(err, collab.ErrArchived):
-		msg = "This project is archived; nothing was decided."
-	case errors.Is(err, collab.ErrAlreadyMember):
-		msg = "You are already a member of this project; nothing was decided."
-	case errors.Is(err, collab.ErrNotMember):
-		msg = "The grantee is no longer a member of the project; nothing was decided."
-	case errors.Is(err, collab.ErrOperationNotAllowed):
-		msg = "This operation is not available on this server; nothing was decided."
-	default:
-		slog.Error("collab page: decide failed", "kind", c.Kind, "error", err)
-		st, status, code = "error", http.StatusServiceUnavailable, collabCodeStoreUnavail
-		msg = "Nothing was decided. Try again later."
 	}
-	d.auditPage(r, user, id, op, st, c.Kind, c.ID, v, code)
-	d.failed(w, status, msg)
+	d.auditPage(r, user, id, op, st, k, rid, rec, f.Code)
+	d.failed(w, f.Status, f.Message)
+}
+
+// kindGone answers a flow entry of a kind this server does not have, which
+// another replica with other features may have stored.
+func (d *collabDecider) kindGone(w http.ResponseWriter, kind string) {
+	slog.Warn("collab page: no such page kind on this server", "kind", kind)
+	d.collabPageNotFound(w)
 }
