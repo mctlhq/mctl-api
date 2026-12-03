@@ -20,6 +20,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // None of these needs a database.
@@ -209,6 +211,12 @@ func (r pairRoles) MemberRolesForPrincipal(tenant, principalID string) ([][]stri
 	return nil, nil
 }
 
+func (pairRoles) LoadPrincipalMembership() {}
+
+func (r pairRoles) LoadedMemberRolesForPrincipal(tenant, principalID string) ([][]string, error) {
+	return r.MemberRolesForPrincipal(tenant, principalID)
+}
+
 func TestRequireOwnerInTxReadsTheStoredOwner(t *testing.T) {
 	s := &Store{roles: pairRoles{"ta", "prn_owner"}}
 	if err := s.requireOwnerInTx(&Project{OwnerPrincipal: "prn_owner", OwnerTenant: "ta"}, "prn_owner", true); err != nil {
@@ -239,6 +247,75 @@ func TestFenceSlotWaitCoversBothSlots(t *testing.T) {
 	}
 	if held, refs := len(b.ch), b.refs; held != 0 || refs != 1 {
 		t.Fatalf("after the refusal: project slot held=%d refs=%d", held, refs)
+	}
+}
+
+// A select picks at random among ready cases, so a caller can take both slots
+// although it is already cancelled or past the wait. It must give them back.
+func TestFenceSlotAdmissionIsRechecked(t *testing.T) {
+	size := func() int { return 1 }
+	idle := func(f *fenceSlots) {
+		t.Helper()
+		if len(f.projects) != 0 || len(f.global) != 0 {
+			t.Fatalf("slots kept: projects=%d global=%d", len(f.projects), len(f.global))
+		}
+	}
+
+	// Free slots and a cancelled caller: without the check about a quarter of
+	// the attempts are admitted.
+	var f fenceSlots
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 200 {
+		if _, err := f.acquire(ctx, "a", size); !errors.Is(err, context.Canceled) || errors.Is(err, ErrBusy) {
+			t.Fatalf("cancelled caller: %v", err)
+		}
+		idle(&f)
+	}
+
+	// A caller that resumes only after the deadline, before the timer is seen.
+	for _, c := range []struct {
+		after time.Duration
+		busy  bool
+	}{{fenceSlotWait - time.Nanosecond, false}, {fenceSlotWait, true}, {time.Hour, true}} {
+		start := time.Now()
+		calls := 0
+		f := fenceSlots{now: func() time.Time {
+			if calls++; calls == 1 {
+				return start
+			}
+			return start.Add(c.after)
+		}}
+		release, err := f.acquire(context.Background(), "a", size)
+		if c.busy != errors.Is(err, ErrBusy) || c.busy != (release == nil) {
+			t.Fatalf("resumed after %s: %v", c.after, err)
+		}
+		if release != nil {
+			release()
+		}
+		idle(&f)
+	}
+}
+
+// The limiter of a pool lives while a store on the pool is open.
+func TestFenceSlotsArePerPool(t *testing.T) {
+	one, two := &pgxpool.Pool{}, &pgxpool.Pool{}
+	a, b := openFenceSlots(one), openFenceSlots(one)
+	other := openFenceSlots(two)
+	if a != b || a == other {
+		t.Fatal("limiters are not one per pool")
+	}
+	closeFenceSlots(one)
+	if openFenceSlots(one) != a {
+		t.Fatal("limiter dropped while a store was open")
+	}
+	closeFenceSlots(one)
+	closeFenceSlots(one)
+	closeFenceSlots(two)
+	poolSlots.Lock()
+	defer poolSlots.Unlock()
+	if poolSlots.byPool[one] != nil || poolSlots.byPool[two] != nil {
+		t.Fatal("limiter of a closed pool kept")
 	}
 }
 

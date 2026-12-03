@@ -48,7 +48,7 @@ type Store struct {
 	features     []featureDDL // set by options, applied by NewStore
 	askEnabled   atomic.Bool
 	snapshotGate SnapshotGate
-	slots        fenceSlots
+	slots        *fenceSlots        // shared by the stores of one pool
 	fenceHook    func(point string) // tests only; nil in production
 }
 
@@ -92,11 +92,17 @@ func NewStore(ctx context.Context, connStr string, opts ...Option) (*Store, erro
 		return nil, err
 	}
 	s.pool = pool
+	s.slots = openFenceSlots(pool)
 	return s, nil
 }
 
 // Close releases the pool.
-func (s *Store) Close() { s.releaseOnce.Do(func() { pgshared.Release(s.pool) }) }
+func (s *Store) Close() {
+	s.releaseOnce.Do(func() {
+		closeFenceSlots(s.pool)
+		pgshared.Release(s.pool)
+	})
+}
 
 // now is the store clock in UTC at the precision Postgres keeps.
 func (s *Store) now() time.Time { return s.clock().UTC().Truncate(time.Microsecond) }

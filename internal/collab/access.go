@@ -24,11 +24,24 @@ import (
 	"github.com/mctlhq/mctl-api/internal/operations"
 )
 
-// OwnerRoleReader reads the tenant roles a principal holds. It has the shape
-// of api.PrincipalMembershipReader so that reader satisfies it structurally.
+// OwnerRoleReader reads the tenant roles a principal holds. *gitops.Reader
+// satisfies it.
 type OwnerRoleReader interface {
+	// MemberRolesForPrincipal may read files. Access uses it, holding
+	// nothing.
 	MemberRolesForPrincipal(tenant, principalID string) ([][]string, error)
+	// LoadPrincipalMembership does whatever reading a following
+	// LoadedMemberRolesForPrincipal needs. A bounded fence calls it before it
+	// takes a slot, a connection or the project lock.
+	LoadPrincipalMembership()
+	// LoadedMemberRolesForPrincipal answers as MemberRolesForPrincipal does
+	// but from memory only: no I/O and no waiting. What it would have to read
+	// for is an error. Fences use it, under the project lock.
+	LoadedMemberRolesForPrincipal(tenant, principalID string) ([][]string, error)
 }
+
+// roleRead is the OwnerRoleReader method a decision reads the role with.
+type roleRead func(r OwnerRoleReader, tenant, principalID string) ([][]string, error)
 
 // Access decides whether callerPrincipal may run operation on the project at
 // now. A non-nil error (and a zero Decision) means something it needs could
@@ -66,11 +79,12 @@ func (s *Store) Access(ctx context.Context, projectID, callerPrincipal, operatio
 	if err := tx.Commit(ctx); err != nil {
 		return Decision{}, fmt.Errorf("collab: access commit: %w", err)
 	}
-	return s.applyOwnerRole(&p, d)
+	return s.applyOwnerRole(&p, d, OwnerRoleReader.MemberRolesForPrincipal)
 }
 
 // accessInTx is Access for a caller that already holds the project row lock in
-// tx: the same checks, reasons and order, on the locked row.
+// tx: the same checks, reasons and order, on the locked row. The owner role
+// comes from memory only (see OwnerRoleReader).
 func (s *Store) accessInTx(ctx context.Context, tx pgx.Tx, p *Project, caller, operation string, now time.Time) (Decision, error) {
 	if d, refused := s.refuseShape(p.ID, caller, operation); refused {
 		return d, nil
@@ -79,7 +93,7 @@ func (s *Store) accessInTx(ctx context.Context, tx pgx.Tx, p *Project, caller, o
 	if err != nil || !d.Allowed {
 		return d, err
 	}
-	return s.applyOwnerRole(p, d)
+	return s.applyOwnerRole(p, d, OwnerRoleReader.LoadedMemberRolesForPrincipal)
 }
 
 // refuseShape holds the refusals that need no database read.
@@ -133,10 +147,10 @@ func evaluateStored(ctx context.Context, tx pgx.Tx, p *Project, caller, operatio
 }
 
 // applyOwnerRole confirms a provisional allow against the owner's standing,
-// decided for the stored owner principal with no admin pass. The reader is an
-// in-memory snapshot that never waits, so it may be called under the lock.
-func (s *Store) applyOwnerRole(p *Project, allowed Decision) (Decision, error) {
-	ok, err := s.ownerHasRole(p.OwnerTenant, p.OwnerPrincipal)
+// decided for the stored owner principal with no admin pass. Under the project
+// lock read must be OwnerRoleReader.LoadedMemberRolesForPrincipal.
+func (s *Store) applyOwnerRole(p *Project, allowed Decision, read roleRead) (Decision, error) {
+	ok, err := s.ownerHasRole(p.OwnerTenant, p.OwnerPrincipal, read)
 	if err != nil {
 		return Decision{}, err
 	}
@@ -148,11 +162,11 @@ func (s *Store) applyOwnerRole(p *Project, allowed Decision) (Decision, error) {
 
 // ownerHasRole reports whether owner currently holds the tenant owner role. An
 // unreadable role is ErrOwnerRoleUnavailable, never false.
-func (s *Store) ownerHasRole(tenant, owner string) (bool, error) {
+func (s *Store) ownerHasRole(tenant, owner string, read roleRead) (bool, error) {
 	if s.roles == nil {
 		return false, ErrOwnerRoleUnavailable
 	}
-	scopes, err := s.roles.MemberRolesForPrincipal(tenant, owner)
+	scopes, err := read(s.roles, tenant, owner)
 	if err != nil {
 		return false, fmt.Errorf("%w: %v", ErrOwnerRoleUnavailable, err)
 	}

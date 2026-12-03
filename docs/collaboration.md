@@ -174,8 +174,16 @@ role is a fact outside the database: it takes effect within the staleness bound
 of the gitops snapshot (about 1 minute, at most 10). A role that cannot be read
 is 503 `collab_role_unavailable`, never an allow and never "not found".
 
+A fence reads no file under the lock. A bounded fence first loads the gitops
+membership snapshot, if none is current, while it holds no turn, connection or
+lock, and then decides the owner role from memory only. If nothing usable is
+loaded at that point the role is unavailable. A stalled file system therefore
+holds up the calls that are loading, which can then outlast the call budget, and
+nothing else.
+
 Releases and snapshot or request state changes run in bounded fences: at most one
-per project and `max(1, pool size - 2)` in total per replica hold a connection.
+per project and `max(1, pool size - 2)` in total per replica and connection pool
+hold a connection.
 They wait at most 2 seconds in total for that turn and at most 1.5 seconds in
 each lock wait, and a missed turn or lock wait is 503 `collab_busy`. The lock
 limit applies to every wait separately; the whole call is limited to 5 seconds

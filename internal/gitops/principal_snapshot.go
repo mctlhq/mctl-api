@@ -49,10 +49,11 @@ type snapshotTenant struct {
 	err error // why values.yaml could not be read or parsed
 }
 
-// errMembershipNotObserved: no snapshot exists for the current sync and a
-// refresh holds the checkout, so nothing was read. It is "not observed",
+// errMembershipNotObserved: there is no snapshot that may answer and the
+// caller could not build one (a refresh holds the checkout, or it asked for
+// what is already loaded), so nothing was read. It is "not observed",
 // never "not a member".
-var errMembershipNotObserved = errors.New("gitops membership not observed: a refresh holds the checkout and no snapshot is loaded")
+var errMembershipNotObserved = errors.New("gitops membership not observed: no usable snapshot is loaded")
 
 // snapshotPrincipalsLocked reads every tenant into a new snapshot. The
 // caller holds r.mu (read or write).
@@ -125,6 +126,29 @@ func (r *Reader) principalView() (s *principalSnapshot, ok bool) {
 	r.mu.RUnlock()
 	r.offerSnapshot(s, fresh)
 	return fresh, true
+}
+
+// loadedPrincipalView is principalView without the build: it never touches
+// the file system. It answers from the snapshot of the current sync, or,
+// while a refresh holds the checkout, from the previous one, exactly as
+// principalView does then. Where principalView would read the checkout, ok
+// is false: an older snapshot must not answer for a sync that a free
+// checkout can be read for. It never waits.
+func (r *Reader) loadedPrincipalView() (s *principalSnapshot, ok bool) {
+	s = r.principals.Load()
+	if s != nil && s.syncedAt == r.lastSync.Load() {
+		return s, true
+	}
+	if !r.mu.TryRLock() {
+		return s, s != nil
+	}
+	defer r.mu.RUnlock()
+	// A refresh may have finished since the load above.
+	s = r.principals.Load()
+	if s != nil && s.syncedAt == r.lastSync.Load() {
+		return s, true
+	}
+	return nil, false
 }
 
 // check is checkFreshLocked for this snapshot's own sync, and the listing

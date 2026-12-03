@@ -46,6 +46,12 @@ func (m *pgRoles) TryNamespacesForPrincipal(string) (gitops.PrincipalMembership,
 	return gitops.PrincipalMembership{}, false, nil
 }
 
+func (*pgRoles) LoadPrincipalMembership() {}
+
+func (m *pgRoles) LoadedMemberRolesForPrincipal(ns, prn string) ([][]string, error) {
+	return m.MemberRolesForPrincipal(ns, prn)
+}
+
 func (m *pgRoles) MemberRolesForPrincipal(ns, prn string) ([][]string, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

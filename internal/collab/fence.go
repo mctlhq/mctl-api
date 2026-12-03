@@ -24,6 +24,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The fence. Every operation that releases protected content or changes
@@ -33,7 +34,7 @@ import (
 // archive or unshare has returned success no release linearized later
 // succeeds. Content of an earlier release may still be in transit.
 //
-// Rules for fn: do no network I/O, take no other project lock and never acquire
+// Rules for fn: do no network or file I/O, take no other project lock and never acquire
 // a second pool connection (that includes calling Access or another Store
 // method that opens its own transaction). Lock order is the ask principal
 // advisory locks (sorted), the project row, then child rows.
@@ -122,6 +123,12 @@ func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, 
 	defer cancel()
 	bounded := class != fenceDeescalate
 	if bounded {
+		// The owner role is decided under the lock, from memory. Whatever has
+		// to be read for that is read here, where a stalled file system holds
+		// no slot, connection or lock. De-escalations read no role.
+		if s.roles != nil {
+			s.roles.LoadPrincipalMembership()
+		}
 		// Slots come before the pool connection: a waiter holds none.
 		release, err := s.slots.acquire(ctx, projectID, s.globalFenceSlots)
 		if err != nil {
@@ -189,12 +196,46 @@ func (s *Store) globalFenceSlots() int {
 	return max(1, int(s.pool.Config().MaxConns)-fenceReservedConns)
 }
 
-// fenceSlots limits bounded fences in this process: one per project and a
-// global number below the pool size. The zero value is ready to use.
+// fenceSlots limits the bounded fences on one pool in this process: one per
+// project and a global number below the pool size. The zero value is ready to
+// use.
 type fenceSlots struct {
 	mu       sync.Mutex
 	global   chan struct{}
 	projects map[string]*projectSlot
+	now      func() time.Time // tests only; nil is time.Now
+	stores   int              // open stores on the pool, guarded by poolSlots
+}
+
+// poolSlots holds the limiter of each pool. The reserved connections are a
+// property of the pool, so stores that share one (pgshared) share its limiter.
+var poolSlots = struct {
+	sync.Mutex
+	byPool map[*pgxpool.Pool]*fenceSlots
+}{byPool: map[*pgxpool.Pool]*fenceSlots{}}
+
+// openFenceSlots returns the limiter of pool. Each call is paired with one
+// closeFenceSlots.
+func openFenceSlots(pool *pgxpool.Pool) *fenceSlots {
+	poolSlots.Lock()
+	defer poolSlots.Unlock()
+	f := poolSlots.byPool[pool]
+	if f == nil {
+		f = &fenceSlots{}
+		poolSlots.byPool[pool] = f
+	}
+	f.stores++
+	return f
+}
+
+func closeFenceSlots(pool *pgxpool.Pool) {
+	poolSlots.Lock()
+	defer poolSlots.Unlock()
+	if f := poolSlots.byPool[pool]; f != nil {
+		if f.stores--; f.stores == 0 {
+			delete(poolSlots.byPool, pool)
+		}
+	}
 }
 
 type projectSlot struct {
@@ -206,6 +247,7 @@ type projectSlot struct {
 // fenceSlotWait for both together. No slot in time is ErrBusy; a cancelled
 // caller gets its context error.
 func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() int) (func(), error) {
+	deadline := f.clock().Add(fenceSlotWait)
 	wait := time.NewTimer(fenceSlotWait)
 	defer wait.Stop()
 	p, global := f.ref(projectID, size)
@@ -218,11 +260,29 @@ func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() 
 		f.unref(projectID, p)
 		return nil, err
 	}
-	return func() {
+	release := func() {
 		<-global
 		<-p.ch
 		f.unref(projectID, p)
-	}, nil
+	}
+	// A select picks at random among ready cases, so a slot may have been
+	// taken by a caller that is already late or gone.
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, fmt.Errorf("collab: fence slot: %w", err)
+	}
+	if !f.clock().Before(deadline) {
+		release()
+		return nil, fmt.Errorf("%w: fence slot too late", ErrBusy)
+	}
+	return release, nil
+}
+
+func (f *fenceSlots) clock() time.Time {
+	if f.now != nil {
+		return f.now()
+	}
+	return time.Now()
 }
 
 func takeSlot(ctx context.Context, slot chan struct{}, expired <-chan time.Time) error {
@@ -298,7 +358,7 @@ func (s *Store) requireOwnerInTx(p *Project, actor string, needRole bool) error 
 	if p.ArchivedAt != nil {
 		return ErrArchived
 	}
-	ok, err := s.ownerHasRole(p.OwnerTenant, p.OwnerPrincipal)
+	ok, err := s.ownerHasRole(p.OwnerTenant, p.OwnerPrincipal, OwnerRoleReader.LoadedMemberRolesForPrincipal)
 	if err != nil {
 		return err
 	}

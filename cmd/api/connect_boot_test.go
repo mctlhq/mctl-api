@@ -66,6 +66,12 @@ func (bootRoles) TryNamespacesForPrincipal(string) (gitops.PrincipalMembership, 
 	return gitops.PrincipalMembership{}, false, nil
 }
 
+func (bootRoles) LoadPrincipalMembership() {}
+
+func (m bootRoles) LoadedMemberRolesForPrincipal(ns, prn string) ([][]string, error) {
+	return m.MemberRolesForPrincipal(ns, prn)
+}
+
 func (bootRoles) MemberRolesForPrincipal(ns, prn string) ([][]string, error) {
 	if ns == "ta" && prn == bootPrn {
 		return [][]string{{"owner"}}, nil

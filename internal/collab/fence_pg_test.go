@@ -1118,7 +1118,7 @@ func (e *testEnv) ownStore(maxConns int32, configure func(*pgxpool.Config)) *Sto
 		e.t.Fatal(err)
 	}
 	e.t.Cleanup(pool.Close)
-	return &Store{pool: pool, roles: e.roles, clock: e.s.clock, timeout: 20 * time.Second}
+	return &Store{pool: pool, slots: &fenceSlots{}, roles: e.roles, clock: e.s.clock, timeout: 20 * time.Second}
 }
 
 // A transaction that cannot commit is an error, so nothing read in it is
@@ -1239,12 +1239,14 @@ func (c *stallConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-// stallOnRollback stalls the connection that is about to send a rollback.
-type stallOnRollback struct{}
+// stallOnRollback stalls the connection that is about to send a rollback and
+// records its backend.
+type stallOnRollback struct{ backends *sync.Map }
 
-func (stallOnRollback) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+func (s stallOnRollback) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
 	if c, ok := conn.PgConn().Conn().(*stallConn); ok && d.SQL == "rollback" {
 		c.stalled.Store(true)
+		s.backends.Store(conn.PgConn().PID(), true)
 	}
 	return ctx
 }
@@ -1259,9 +1261,10 @@ func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
 	p := e.project(e.owner)
 	var mu sync.Mutex
 	var conns []net.Conn
+	var stalled sync.Map
 	s := e.ownStore(4, func(cfg *pgxpool.Config) {
 		cfg.ConnConfig.TLSConfig, cfg.ConnConfig.Fallbacks = nil, nil
-		cfg.ConnConfig.Tracer = stallOnRollback{}
+		cfg.ConnConfig.Tracer = stallOnRollback{&stalled}
 		cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 			if err != nil {
@@ -1319,6 +1322,22 @@ func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
 		return ensureSchema(ctx, s.pool, featureDDL{"broken", `THIS IS NOT SQL`})
 	}); err == nil || !strings.Contains(err.Error(), "broken") {
 		t.Fatalf("schema: %v", err)
+	}
+	// No connection whose rollback failed went back to the pool.
+	n := 0
+	stalled.Range(func(any, any) bool { n++; return true })
+	// The pool destroys a released connection asynchronously.
+	for deadline := time.Now().Add(5 * time.Second); s.pool.Stat().AcquiredConns() != 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n != 4 || s.pool.Stat().AcquiredConns() != 0 {
+		t.Fatalf("stalled backends = %d, want 4; acquired = %d", n, s.pool.Stat().AcquiredConns())
+	}
+	for _, c := range s.pool.AcquireAllIdle(ctx) {
+		if _, ok := stalled.Load(c.Conn().PgConn().PID()); ok {
+			t.Errorf("backend %d went back to the pool after a failed rollback", c.Conn().PgConn().PID())
+		}
+		c.Release()
 	}
 }
 

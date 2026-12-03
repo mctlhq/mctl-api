@@ -326,6 +326,12 @@ func (m collabRoles) TryNamespacesForPrincipal(string) (gitops.PrincipalMembersh
 	return gitops.PrincipalMembership{}, false, nil
 }
 
+func (collabRoles) LoadPrincipalMembership() {}
+
+func (m collabRoles) LoadedMemberRolesForPrincipal(ns, prn string) ([][]string, error) {
+	return m.MemberRolesForPrincipal(ns, prn)
+}
+
 func (m collabRoles) MemberRolesForPrincipal(ns, prn string) ([][]string, error) {
 	return m.roles[ns+"|"+prn], m.err
 }
