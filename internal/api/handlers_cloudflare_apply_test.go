@@ -277,6 +277,39 @@ func TestCloudflareApplyFailedDispatchReturnsTheGrant(t *testing.T) {
 	}
 }
 
+func TestCloudflareApplyGrantRefusesTheWrongCaller(t *testing.T) {
+	f := newAllowlistFixture(t)
+	if w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), ownerUser); w.Code != http.StatusForbidden {
+		t.Fatalf("non-admin: %d %s", w.Code, w.Body)
+	}
+	if w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), gitopsCI(gitopsMainWorkflow)); w.Code != http.StatusForbidden {
+		t.Fatalf("CI: %d %s", w.Code, w.Body)
+	}
+	if f.git.opens != 0 {
+		t.Fatal("a refused caller opened a pull request")
+	}
+
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusCreated)
+	id := decodeJSON(t, w)["grant_id"].(string)
+	a, err := f.wi.ActionApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.wi.DecideCloudflareApplyApproval(context.Background(), workitems.ReleaseDecisionInput{
+		ID: id, DecidedBy: "oidc:owner", DecidedByPrincipalID: "prn_owner", Approve: true,
+		Evidence: workitems.ReleaseEvidence{Schema: workitems.ReleaseEvidenceSchema, ArgsDigest: a.ArgsDigest,
+			Issuer: "https://auth.example", Subject: "owner", ClientID: "release-page", AuthTime: 1_800_000_000, AMR: []string{"mfa"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.git.setVendored(f.git.openedBytes())
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, otherAdmin)
+	if w.Code != http.StatusNotFound || f.dispatch.count() != 0 {
+		t.Fatalf("another admin execute: %d dispatches %d %s", w.Code, f.dispatch.count(), w.Body)
+	}
+}
+
 func allowlistState(t *testing.T, f *allowlistFixture, id string) string {
 	t.Helper()
 	a, err := f.wi.ActionApproval(context.Background(), id)

@@ -13,7 +13,8 @@ import (
 
 func TestOpenPullRequestCreatesThenReuses(t *testing.T) {
 	content := []byte("{\n  \"portal\": \"mcp\"\n}\n")
-	branch := "portal-allowlist/" + ContentSHA256(content)[:12]
+	base := strings.Repeat("d", 40)
+	branch := allowlistBranch(content, base)
 	var pulls int
 	var blobs, trees, commits, refs int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +61,7 @@ func TestOpenPullRequestCreatesThenReuses(t *testing.T) {
 	// The second contents read must return the committed bytes. Swap the
 	// handler's not-found after the first OpenPullRequest by counting refs.
 	c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
-	snap := Snapshot{Commit: strings.Repeat("d", 40), Tree: strings.Repeat("e", 40)}
+	snap := Snapshot{Commit: base, Tree: strings.Repeat("e", 40)}
 	url, err := c.OpenPullRequest(context.Background(), snap, content, "portal(api): allowlist", "body")
 	if err != nil || url != "https://github.com/mctlhq/mctl-api/pull/42" {
 		t.Fatalf("create: %q %v", url, err)
@@ -93,7 +94,8 @@ func TestOpenPullRequestCreatesThenReuses(t *testing.T) {
 
 func TestOpenPullRequestRefusesADifferentBranch(t *testing.T) {
 	content := []byte("one")
-	branch := "portal-allowlist/" + ContentSHA256(content)[:12]
+	base := strings.Repeat("a", 40)
+	branch := allowlistBranch(content, base)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte("other")),
@@ -101,7 +103,7 @@ func TestOpenPullRequestRefusesADifferentBranch(t *testing.T) {
 	}))
 	defer srv.Close()
 	c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
-	_, err := c.OpenPullRequest(context.Background(), Snapshot{Commit: strings.Repeat("a", 40), Tree: strings.Repeat("b", 40)}, content, "t", "b")
+	_, err := c.OpenPullRequest(context.Background(), Snapshot{Commit: base, Tree: strings.Repeat("b", 40)}, content, "t", "b")
 	if err == nil || !strings.Contains(err.Error(), branch) {
 		t.Fatalf("err %v, want conflict on %s", err, branch)
 	}
@@ -123,6 +125,37 @@ func TestVendoredReadsTheGitOpsFile(t *testing.T) {
 	got, err := c.Vendored(context.Background())
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("vendored %q %v", got, err)
+	}
+}
+
+func TestCurrentReadsTheFileAtMain(t *testing.T) {
+	commit := strings.Repeat("a", 40)
+	tree := strings.Repeat("b", 40)
+	file := []byte("{\n}\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/commits/main"):
+			writeJSON(w, http.StatusOK, map[string]any{
+				"sha":    commit,
+				"commit": map[string]any{"tree": map[string]string{"sha": tree}},
+			})
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/contents/docs/portal-allowlist.json"):
+			if r.URL.Query().Get("ref") != commit {
+				t.Errorf("file ref %q, want the main commit", r.URL.Query().Get("ref"))
+			}
+			writeJSON(w, http.StatusOK, map[string]string{
+				"encoding": "base64", "content": base64.StdEncoding.EncodeToString(file),
+			})
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
+	got, err := c.Current(context.Background())
+	if err != nil || got.Commit != commit || got.Tree != tree || !bytes.Equal(got.Content, file) {
+		t.Fatalf("current %+v %v", got, err)
 	}
 }
 

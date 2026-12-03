@@ -430,7 +430,8 @@ func (h *Handlers) spendCloudflareApply(ctx context.Context, r *http.Request, us
 		Status: "dispatched", HTTP: http.StatusOK, RunsURL: portalServerAuthRunsURL,
 		Message: "Dispatched " + portalServerAuthWorkflow + " on main for " + portalServerAuthRoot +
 			" with allow_destroy false. Nothing has been written to Cloudflare yet: the apply job waits for a required reviewer on the cloudflare-apply environment. " +
-			"The dispatch returns no run id; this is the workflow's run list, not a guess at the newest run.",
+			"The workflow only runs on main, so the reviewer should confirm that commit still carries allowlist sha256 " + grant.ContentSHA256 +
+			" — main can move while the job waits. The dispatch returns no run id; this is the workflow's run list, not a guess at the newest run.",
 	}
 }
 

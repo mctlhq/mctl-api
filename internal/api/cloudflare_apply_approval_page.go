@@ -471,7 +471,9 @@ func (h *Handlers) handleCloudflareApplyApprovalConfirm(w http.ResponseWriter, r
 		switch spent.Status {
 		case "dispatched":
 			outcome = "Your approval is recorded and " + portalServerAuthWorkflow + " was dispatched for " + portalServerAuthRoot +
-				" with allow_destroy false. Nothing has been written to Cloudflare yet: the apply job waits for a required reviewer on the cloudflare-apply environment. Run list: " + spent.RunsURL
+				" with allow_destroy false. Nothing has been written to Cloudflare yet: the apply job waits for a required reviewer on the cloudflare-apply environment. " +
+				"That reviewer should confirm the run's commit still carries allowlist sha256 " + shown.grant.ContentSHA256 +
+				", because the workflow only runs on main and main can move while the job waits. Run list: " + spent.RunsURL
 		case "refused":
 			outcome = "Your approval is recorded. The workflow was not dispatched: " + spent.Message
 		default:

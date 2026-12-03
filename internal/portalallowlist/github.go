@@ -158,9 +158,17 @@ func (c *Client) fileAt(ctx context.Context, repo, path, ref string) ([]byte, er
 	return decoded, nil
 }
 
-// OpenPullRequest commits content on portal-allowlist/<hash> and opens the
-// pull request, or returns the open one when that branch already carries
-// these exact bytes. A branch with different bytes is refused.
+// allowlistBranch names the head branch. The content hash alone is not
+// enough: a merged pull request can leave portal-allowlist/<hash> behind,
+// and proposing the same bytes from a later main would then 422 with no
+// open pull request. The base commit makes that a different branch.
+func allowlistBranch(content []byte, base string) string {
+	return "portal-allowlist/" + ContentSHA256(content)[:12] + "-" + base[:7]
+}
+
+// OpenPullRequest commits content on portal-allowlist/<hash>-<base> and
+// opens the pull request, or returns the open one when that branch already
+// carries these exact bytes. A branch with different bytes is refused.
 func (c *Client) OpenPullRequest(ctx context.Context, snap Snapshot, content []byte, title, body string) (string, error) {
 	if !shaRe.MatchString(snap.Commit) || !shaRe.MatchString(snap.Tree) {
 		return "", fmt.Errorf("%w: the base commit is not a full SHA", ErrGitUnavailable)
@@ -168,8 +176,7 @@ func (c *Client) OpenPullRequest(ctx context.Context, snap Snapshot, content []b
 	if strings.Contains(title, "\n") || strings.Contains(body, "\r") || title == "" {
 		return "", fmt.Errorf("%w: the pull request title or body is not acceptable", ErrGitUnavailable)
 	}
-	sum := ContentSHA256(content)
-	branch := "portal-allowlist/" + sum[:12]
+	branch := allowlistBranch(content, snap.Commit)
 	existing, status, err := c.branchFile(ctx, branch)
 	if err != nil {
 		return "", err

@@ -116,6 +116,22 @@ func TestCloudflareApplyPageDispatchesWhenVendored(t *testing.T) {
 	}
 }
 
+func TestCloudflareApplyPageRejectDoesNotDispatch(t *testing.T) {
+	e := newCloudflareApplyPageEnv(t)
+	id := e.pendingApply(t, "reject-these-bytes")
+	_, ck, form := e.signIn(id, deciderClaims())
+	done := e.confirm(ck, form, "reject")
+	if done.Code != http.StatusOK || !strings.Contains(done.Body.String(), "Allowlist change rejected") {
+		t.Fatalf("reject: %d %s", done.Code, done.Body)
+	}
+	if len(e.dispatch.calls) != 0 {
+		t.Fatalf("reject dispatched: %v", e.dispatch.calls)
+	}
+	if st := e.approval(id).State; st != workitems.ApprovalDenied {
+		t.Fatalf("state %s, want denied", st)
+	}
+}
+
 func TestCloudflareApplyPageIgnoresAReleaseGrant(t *testing.T) {
 	e := newCloudflareApplyPageEnv(t)
 	id, _ := e.pendingRelease()

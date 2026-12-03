@@ -364,6 +364,13 @@ func CloudflareApplyDecisionOf(a *ActionApprovalRequest) (*ReleaseEvidence, erro
 // ClaimCloudflareApplyApproval spends an approved grant for one dispatch:
 // one compare-and-set from approved (or a stale in_flight) to in_flight,
 // held to the request's own requester and intent hash.
+//
+// A claim that is never settled is claimable again after
+// CloudflareApplyReclaimAfter, so a process that died before GitHub was
+// called does not stick the grant. That also covers the narrower case where
+// GitHub accepted the dispatch and the settle did not land: the retry
+// dispatches again. cloudflare-apply.yml does not refuse a second run, so
+// the environment reviewer is what stops the second one from writing.
 func (s *Store) ClaimCloudflareApplyApproval(ctx context.Context, id, caller, intentHash string, reclaimAfter time.Duration) (*ActionApprovalRequest, error) {
 	if err := checkText("intent_hash", intentHash, MaxApprovalFieldBytes, true); err != nil {
 		return nil, err
