@@ -1,0 +1,99 @@
+// Copyright 2026 MCTL Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"log/slog"
+	"strings"
+
+	mctlapi "github.com/mctlhq/mctl-api/internal/api"
+	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
+)
+
+// collabEnv is the environment contract of Agent Connect collaboration
+// (mctl-api#1245, slice M1e2 of #1230). Everything is dark by default: only
+// the exact value "true" turns a flag on.
+type collabEnv struct {
+	// Enabled is COLLAB_ENABLED: builds the store and may open Connect.
+	Enabled bool
+	// UIEnabled is COLLAB_UI_ENABLED: mounts the decide pages.
+	UIEnabled bool
+	// DBURL is COLLAB_DB_URL, else AUDIT_DB_URL (as SURFACE_IDENTITY_DB_URL).
+	DBURL string
+	// UIClientID and UIClientSecret are the ZITADEL web client of the pages.
+	// The secret arrives only through the envFromSecret Secret.
+	UIClientID     string
+	UIClientSecret string
+}
+
+func collabEnvFromLookup(lookup func(string) (string, bool)) collabEnv {
+	get := func(k string) string {
+		v, _ := lookup(k)
+		return v
+	}
+	url := postgresURL(get("COLLAB_DB_URL"))
+	if url == "" {
+		url = postgresURL(get("AUDIT_DB_URL"))
+	}
+	return collabEnv{
+		Enabled:        get("COLLAB_ENABLED") == "true",
+		UIEnabled:      get("COLLAB_UI_ENABLED") == "true",
+		DBURL:          url,
+		UIClientID:     get("COLLAB_UI_CLIENT_ID"),
+		UIClientSecret: get("COLLAB_UI_CLIENT_SECRET"),
+	}
+}
+
+// collabPagesOptions configures the Connect decide pages, or returns nil
+// (routes unmounted). It is nil, silently, unless Connect is ready and
+// COLLAB_UI_ENABLED is exactly "true"; with any dependency missing it logs
+// one line naming each and returns nil.
+func collabPagesOptions(cfg config, env collabEnv, ready bool, pr auth.PrincipalResolver, authz *auth.PrincipalAuthz, flow flowstore.Store, store mctlapi.CollabPageStore) *mctlapi.CollabPagesOptions {
+	if !env.UIEnabled || !ready {
+		return nil
+	}
+	opts := &mctlapi.CollabPagesOptions{
+		ClientID: env.UIClientID, ClientSecret: env.UIClientSecret,
+		Principals: pr, Authz: authz, Flow: flow, Store: store,
+	}
+	var missing []string
+	if env.UIClientID == "" || env.UIClientSecret == "" {
+		missing = append(missing, "COLLAB_UI_CLIENT_ID and COLLAB_UI_CLIENT_SECRET (both)")
+	}
+	if pr == nil {
+		missing = append(missing, "the principal store")
+	}
+	if authz == nil {
+		missing = append(missing, "TENANT_AUTHZ_MODE=principal")
+	}
+	if flow == nil {
+		missing = append(missing, "the shared OAuth flow store (OAUTH_DB_URL)")
+	}
+	if store == nil {
+		missing = append(missing, "the collaboration store")
+	}
+	var why string
+	opts.ProviderName, opts.Issuer, why = signInProvider(cfg)
+	if why != "" {
+		missing = append(missing, why)
+	}
+	if len(missing) > 0 {
+		slog.Error("collab decide pages disabled", "missing", strings.Join(missing, "; "))
+		return nil
+	}
+	slog.Info("collab decide pages enabled", "provider", opts.ProviderName, "issuer", opts.Issuer)
+	return opts
+}

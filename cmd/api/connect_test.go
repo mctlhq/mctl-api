@@ -15,6 +15,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -25,11 +26,11 @@ import (
 
 func TestConfigureConnectIsNotReadyByDefault(t *testing.T) {
 	o := auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
-	routes, err := configureConnect(o, nil, http.NotFoundHandler())
+	routes, store, err := configureConnect(o, nil, http.NotFoundHandler(), connectInputs{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if routes.Ready || o.ConnectReady {
+	if routes.Ready || o.ConnectReady || store != nil {
 		t.Fatal("connect must not be ready in this build")
 	}
 	if _, rerr := o.ResolveResource([]string{auth.ConnectResource}); rerr == nil {
@@ -48,19 +49,66 @@ func TestConfigureConnectIsNotReadyByDefault(t *testing.T) {
 func TestConfigureConnectRefusesCollisions(t *testing.T) {
 	o := auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
 	o.SupportResource = auth.ConnectResource
-	if _, err := configureConnect(o, nil, nil); err == nil {
+	if _, _, err := configureConnect(o, nil, nil, connectInputs{}); err == nil {
 		t.Fatal("a support resource equal to the connect resource was accepted")
 	}
 	o = auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
-	if _, err := configureConnect(o, &api.GlovoBasketRoutes{Host: "Connect.Mctl.AI"}, nil); err == nil {
+	if _, _, err := configureConnect(o, &api.GlovoBasketRoutes{Host: "Connect.Mctl.AI"}, nil, connectInputs{}); err == nil {
 		t.Fatal("a Glovo basket host equal to the connect host was accepted")
 	}
 	// A port-qualified basket host names the reserved host too.
 	o = auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
-	if _, err := configureConnect(o, &api.GlovoBasketRoutes{Host: "connect.mctl.ai:443"}, nil); err == nil {
+	if _, _, err := configureConnect(o, &api.GlovoBasketRoutes{Host: "connect.mctl.ai:443"}, nil, connectInputs{}); err == nil {
 		t.Fatal("a port-qualified Glovo basket host equal to the connect host was accepted")
 	}
-	if _, err := configureConnect(nil, nil, nil); err == nil {
+	if _, _, err := configureConnect(nil, nil, nil, connectInputs{}); err == nil {
 		t.Fatal("a nil OAuth server was accepted")
 	}
 }
+
+func TestDeriveConnectReady(t *testing.T) {
+	store := &fakeCollabStore{}
+	cases := []struct {
+		name   string
+		in     connectInputs
+		ready  bool
+		reason string
+	}{
+		{"all", connectInputs{Enabled: true, PrincipalMode: true, Store: store}, true, ""},
+		{"disabled", connectInputs{PrincipalMode: true, Store: store}, false, "COLLAB_ENABLED not true"},
+		{"not principal", connectInputs{Enabled: true, Store: store}, false, "TENANT_AUTHZ_MODE not principal"},
+		{"store error", connectInputs{Enabled: true, PrincipalMode: true, StoreErr: errors.New("boom")}, false, "collaboration store unavailable: boom"},
+		{"nil store", connectInputs{Enabled: true, PrincipalMode: true}, false, "collaboration store unavailable: not built"},
+	}
+	for _, c := range cases {
+		ready, reason := deriveConnectReady(c.in)
+		if ready != c.ready || reason != c.reason {
+			t.Errorf("%s: got (%v, %q), want (%v, %q)", c.name, ready, reason, c.ready, c.reason)
+		}
+	}
+}
+
+func TestConfigureConnectNeverReadyWithoutStore(t *testing.T) {
+	o := auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
+	routes, store, err := configureConnect(o, nil, nil, connectInputs{Enabled: true, PrincipalMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if routes.Ready || o.ConnectReady || store != nil {
+		t.Fatal("connect ready without a store")
+	}
+}
+
+func TestConfigureConnectReadyReturnsStore(t *testing.T) {
+	o := auth.NewOAuthServer("https://api.example", "c", "s", []byte("secret"), nil, auth.NewGitHubValidator(nil))
+	routes, store, err := configureConnect(o, nil, nil, connectInputs{Enabled: true, PrincipalMode: true, Store: &fakeCollabStore{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !routes.Ready || !o.ConnectReady || store == nil {
+		t.Fatal("connect not ready with every input present")
+	}
+}
+
+// fakeCollabStore satisfies api.CollabStore; no method is called.
+type fakeCollabStore struct{ api.CollabStore }

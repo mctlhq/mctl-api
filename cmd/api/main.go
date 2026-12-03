@@ -48,6 +48,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
 	"github.com/mctlhq/mctl-api/internal/bridge"
+	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/dburl"
 	"github.com/mctlhq/mctl-api/internal/decisions"
@@ -1475,7 +1476,34 @@ func main() {
 		stopSignals()
 		os.Exit(1)
 	}
-	connectRoutes, err := configureConnect(oauthServer, glovoBasketRoutes, mcpSrv.NewConnectStreamableHTTPHandler())
+	// Agent Connect collaboration (mctl-api#1245): dark unless COLLAB_ENABLED
+	// is exactly true. A store that fails to build is recorded by initStore
+	// (so /readyz reports not ready) and keeps Connect not ready.
+	collabEnvCfg := collabEnvFromLookup(os.LookupEnv)
+	var collabStore *collab.Store
+	var collabStoreErr error
+	if collabEnvCfg.Enabled {
+		collabInitCtx, cancelCollabInit := context.WithTimeout(rootCtx, storeInitBudget)
+		collabStore, collabStoreErr = initStore(collabInitCtx, storeFailures, "collaboration", func(ctx context.Context) (*collab.Store, error) {
+			return collab.NewStore(ctx, collabEnvCfg.DBURL, collab.WithOwnerRoleReader(gitReader))
+		})
+		cancelCollabInit()
+		if collabStoreErr != nil {
+			slog.Error("collaboration store init failed; connect not ready", "error", collabStoreErr)
+			collabStore = nil
+		} else {
+			defer collabStore.Close()
+		}
+	}
+	connectIn := connectInputs{
+		Enabled:       collabEnvCfg.Enabled,
+		PrincipalMode: cfg.tenantAuthzMode() == mctlapi.TenantAuthzPrincipal && principalResolver != nil,
+		StoreErr:      collabStoreErr,
+	}
+	if collabStore != nil {
+		connectIn.Store = collabStore
+	}
+	connectRoutes, connectStore, err := configureConnect(oauthServer, glovoBasketRoutes, mcpSrv.NewConnectStreamableHTTPHandler(), connectIn)
 	if err != nil {
 		slog.Error("invalid configuration", "error", err)
 		stopSignals()
@@ -1532,6 +1560,14 @@ func main() {
 	// DEPLOY_APPROVAL_UI_ENABLED is true and everything it reads is up.
 	deployApprovalPage := deployApprovalOptions(cfg, deployApprovalUIEnvFromOS(), principalResolver, principalAuthz,
 		oauthFlowStore(oauthServer), workItemsStore != nil, deployPlans != nil)
+	// Connect decide pages: dark unless COLLAB_UI_ENABLED is true, Connect is
+	// ready and everything the pages read is up.
+	var collabPageStore mctlapi.CollabPageStore
+	if collabStore != nil {
+		collabPageStore = collabStore
+	}
+	collabPages := collabPagesOptions(cfg, collabEnvCfg, connectRoutes != nil && connectRoutes.Ready, principalResolver, principalAuthz,
+		oauthFlowStore(oauthServer), collabPageStore)
 	releaseGrants := releaseGrantOptions(releaseGrantEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
 	releaseWindows := releaseWindowOptions(releaseWindowEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
 	// Release approval page (mctl-api#1022 S2): dark unless
@@ -1645,6 +1681,8 @@ func main() {
 		Glovo:                       glovoRoutes,
 		GlovoBasket:                 glovoBasketRoutes,
 		Connect:                     connectRoutes,
+		CollabStore:                 connectStore,
+		CollabPages:                 collabPages,
 		GlovoControl:                glovoControlRoutes,
 		GlovoJoin:                   glovoJoinRoutes,
 		GlovoBasketJoin:             glovoBasketJoinRoutes,
@@ -2046,6 +2084,10 @@ type config struct {
 	// carry a principal id at all; principal mode refuses to boot without.
 	PrincipalsDisabled    bool
 	PrincipalDBConfigured bool
+	// CollabEnabled and CollabDBConfigured are COLLAB_ENABLED=true and
+	// whether COLLAB_DB_URL or AUDIT_DB_URL resolves (mctl-api#1245).
+	CollabEnabled      bool
+	CollabDBConfigured bool
 	// SignupPublicWorkspaces is SIGNUP_PUBLIC_WORKSPACES: exactly "true"
 	// lets the public signup flow reserve a workspace for a customer the
 	// creation allowlist ("*") let in. Off, an open allowlist creates a
@@ -2194,6 +2236,8 @@ func loadConfig() config {
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
 		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
+		CollabEnabled:                       collabEnvFromLookup(os.LookupEnv).Enabled,
+		CollabDBConfigured:                  collabEnvFromLookup(os.LookupEnv).DBURL != "",
 	}
 }
 
@@ -2431,6 +2475,9 @@ func (c config) validate() error {
 	}
 	if err := c.validatePrincipalMode(mode); err != nil {
 		return err
+	}
+	if c.CollabEnabled && !c.CollabDBConfigured {
+		return errors.New("COLLAB_ENABLED=true needs a collaboration database (COLLAB_DB_URL or AUDIT_DB_URL)")
 	}
 	gate, err := mctlmcp.ParseAgentReceiptGateMode(c.AgentReceiptGateRaw)
 	if err != nil {

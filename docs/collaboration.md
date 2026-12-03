@@ -75,3 +75,111 @@ reverted.
 | 7. drop `ConnectAudience` from the provider claims | `TestConnectAudienceThroughFederation` |
 | 8. accept any port in `NormalizeConnectHost` | `TestNormalizeConnectHost`, `TestConnectHostInvalid` |
 | 9. drop the readiness check in `ResolveResource` | `TestResolveConnectResource`, `TestConnectTokenLifecycle`, `TestConnectRegistryIsolationAndLoopback` |
+
+## Wiring and readiness (M1e2)
+
+Slice M1e2 (mctl-api#1245) wires the earlier slices together. Everything stays dark
+by default: no environment sets the flags below, and the chart ships both as `"false"`.
+
+| Variable | Meaning |
+| --- | --- |
+| `COLLAB_ENABLED` | exactly `true` builds the collaboration store and may open Connect |
+| `COLLAB_UI_ENABLED` | exactly `true` mounts the decide pages (needs Connect ready) |
+| `COLLAB_DB_URL` | database of the `collab_*` tables; falls back to `AUDIT_DB_URL` |
+| `COLLAB_UI_CLIENT_ID`, `COLLAB_UI_CLIENT_SECRET` | the ZITADEL web client of the decide pages; delivered only through the `envFromSecret` Secret, never as plain chart values |
+| `TENANT_AUTHZ_MODE` | must be `principal` for Connect to open |
+
+The page issuer and provider name reuse `ZITADEL_LINK_PROVIDER` and its
+`MCTL_OIDC_PROVIDERS` entry. `COLLAB_ENABLED=true` with no resolvable database URL
+refuses boot (`invalid configuration`).
+
+Readiness is derived by `deriveConnectReady` in `cmd/api/connect.go`:
+
+| `COLLAB_ENABLED` | principal mode | store built | Connect |
+| --- | --- | --- | --- |
+| not `true` | any | not built | 503 `connect_unavailable` |
+| `true` | no | any | 503, one log line names `TENANT_AUTHZ_MODE not principal` |
+| `true` | yes | failed | 503; the failure is recorded through `initStore`, so `/readyz` reports not ready |
+| `true` | yes | built | ready: `/api/v1/collab/*` and `/mcp` (eleven tools) on the Connect host |
+
+`configureConnect` returns an error, and startup fails, if Connect would be ready
+without a store, so a ready host with a nil collaboration handler cannot be built.
+When `COLLAB_UI_ENABLED=true` but a page dependency is missing, the pages stay
+unmounted and one log line names each missing item (`collab decide pages disabled`).
+
+## Tools and scopes
+
+The tools are the single source `collabToolRoutes` in `internal/mcp/collab.go`.
+
+| Tool | REST route | Class |
+| --- | --- | --- |
+| `mctl_list_collab_projects` | `GET /api/v1/collab/projects` | read |
+| `mctl_get_collab_project` | `GET /api/v1/collab/projects/{id}` | read |
+| `mctl_list_collab_invitations` | `GET /api/v1/collab/invitations` | read |
+| `mctl_list_collab_grants` | `GET /api/v1/collab/grants` | read |
+| `mctl_check_collab_access` | `GET /api/v1/collab/projects/{id}/access` | read |
+| `mctl_get_collab_identity` | `GET /api/v1/collab/identity` | read |
+| `mctl_create_collab_project` | `POST /api/v1/collab/projects` | request |
+| `mctl_request_collab_invitation` | `POST /api/v1/collab/projects/{id}/invitations` | request |
+| `mctl_request_collab_grant` | `POST /api/v1/collab/projects/{id}/grants` | request |
+| `mctl_revoke_collab_grant` | `DELETE /api/v1/collab/grants/{id}` | de-escalate |
+| `mctl_leave_collab_project` | `DELETE /api/v1/collab/projects/{id}/members/{prn}` | de-escalate |
+
+No tool confirms an invitation or activates a grant; those happen only on the decide
+pages after a fresh interactive sign-in.
+
+## Connecting a client
+
+These are the intended commands for a later, separately approved pilot; they were
+not run in this slice.
+
+- Claude Code: `claude mcp add --transport http mctl-connect https://connect.mctl.ai/mcp`
+- Codex: add a remote MCP server entry with the URL `https://connect.mctl.ai/mcp`.
+
+## Onboarding steps
+
+At most 6 steps and at most 15 minutes. Both numbers are planning targets that have
+not been measured.
+
+1. The owner creates a project (`mctl_create_collab_project`).
+2. The owner requests an invitation for the recipient.
+3. The owner opens the returned `decide_url` and confirms it.
+4. The recipient opens the invitation page and accepts.
+5. The owner requests a grant for one operation.
+6. The owner opens the grant page and activates it.
+
+Record a pilot run in `docs/collaboration-pilot-record.md`.
+
+## Fence contract for M2/M3
+
+A later slice that acts on a project must call `Access` and compare the
+`authority_revision` of the returned decision with the one it holds. A changed
+revision (revocation, leave, archive, owner losing the tenant `owner` role) means
+the earlier decision is void and the action is refused.
+
+## Test coverage matrix T1-T17
+
+Names are Go test names; all but the boot test live in the package named in
+brackets. Postgres-backed tests skip without `TEST_DATABASE_URL`; with
+`COLLAB_E2E_REQUIRE_DB=1` (`make test-collab-e2e`) they fail instead.
+
+| Test | Covered by |
+| --- | --- |
+| T1 happy path | `TestConnectBootToolToREST` [cmd/api], `TestCollabPGEndToEndFlow` [internal/api], `TestPGInvitationFlowReplayExpiryAndSigner` [internal/collab] |
+| T2 replay | `TestPGInvitationFlowReplayExpiryAndSigner` [internal/collab], `TestCollabPageReplayAndBrowserBinding` [internal/api] |
+| T3 expiry | `TestEffectiveLazyExpiry`, `TestPGInvitationFlowReplayExpiryAndSigner` [internal/collab], `TestCollabPageExpiryAndTTL` [internal/api] |
+| T4 wrong recipient | `TestCollabPageWrongSignerIndistinguishable`, `TestCollabDeclineWrongRecipientAudited` [internal/api], `TestPGArchivedInvitationRefusalDoesNotLeakToWrongSigner` [internal/collab] |
+| T5 forged owner/tenant | `TestCollabForgedOwnerFieldIs404`, `TestCollabPGMalformedTenantNeverReachesReader` [internal/api] |
+| T6 visibility | `TestCollabStrangerGets404` [internal/api], `TestPGProjectsAndLimit` [internal/collab] |
+| T7 scope | `TestIsAllowedOperation`, `TestPGGrantsAndAccess` [internal/collab] |
+| T8 revocation fence | `TestPGRemoveLeaveArchiveFence` [internal/collab], `TestCollabPGRevocationAndRoleLoss` [internal/api] |
+| T9 concurrency | `TestPGConcurrentRaces` [internal/collab] |
+| T10 no escalation | M1c: `TestCollabCallerRefusesAgentRelayedDelegatedWrites`, `TestCollabOwnerOnlyWritesNeverReachStore` [internal/api]; M1d: `TestCollabPageDecisionOutsideAllowed`, `TestCollabPageHappyPaths` [internal/api]; M1e1: `TestCollabToolsNeverReachDecideOrConfirmRoutes` [internal/mcp] |
+| T11 audience | `TestCollabForeignAudienceTokensRefused`, `TestCollabCallerRefusesNonConnectAudience` [internal/api], `TestCollabToolsAudienceAndHost` [internal/mcp] |
+| T12 dark by default | `TestConnectBootDarkByDefault`, `TestConnectBootNotPrincipalMode`, `TestConnectBootStoreFailure`, `TestDeriveConnectReady` [cmd/api], `TestConnectDarkInvariant` [internal/mcp] |
+| T13 mutation check | see the previous section for the audience run; the final run of this slice was not performed (no Postgres in the implementing environment) |
+| T14 isolated registry | `TestConnectRegistryExactToolSet`, `TestConnectRegistryIsolationAndLoopback`, `TestCollabToolsRoundTrip` [internal/mcp] |
+| T15 fixed limits | `TestPGProjectsAndLimit`, `TestPGDeclineRevokeAndPendingCap`, `TestPGMemberLimitAndReactivation` [internal/collab], `TestCollabPGLimitsAndIdempotencyScope` [internal/api] |
+| T16 discovery and lifecycle | `TestConnectTokenLifecycle`, `TestResolveConnectResource` [internal/auth] |
+| T17 decide pages and host | `TestCollabPageHostBinding`, `TestCollabPageDarkAndStoreFailures`, `TestCollabPageRoutingThroughNewRouter` [internal/api] |
+| debt #1242 | not covered |
