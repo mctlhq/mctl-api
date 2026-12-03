@@ -27,7 +27,10 @@ test:
 # with COLLAB_E2E_REQUIRE_DB=1 a missing database fails the Postgres-backed
 # collaboration tests instead of skipping them.
 test-collab-e2e:
-	COLLAB_E2E_REQUIRE_DB=1 go test -p 1 -count=1 -v ./cmd/api ./internal/collab ./internal/api ./internal/mcp -run 'Collab|Connect'
+	# internal/collab names its store tests TestPG*, so it runs without -run;
+	# a pattern here would match none of them and pass with "no tests to run".
+	COLLAB_E2E_REQUIRE_DB=1 go test -p 1 -count=1 -v ./internal/collab
+	COLLAB_E2E_REQUIRE_DB=1 go test -p 1 -count=1 -v ./cmd/api ./internal/api ./internal/mcp -run 'Collab|Connect'
 
 clean:
 	rm -rf bin/
