@@ -1,0 +1,287 @@
+package api_test
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	mctlapi "github.com/mctlhq/mctl-api/internal/api"
+	"github.com/mctlhq/mctl-api/internal/audit"
+	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/portalallowlist"
+	"github.com/mctlhq/mctl-api/internal/workitems"
+)
+
+const allowlistFixtureJSON = `{
+  "$comment": "fixture comment that states the mutatingOnPortal rule for this test",
+  "portal": "mcp",
+  "server": "api",
+  "default_disabled": true,
+  "tools": [
+    {"name": "mctl_list_tenants", "enabled": false, "reason": "Lists the caller's own tenants and nothing about anyone else on this surface."},
+    {"name": "mctl_deploy_service", "enabled": true, "reason": "Changes what runs in production for a team and a service, vouched separately."}
+  ]
+}
+`
+
+const allowlistReason = "Lists the caller's own tenants and nothing about anyone else; fine on the shared portal."
+
+type fakeAllowlistGit struct {
+	mu       sync.Mutex
+	current  []byte
+	commit   string
+	opened   []byte
+	prURL    string
+	vendored []byte
+	opens    int
+}
+
+func (f *fakeAllowlistGit) Current(context.Context) (portalallowlist.Snapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return portalallowlist.Snapshot{Content: append([]byte(nil), f.current...), Commit: f.commit, Tree: strings.Repeat("e", 40)}, nil
+}
+
+func (f *fakeAllowlistGit) OpenPullRequest(_ context.Context, _ portalallowlist.Snapshot, content []byte, _, _ string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.opens++
+	f.opened = append([]byte(nil), content...)
+	return f.prURL, nil
+}
+
+func (f *fakeAllowlistGit) Vendored(context.Context) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]byte(nil), f.vendored...), nil
+}
+
+func (f *fakeAllowlistGit) setVendored(b []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.vendored = append([]byte(nil), b...)
+}
+
+func (f *fakeAllowlistGit) openedBytes() []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]byte(nil), f.opened...)
+}
+
+type allowlistFixture struct {
+	router   http.Handler
+	wi       *workitems.Store
+	git      *fakeAllowlistGit
+	dispatch *recordingDispatcher
+}
+
+func newAllowlistFixture(t *testing.T) *allowlistFixture {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("TEST_DATABASE_URL is unset in CI: the cloudflare-apply grant tests must run, not skip")
+		}
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	t.Setenv("AUTH_REQUIRED", "false")
+	ctx := context.Background()
+	wi, err := workitems.NewStore(ctx, dsn)
+	if err != nil {
+		t.Fatalf("workitems.NewStore: %v", err)
+	}
+	clean := func() {
+		if pool, err := pgxpool.New(ctx, dsn); err == nil {
+			_, _ = pool.Exec(ctx, `DELETE FROM action_approval_requests WHERE action_kind=$1`, workitems.ActionKindCloudflareApply)
+			pool.Close()
+		}
+	}
+	clean()
+	t.Cleanup(func() { clean(); wi.Close() })
+	f := &allowlistFixture{
+		wi: wi,
+		git: &fakeAllowlistGit{
+			current: []byte(allowlistFixtureJSON), commit: strings.Repeat("a", 40),
+			prURL: "https://github.com/mctlhq/mctl-api/pull/42", vendored: []byte(allowlistFixtureJSON),
+		},
+		dispatch: &recordingDispatcher{},
+	}
+	f.router = mctlapi.NewRouter(mctlapi.Options{
+		Registry: operations.NewRegistry(), GitReader: &fakeGitReader{}, AuditLog: audit.NewLogger(),
+		Executor: &fakeExecutor{}, WorkItems: wi, WorkflowDispatcher: f.dispatch,
+		CloudflareApply: &mctlapi.CloudflareApplyOptions{
+			Git: f.git, ReadOnly: map[string]struct{}{"mctl_list_tenants": {}},
+			VouchedMutating: map[string]struct{}{"mctl_deploy_service": {}},
+		},
+	})
+	return f
+}
+
+func allowlistBody() map[string]any {
+	return map[string]any{"kind": "cloudflare-apply", "enable": []string{"mctl_list_tenants"}, "disable": []string{}, "reason": allowlistReason}
+}
+
+func TestCloudflareApplyGrantOpensAPRAndDoesNotDispatchUntilVendored(t *testing.T) {
+	f := newAllowlistFixture(t)
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusCreated)
+	got := decodeJSON(t, w)
+	if got["pull_request_url"] != "https://github.com/mctlhq/mctl-api/pull/42" {
+		t.Fatalf("pull request %v", got["pull_request_url"])
+	}
+	if got["root"] != "infrastructure/cloudflare/portal" || got["allow_destroy"] != false {
+		t.Fatalf("pin %v %v", got["root"], got["allow_destroy"])
+	}
+	id, _ := got["grant_id"].(string)
+	if !strings.HasPrefix(id, "aar_") {
+		t.Fatalf("grant id %v", got["grant_id"])
+	}
+	enable, _ := got["enable"].([]any)
+	if len(enable) != 1 || enable[0] != "mctl_list_tenants" {
+		t.Fatalf("enable %v", got["enable"])
+	}
+	if f.dispatch.count() != 0 {
+		t.Fatal("a pending grant dispatched")
+	}
+	opened := f.git.openedBytes()
+	if portalallowlist.ContentSHA256(opened) != got["content_sha256"] {
+		t.Fatal("the grant hash is not the pull request bytes")
+	}
+	if !strings.Contains(string(opened), `"default_disabled": true`) {
+		t.Fatal("default_disabled moved")
+	}
+
+	// Replay returns the same grant. The pull-request call runs again and
+	// resolves the existing one; it does not mint a second grant.
+	w = postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusOK)
+	if decodeJSON(t, w)["grant_id"] != id {
+		t.Fatalf("replay grant %v", decodeJSON(t, w)["grant_id"])
+	}
+
+	// Not decided yet.
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "cloudflare_apply_not_decided") {
+		t.Fatalf("execute pending: %d %s", w.Code, w.Body)
+	}
+
+	a, err := f.wi.ActionApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.wi.DecideCloudflareApplyApproval(context.Background(), workitems.ReleaseDecisionInput{
+		ID: id, DecidedBy: "oidc:owner", DecidedByPrincipalID: "prn_owner", Approve: true,
+		Evidence: workitems.ReleaseEvidence{Schema: workitems.ReleaseEvidenceSchema, ArgsDigest: a.ArgsDigest,
+			Issuer: "https://auth.example", Subject: "owner", ClientID: "release-page", AuthTime: 1_800_000_000, AMR: []string{"mfa"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Approved, but gitops still has the old file.
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "cloudflare_apply_not_vendored") {
+		t.Fatalf("not vendored: %d %s", w.Code, w.Body)
+	}
+	if f.dispatch.count() != 0 {
+		t.Fatal("dispatched before the vendor pull request merged")
+	}
+	if st := allowlistState(t, f, id); st != workitems.ApprovalApproved {
+		t.Fatalf("state %s, want approved", st)
+	}
+
+	f.git.setVendored(opened)
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	assertStatus(t, w, http.StatusOK)
+	dispatched := decodeJSON(t, w)
+	if dispatched["status"] != "dispatched" || dispatched["runs_url"] != "https://github.com/mctlhq/mctl-gitops/actions/workflows/cloudflare-apply.yml" {
+		t.Fatalf("dispatch response %v", dispatched)
+	}
+	if f.dispatch.count() != 1 {
+		t.Fatalf("%d dispatches", f.dispatch.count())
+	}
+	c := f.dispatch.calls[0]
+	if c.owner != "mctlhq" || c.repo != "mctl-gitops" || c.workflow != "cloudflare-apply.yml" || c.ref != "main" {
+		t.Fatalf("target %s/%s %s@%s", c.owner, c.repo, c.workflow, c.ref)
+	}
+	if c.inputs["root"] != "infrastructure/cloudflare/portal" || c.inputs["allow_destroy"] != "false" || len(c.inputs) != 2 {
+		t.Fatalf("inputs %v", c.inputs)
+	}
+	if st := allowlistState(t, f, id); st != workitems.ApprovalExecuted {
+		t.Fatalf("state %s, want executed", st)
+	}
+
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	if w.Code != http.StatusConflict || f.dispatch.count() != 1 {
+		t.Fatalf("second execute %d dispatches %d body %s", w.Code, f.dispatch.count(), w.Body)
+	}
+}
+
+func TestCloudflareApplyGrantRejectsMutatingEnableAndCallerRoot(t *testing.T) {
+	f := newAllowlistFixture(t)
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", map[string]any{
+		"kind": "cloudflare-apply", "enable": []string{"mctl_deploy_service"}, "reason": allowlistReason,
+	}, adminUser)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "cloudflare_apply_mutating_tool") {
+		t.Fatalf("mutating enable: %d %s", w.Code, w.Body)
+	}
+	if f.git.opens != 0 {
+		t.Fatal("a refused enable opened a pull request")
+	}
+	w = postAsRaw(t, f.router, "/api/v1/release/grants", map[string]any{
+		"kind": "cloudflare-apply", "enable": []string{"mctl_list_tenants"}, "reason": allowlistReason,
+		"root": "infrastructure/cloudflare/account", "allow_destroy": true,
+	}, adminUser)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("caller root: %d %s", w.Code, w.Body)
+	}
+	if f.git.opens != 0 || f.dispatch.count() != 0 {
+		t.Fatal("a body that named root or allow_destroy was accepted")
+	}
+}
+
+func TestCloudflareApplyFailedDispatchReturnsTheGrant(t *testing.T) {
+	f := newAllowlistFixture(t)
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusCreated)
+	id := decodeJSON(t, w)["grant_id"].(string)
+	a, err := f.wi.ActionApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.wi.DecideCloudflareApplyApproval(context.Background(), workitems.ReleaseDecisionInput{
+		ID: id, DecidedBy: "oidc:owner", DecidedByPrincipalID: "prn_owner", Approve: true,
+		Evidence: workitems.ReleaseEvidence{Schema: workitems.ReleaseEvidenceSchema, ArgsDigest: a.ArgsDigest,
+			Issuer: "https://auth.example", Subject: "owner", ClientID: "release-page", AuthTime: 1_800_000_000, AMR: []string{"mfa"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.git.setVendored(f.git.openedBytes())
+	f.dispatch.setErr(context.DeadlineExceeded)
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "cloudflare_apply_dispatch_failed") {
+		t.Fatalf("failed dispatch: %d %s", w.Code, w.Body)
+	}
+	if st := allowlistState(t, f, id); st != workitems.ApprovalApproved {
+		t.Fatalf("state after failure %s, want approved", st)
+	}
+	f.dispatch.setErr(nil)
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	assertStatus(t, w, http.StatusOK)
+	if f.dispatch.count() != 2 {
+		t.Fatalf("retry dispatches %d, want 2 (the failed one and the accepted one)", f.dispatch.count())
+	}
+}
+
+func allowlistState(t *testing.T, f *allowlistFixture, id string) string {
+	t.Helper()
+	a, err := f.wi.ActionApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a.State
+}

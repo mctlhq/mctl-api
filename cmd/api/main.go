@@ -1590,6 +1590,7 @@ func main() {
 		DeployApproval:                 deployApprovalPage,
 		ReleaseGrants:                  releaseGrants,
 		ReleaseWindows:                 releaseWindows,
+		CloudflareApply:                cloudflareApplyOptions(cfg.GitOpsActionsToken, workItemsStore != nil),
 		ReleaseApproval:                releaseApprovalPage,
 		GlovoAccessSelf:                glovoAccessSelfPage,
 		OAuthUpstream:                  cfg.oauthUpstreamMode(),

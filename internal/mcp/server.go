@@ -450,6 +450,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolResolveAgent())
 	srv.AddTool(s.toolListAgentAssets())
 	srv.AddTool(s.toolGetSyncWindows())
+	srv.AddTool(s.toolProposeAllowlistChange())
 	srv.AddTool(s.toolProposeReleaseWindow())
 	srv.AddTool(s.toolProposeWindowRemoval())
 	srv.AddTool(s.toolGetAgentPreflight())

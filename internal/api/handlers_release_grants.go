@@ -22,6 +22,10 @@ import (
 //	POST /api/v1/release/grants  {"repository":"mctlhq/mctl-api","version":"4.163.0"}
 //	GET  /api/v1/release/grants?repository=mctlhq/mctl-api&version=4.163.0
 //
+// The same POST also accepts {"kind":"cloudflare-apply",...} when that grant
+// is enabled (handlers_cloudflare_apply.go). A release body has no kind.
+// GET lists release.grant rows only.
+//
 // POST opens the pending release.grant request for one release. The server
 // reads the tag and the image itself (releaseartifact.Resolver) and binds the
 // request to the tag commit and the image digest; it refuses a release whose
@@ -144,13 +148,47 @@ func (h *Handlers) RequestReleaseGrant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Repository string `json:"repository"`
-		Version    string `json:"version"`
+		Kind       *string   `json:"kind"`
+		Repository string    `json:"repository"`
+		Version    string    `json:"version"`
+		Enable     *[]string `json:"enable"`
+		Disable    *[]string `json:"disable"`
+		Reason     *string   `json:"reason"`
 	}
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, releaseGrantMaxBody))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&body); err != nil || dec.More() {
 		refuse(http.StatusBadRequest, codeReleaseGrantInvalid, "the body must be {\"repository\": ..., \"version\": ...}")
+		return
+	}
+	// kind cloudflare-apply is a different grant on this route. It does not
+	// take a repository or a version, and root and allow_destroy are not
+	// fields (unknown here, so a caller cannot set them). A release body
+	// has neither kind nor an allowlist change.
+	if body.Kind != nil || body.Enable != nil || body.Disable != nil || body.Reason != nil {
+		if body.Repository != "" || body.Version != "" {
+			refuse(http.StatusBadRequest, codeCloudflareApplyInvalid, "a cloudflare-apply grant does not take repository, version, root or allow_destroy")
+			return
+		}
+		req := cloudflareApplyRequest{}
+		if body.Enable != nil {
+			req.Enable = *body.Enable
+		}
+		if body.Disable != nil {
+			req.Disable = *body.Disable
+		}
+		if body.Reason != nil {
+			req.Reason = *body.Reason
+		}
+		kind := ""
+		if body.Kind != nil {
+			kind = *body.Kind
+		}
+		h.requestCloudflareApplyGrant(w, r, user, req, kind)
+		return
+	}
+	if o == nil || !o.enabled() {
+		refuse(http.StatusNotFound, codeReleaseGrantForbidden, "release grants are not enabled on this server")
 		return
 	}
 	params["repository"], params["version"] = truncate256(body.Repository), truncate256(body.Version)
