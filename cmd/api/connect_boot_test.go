@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -40,8 +41,23 @@ import (
 const (
 	bootBase   = "https://api.example"
 	bootSecret = "boot-secret"
-	bootPrn    = "prn_0000000000000000000000000A"
 )
+
+// bootPrn is a fresh principal id for every test process, so the per-user
+// project limit of a database that earlier runs wrote to cannot fail a rerun.
+var bootPrn = bootNewPrn()
+
+func bootNewPrn() string {
+	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+	b := make([]byte, 26)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	for i := range b {
+		b[i] = alphabet[int(b[i])%len(alphabet)]
+	}
+	return "prn_" + string(b)
+}
 
 // bootRoles makes bootPrn the owner of tenant "ta".
 type bootRoles struct{}

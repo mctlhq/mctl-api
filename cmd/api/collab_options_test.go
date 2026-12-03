@@ -75,8 +75,13 @@ func TestCollabPagesOptions(t *testing.T) {
 	full := func(e collabEnv, ready bool) *mctlapi.CollabPagesOptions {
 		return collabPagesOptions(cfg, e, ready, fakeResolver{}, authz, fakeFlow{}, fakePageStore{})
 	}
+	off := env
+	off.UIEnabled = false
+	if full(off, true) != nil {
+		t.Fatal("pages on with the UI flag off although a client, a store and readiness are all present")
+	}
 	if full(collabEnv{}, true) != nil {
-		t.Fatal("pages on with the UI flag off")
+		t.Fatal("pages on with an empty environment")
 	}
 	if full(env, false) != nil {
 		t.Fatal("pages on while connect is not ready")
