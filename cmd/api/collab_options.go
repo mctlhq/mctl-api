@@ -16,7 +16,10 @@ package main
 
 import (
 	"log/slog"
+	"net/url"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 
 	mctlapi "github.com/mctlhq/mctl-api/internal/api"
 	"github.com/mctlhq/mctl-api/internal/auth"
@@ -31,8 +34,15 @@ type collabEnv struct {
 	Enabled bool
 	// UIEnabled is COLLAB_UI_ENABLED: mounts the decide pages.
 	UIEnabled bool
-	// DBURL is COLLAB_DB_URL, else AUDIT_DB_URL (as SURFACE_IDENTITY_DB_URL).
+	// DBURL is COLLAB_DB_URL and nothing else. It is empty when the variable
+	// is unset or does not parse as a TLS-enforceable postgres URL. There is
+	// deliberately no fallback to AUDIT_DB_URL: an explicit but invalid DSN that
+	// silently resolved to the audit database would create the collab_* tables
+	// there and defeat the isolation the separate database exists for.
 	DBURL string
+	// SharesAuditDB is true when DBURL and AUDIT_DB_URL name the same host,
+	// port and database.
+	SharesAuditDB bool
 	// UIClientID and UIClientSecret are the ZITADEL web client of the pages.
 	// The secret arrives only through the envFromSecret Secret.
 	UIClientID     string
@@ -44,11 +54,9 @@ func collabEnvFromLookup(lookup func(string) (string, bool)) collabEnv {
 		v, _ := lookup(k)
 		return v
 	}
-	url := postgresURL(get("COLLAB_DB_URL"))
-	if url == "" {
-		url = postgresURL(get("AUDIT_DB_URL"))
-	}
+	url := collabDBURL(get("COLLAB_DB_URL"))
 	return collabEnv{
+		SharesAuditDB:  url != "" && sameDatabase(url, get("AUDIT_DB_URL")),
 		Enabled:        get("COLLAB_ENABLED") == "true",
 		UIEnabled:      get("COLLAB_UI_ENABLED") == "true",
 		DBURL:          url,
@@ -96,4 +104,45 @@ func collabPagesOptions(cfg config, env collabEnv, ready bool, pr auth.Principal
 	}
 	slog.Info("collab decide pages enabled", "provider", opts.ProviderName, "issuer", opts.Issuer)
 	return opts
+}
+
+// sameDatabase reports whether two postgres connection strings name the same
+// host, port and database, as the driver reads them (so the keyword form and a
+// ?host= socket form are compared too). An empty or unparsable string is never
+// "the same": a failure to read one side is not evidence that they coincide, so
+// it answers false and the caller's own validation of that URL decides.
+func sameDatabase(a, b string) bool {
+	// ParseConfig("") does not fail: it returns the driver defaults (localhost,
+	// PGHOST, PGDATABASE), which could coincide with a real URL.
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ca, err := pgconn.ParseConfig(a)
+	if err != nil {
+		return false
+	}
+	cb, err := pgconn.ParseConfig(b)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(ca.Host, cb.Host) && ca.Port == cb.Port && ca.Database == cb.Database
+}
+
+// collabDBURL validates COLLAB_DB_URL. Anything but a postgres:// or
+// postgresql:// URL (whitespace, another scheme, a bare keyword string, an
+// unparsable URL) yields "": postgresURL alone would pass a mysql:// URL on
+// and turn "   " into the keyword string "sslmode=require", which a driver
+// reads as "connect to the local default".
+func collabDBURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Host == "" {
+		slog.Error("COLLAB_DB_URL is not a valid postgres URL; the collaboration store will not use any other database")
+		return ""
+	}
+	return postgresURL(raw)
 }

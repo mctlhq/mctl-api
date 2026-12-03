@@ -2085,9 +2085,12 @@ type config struct {
 	PrincipalsDisabled    bool
 	PrincipalDBConfigured bool
 	// CollabEnabled and CollabDBConfigured are COLLAB_ENABLED=true and
-	// whether COLLAB_DB_URL or AUDIT_DB_URL resolves (mctl-api#1245).
-	CollabEnabled      bool
-	CollabDBConfigured bool
+	// whether COLLAB_DB_URL resolves to a valid URL (mctl-api#1245). There is
+	// no AUDIT_DB_URL fallback. CollabDBSharesAudit is true when that URL names
+	// the same database as AUDIT_DB_URL, which is refused.
+	CollabEnabled       bool
+	CollabDBConfigured  bool
+	CollabDBSharesAudit bool
 	// SignupPublicWorkspaces is SIGNUP_PUBLIC_WORKSPACES: exactly "true"
 	// lets the public signup flow reserve a workspace for a customer the
 	// creation allowlist ("*") let in. Off, an open allowlist creates a
@@ -2150,6 +2153,8 @@ func loadConfig() config {
 		slog.Warn("OAUTH_ALLOWED_REDIRECT_URIS not set, using default common tool redirect URIs")
 	}
 
+	// Read once: collabEnvFromLookup logs when COLLAB_DB_URL is invalid.
+	collabCfg := collabEnvFromLookup(os.LookupEnv)
 	return config{
 		Port:                                envOr("PORT", "8080"),
 		GitOpsRepoURL:                       envOr("GITOPS_REPO_URL", "https://github.com/mctlhq/mctl-gitops.git"),
@@ -2236,8 +2241,9 @@ func loadConfig() config {
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
 		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
-		CollabEnabled:                       collabEnvFromLookup(os.LookupEnv).Enabled,
-		CollabDBConfigured:                  collabEnvFromLookup(os.LookupEnv).DBURL != "",
+		CollabEnabled:                       collabCfg.Enabled,
+		CollabDBConfigured:                  collabCfg.DBURL != "",
+		CollabDBSharesAudit:                 collabCfg.SharesAuditDB,
 	}
 }
 
@@ -2477,7 +2483,10 @@ func (c config) validate() error {
 		return err
 	}
 	if c.CollabEnabled && !c.CollabDBConfigured {
-		return errors.New("COLLAB_ENABLED=true needs a collaboration database (COLLAB_DB_URL or AUDIT_DB_URL)")
+		return errors.New("COLLAB_ENABLED=true needs its own COLLAB_DB_URL (a valid postgres URL; AUDIT_DB_URL is never used as a fallback)")
+	}
+	if c.CollabEnabled && c.CollabDBSharesAudit {
+		return errors.New("COLLAB_DB_URL names the same database as AUDIT_DB_URL; the collab_* tables need their own database")
 	}
 	gate, err := mctlmcp.ParseAgentReceiptGateMode(c.AgentReceiptGateRaw)
 	if err != nil {
