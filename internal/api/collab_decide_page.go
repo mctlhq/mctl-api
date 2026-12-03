@@ -703,6 +703,8 @@ func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, us
 		msg = "You are already a member of this project; nothing was decided."
 	case errors.Is(err, collab.ErrNotMember):
 		msg = "The grantee is no longer a member of the project; nothing was decided."
+	case errors.Is(err, collab.ErrOperationNotAllowed):
+		msg = "This operation is not available on this server; nothing was decided."
 	default:
 		slog.Error("collab page: decide failed", "kind", c.Kind, "error", err)
 		st, status, code = "error", http.StatusServiceUnavailable, collabCodeStoreUnavail
