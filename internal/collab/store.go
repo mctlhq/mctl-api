@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -39,9 +40,16 @@ type Store struct {
 	roles       OwnerRoleReader
 	clock       func() time.Time
 	timeout     time.Duration
+
+	features     []featureDDL // set by options, applied by NewStore
+	askEnabled   atomic.Bool
+	snapshotGate SnapshotGate
+	slots        fenceSlots
+	fenceHook    func(point string) // tests only; nil in production
 }
 
-// Option configures a Store.
+// Option configures a Store. Options are applied before the store connects, so
+// they must not depend on the pool.
 type Option func(*Store)
 
 // WithOwnerRoleReader sets the reader Access uses for the owner's standing.
@@ -53,20 +61,33 @@ func WithClock(f func() time.Time) Option { return func(s *Store) { s.clock = f 
 // WithTimeout bounds every call (tests).
 func WithTimeout(d time.Duration) Option { return func(s *Store) { s.timeout = d } }
 
-// NewStore connects and creates the schema idempotently.
+// WithSnapshots creates the snapshot tables (mctl-api#1231).
+func WithSnapshots() Option {
+	return func(s *Store) { s.features = append(s.features, featureDDL{featureSnapshots, schemaSnapshot}) }
+}
+
+// WithInbox creates the inbox tables (mctl-api#1232). It does not allow
+// OperationAsk; see EnableAskOperation.
+func WithInbox() Option {
+	return func(s *Store) { s.features = append(s.features, featureDDL{featureInbox, schemaInbox}) }
+}
+
+// NewStore connects and creates the schema idempotently, including the tables
+// of the features the options select.
 func NewStore(ctx context.Context, connStr string, opts ...Option) (*Store, error) {
+	s := &Store{clock: time.Now, timeout: defaultTimeout}
+	for _, o := range opts {
+		o(s)
+	}
 	pool, err := pgshared.Open(ctx, connStr)
 	if err != nil {
 		return nil, fmt.Errorf("collab: connect: %w", err)
 	}
-	if err := ensureSchema(ctx, pool); err != nil {
+	if err := ensureSchema(ctx, pool, s.features...); err != nil {
 		pgshared.Release(pool)
 		return nil, err
 	}
-	s := &Store{pool: pool, clock: time.Now, timeout: defaultTimeout}
-	for _, o := range opts {
-		o(s)
-	}
+	s.pool = pool
 	return s, nil
 }
 
@@ -115,22 +136,27 @@ func (s *Store) withOwnerTx(ctx context.Context, owner string, fn func(context.C
 	}, fn)
 }
 
+// lockProject takes the project row FOR UPDATE, the one lock mode of the
+// package. A missing project is ErrNotFound.
+func lockProject(ctx context.Context, tx pgx.Tx, projectID string) (Project, error) {
+	p, err := scanProject(tx.QueryRow(ctx, `SELECT `+projectCols+` FROM collab_projects WHERE id = $1 FOR UPDATE`, projectID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Project{}, ErrNotFound
+	}
+	if err != nil {
+		return Project{}, fmt.Errorf("collab: lock project: %w", err)
+	}
+	return p, nil
+}
+
 // withProjectTx locks the project row FOR UPDATE and runs fn. A missing
 // project is ErrNotFound.
 func (s *Store) withProjectTx(ctx context.Context, projectID string, fn func(context.Context, pgx.Tx, *Project) error) error {
 	var p Project
 	return s.run(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		err := tx.QueryRow(ctx, `SELECT id, owner_principal, owner_tenant, title, authority_revision, created_at, archived_at
-			FROM collab_projects WHERE id = $1 FOR UPDATE`, projectID).
-			Scan(&p.ID, &p.OwnerPrincipal, &p.OwnerTenant, &p.Title, &p.AuthorityRevision, &p.CreatedAt, &p.ArchivedAt)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return fmt.Errorf("collab: lock project: %w", err)
-		}
-		p.CreatedAt = p.CreatedAt.UTC()
-		return nil
+		var err error
+		p, err = lockProject(ctx, tx, projectID)
+		return err
 	}, func(ctx context.Context, tx pgx.Tx) error { return fn(ctx, tx, &p) })
 }
 

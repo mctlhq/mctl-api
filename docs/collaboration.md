@@ -152,10 +152,37 @@ Record a pilot run in `docs/collaboration-pilot-record.md`.
 
 ## Fence contract for M2/M3
 
-A later slice that acts on a project must call `Access` and compare the
-`authority_revision` of the returned decision with the one it holds. A changed
-revision (revocation, leave, archive, owner losing the tenant `owner` role) means
-the earlier decision is void and the action is refused.
+`Access` is a point-in-time decision: it takes no lock and reads the owner role
+after its transaction ends. It never allows the project owner. An operation that
+releases protected content or changes snapshot or request state therefore does
+not rely on an earlier `Access` answer. It runs in one transaction (`withFence`
+in `internal/collab/fence.go`) that locks the project row `FOR UPDATE`, reads the
+clock after the lock and decides everything again: archive, membership, grant
+state and expiry, owner role, and the state of what is released.
+
+`authority_revision` alone is never sufficient. It is raised only by a grant
+revoke, a member removal or leave, an invitation revoke and a project archive. A
+grant expiring and the owner losing the tenant `owner` role do not raise it.
+Whoever holds earlier evidence needs a full re-evaluation that allows, and in
+addition the same grant ids, the same revision and the same snapshot reference.
+
+The guarantee is this and no more. A release and a revoke each linearize at
+commit and hold the same row lock, so after a revoke, removal, archive or unshare
+call has returned success, no release linearized later succeeds. Bytes of an
+earlier release may still be in transit (at most 30 seconds). Loss of the owner
+role is a fact outside the database: it takes effect within the staleness bound
+of the gitops snapshot (about 1 minute, at most 10). A role that cannot be read
+is 503 `collab_role_unavailable`, never an allow and never "not found".
+
+Releases and other state changes are bounded: at most one per project and
+`max(1, pool size - 2)` in total per replica hold a connection, they wait at most
+2 seconds for that turn and 1.5 seconds for a lock, and then fail with 503
+`collab_busy`. Operations that only take authority or content away are not
+subject to either limit.
+
+`agent.question.ask` is a separate operation from `agent.context.query`. A store
+refuses to request, confirm or allow it unless wiring enabled it, and nothing
+does so yet. Revoking a grant never depends on that.
 
 ## Test coverage matrix T1-T17
 

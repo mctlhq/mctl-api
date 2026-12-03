@@ -54,15 +54,27 @@ const (
 	ReasonOwnerRoleLost       Reason = "owner_role_lost"
 )
 
-// OperationQuery is the one operation allowlisted in M1a.
-const OperationQuery = "agent.context.query"
+// Operations a grant may name.
+const (
+	// OperationQuery reads shared context. Every store allows it.
+	OperationQuery = "agent.context.query"
+	// OperationAsk asks the project owner a question. A store allows it only
+	// after EnableAskOperation; a query grant never implies it.
+	OperationAsk = "agent.question.ask"
+)
 
-var allowedOperations = map[string]struct{}{OperationQuery: {}}
+// IsAllowedOperation reports whether every store allows op, whatever features
+// it was built with. A Store decides with operationAllowed.
+func IsAllowedOperation(op string) bool { return op == OperationQuery }
 
-// IsAllowedOperation reports whether op may be granted and decided.
-func IsAllowedOperation(op string) bool {
-	_, ok := allowedOperations[op]
-	return ok
+// EnableAskOperation allows OperationAsk to be requested, confirmed and
+// decided on this store. Wiring calls it before serving, and only when the
+// inbox is mounted. Revocation never depends on it.
+func (s *Store) EnableAskOperation() { s.askEnabled.Store(true) }
+
+// operationAllowed is the allowed set of this store.
+func (s *Store) operationAllowed(op string) bool {
+	return IsAllowedOperation(op) || (op == OperationAsk && s.askEnabled.Load())
 }
 
 // Project is a collaboration project.
