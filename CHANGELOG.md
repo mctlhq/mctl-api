@@ -1,5 +1,13 @@
 # Changelog
 
+## [4.185.2](https://github.com/mctlhq/mctl-api/compare/4.185.1...4.185.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **collab:** mount the decide pages when COLLAB_UI_ENABLED is true ([4bb0d56](https://github.com/mctlhq/mctl-api/commit/4bb0d569684cc78ff472a11dd29149ae46d9581b))
+* **collab:** mount the decide pages when COLLAB_UI_ENABLED is true ([7a0a895](https://github.com/mctlhq/mctl-api/commit/7a0a89583a15c92ae5efb2d3f7b228b7142dd1a3))
+
 ## [4.185.1](https://github.com/mctlhq/mctl-api/compare/4.185.0...4.185.1) (2026-12-03)
 
 
