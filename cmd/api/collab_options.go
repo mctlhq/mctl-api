@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/jackc/pgx/v5/pgconn"
+
 	mctlapi "github.com/mctlhq/mctl-api/internal/api"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
@@ -104,28 +106,21 @@ func collabPagesOptions(cfg config, env collabEnv, ready bool, pr auth.Principal
 	return opts
 }
 
-// sameDatabase reports whether two postgres URLs name the same host, port and
-// database. An unparsable or empty URL is never "the same": the audit database
-// is compared only when both sides can be read, and a failure to read one is
-// not evidence that they differ or coincide, so it answers false here and the
-// caller's own validation of that URL decides.
+// sameDatabase reports whether two postgres connection strings name the same
+// host, port and database, as the driver reads them (so the keyword form and a
+// ?host= socket form are compared too). An empty or unparsable string is never
+// "the same": a failure to read one side is not evidence that they coincide, so
+// it answers false and the caller's own validation of that URL decides.
 func sameDatabase(a, b string) bool {
-	ua, err := url.Parse(a)
-	if err != nil || ua.Host == "" {
+	ca, err := pgconn.ParseConfig(strings.TrimSpace(a))
+	if err != nil {
 		return false
 	}
-	ub, err := url.Parse(b)
-	if err != nil || ub.Host == "" {
+	cb, err := pgconn.ParseConfig(strings.TrimSpace(b))
+	if err != nil {
 		return false
 	}
-	port := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
-		}
-		return "5432"
-	}
-	return strings.EqualFold(ua.Hostname(), ub.Hostname()) && port(ua) == port(ub) &&
-		strings.TrimPrefix(ua.Path, "/") == strings.TrimPrefix(ub.Path, "/")
+	return strings.EqualFold(ca.Host, cb.Host) && ca.Port == cb.Port && ca.Database == cb.Database
 }
 
 // collabDBURL validates COLLAB_DB_URL. Anything but a postgres:// or

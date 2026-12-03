@@ -87,6 +87,9 @@ func TestCollabEnvSharesAuditDB(t *testing.T) {
 		"other host":         {"postgres://a@h1/x?sslmode=require", "postgres://z@h2/x?sslmode=require", false},
 		"other port":         {"postgres://a@h:5433/x?sslmode=require", "postgres://z@h:5432/x?sslmode=require", false},
 		"audit unset":        {"postgres://a@h/x?sslmode=require", "", false},
+		"audit keyword form": {"postgres://a@h:5432/x?sslmode=require", "host=h port=5432 dbname=x user=z", true},
+		"audit socket host":  {"postgres://a@h/x?sslmode=require", "postgres://z@/x?host=/var/run/pg", false},
+		"audit padded":       {"postgres://a@h/x?sslmode=require", "  postgres://z@h/x?sslmode=require\n", true},
 	} {
 		env := map[string]string{"COLLAB_DB_URL": c.collab}
 		if c.audit != "" {

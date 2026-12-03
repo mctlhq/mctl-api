@@ -2153,6 +2153,8 @@ func loadConfig() config {
 		slog.Warn("OAUTH_ALLOWED_REDIRECT_URIS not set, using default common tool redirect URIs")
 	}
 
+	// Read once: collabEnvFromLookup logs when COLLAB_DB_URL is invalid.
+	collabCfg := collabEnvFromLookup(os.LookupEnv)
 	return config{
 		Port:                                envOr("PORT", "8080"),
 		GitOpsRepoURL:                       envOr("GITOPS_REPO_URL", "https://github.com/mctlhq/mctl-gitops.git"),
@@ -2239,9 +2241,9 @@ func loadConfig() config {
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
 		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
-		CollabEnabled:                       collabEnvFromLookup(os.LookupEnv).Enabled,
-		CollabDBConfigured:                  collabEnvFromLookup(os.LookupEnv).DBURL != "",
-		CollabDBSharesAudit:                 collabEnvFromLookup(os.LookupEnv).SharesAuditDB,
+		CollabEnabled:                       collabCfg.Enabled,
+		CollabDBConfigured:                  collabCfg.DBURL != "",
+		CollabDBSharesAudit:                 collabCfg.SharesAuditDB,
 	}
 }
 
