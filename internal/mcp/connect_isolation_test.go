@@ -170,10 +170,10 @@ func TestConnectRegistryIsolationAndLoopback(t *testing.T) {
 		t.Fatalf("connect caller refused by the registry: %s", out)
 	}
 
-	// No tool is shared: the production Connect registry is empty, the main
+	// No tool is shared: the production Connect registry holds the eleven collaboration tools, the main
 	// registry lists no Connect stub tool and the Connect registry no main tool.
-	if n := len(mctlmcp.NewServer("", "").NewConnectMCPServer().ListTools()); n != 0 {
-		t.Fatalf("production Connect registry lists %d tools, want 0", n)
+	if got := toolNames(mctlmcp.NewServer("", "").NewConnectMCPServer().ListTools()); !sameSet(got, collabToolNames) {
+		t.Fatalf("production Connect registry lists %v, want exactly %v", got, collabToolNames)
 	}
 	mainTools := srv.NewMCPServer().ListTools()
 	if _, ok := mainTools["connect_stub_ping"]; ok {

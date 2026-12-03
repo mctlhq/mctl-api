@@ -29,3 +29,8 @@ func (s *Server) SetConnectExtraTools(f func() []server.ServerTool) { s.connectE
 func (s *Server) ConnectRequest(ctx context.Context, method, path string) ([]byte, error) {
 	return s.connectRequest(ctx, method, path)
 }
+
+// ConnectCall is the Connect loopback helper with a body.
+func (s *Server) ConnectCall(ctx context.Context, method, path string, body any) ([]byte, error) {
+	return s.connectCall(ctx, method, path, body)
+}

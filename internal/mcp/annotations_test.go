@@ -243,7 +243,12 @@ func TestEveryToolDeclaresBothHintsInSource(t *testing.T) {
 		if m == nil {
 			t.Fatalf("a NewTool call without a literal name: %.60q", block)
 		}
-		seen++
+		// The Connect registry's collaboration tools (collab.go) are not in
+		// the main registry, so not in the record; their hints are still
+		// checked here.
+		if !strings.Contains(m[1], "_collab_") {
+			seen++
+		}
 		if !strings.Contains(block, "WithReadOnlyHintAnnotation(") {
 			missing = append(missing, m[1]+": no readOnlyHint")
 		}
