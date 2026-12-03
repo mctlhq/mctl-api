@@ -1568,6 +1568,7 @@ func main() {
 	}
 	collabPages := collabPagesOptions(cfg, collabEnvCfg, connectRoutes != nil && connectRoutes.Ready, principalResolver, principalAuthz,
 		oauthFlowStore(oauthServer), collabPageStore)
+	connectRoutes = connectWithPages(connectRoutes, collabPages)
 	releaseGrants := releaseGrantOptions(releaseGrantEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
 	releaseWindows := releaseWindowOptions(releaseWindowEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
 	// Release approval page (mctl-api#1022 S2): dark unless
