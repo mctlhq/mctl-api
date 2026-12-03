@@ -1,5 +1,15 @@
 # Changelog
 
+## [4.185.1](https://github.com/mctlhq/mctl-api/compare/4.185.0...4.185.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **collab:** an empty audit URL is never the same database ([90bc3d7](https://github.com/mctlhq/mctl-api/commit/90bc3d7d6efa314b325591b283d37f3ab3e7c1d0))
+* **collab:** COLLAB_DB_URL must never fall back to AUDIT_DB_URL ([e9224c0](https://github.com/mctlhq/mctl-api/commit/e9224c073e6c3c26cff889dccf69d9349115f4c5))
+* **collab:** compare the collab and audit databases as the driver reads them ([7900119](https://github.com/mctlhq/mctl-api/commit/7900119e803f36b05d51c5d25ee1593b66888a5a))
+* **collab:** never fall back from COLLAB_DB_URL to AUDIT_DB_URL ([64ce2db](https://github.com/mctlhq/mctl-api/commit/64ce2db3379eee66bbc6a57f6df8d6d9b5f32df0))
+
 ## [4.185.0](https://github.com/mctlhq/mctl-api/compare/4.184.2...4.185.0) (2026-12-03)
 
 
