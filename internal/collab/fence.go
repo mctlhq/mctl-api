@@ -178,7 +178,7 @@ func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, bef
 	}
 	defer cancel()
 	defer func() {
-		rerr := rollback(ctx, tx)
+		rerr := tryRollback(ctx, tx)
 		ended = rerr == nil || errors.Is(rerr, pgx.ErrTxClosed)
 	}()
 	if bounded {
