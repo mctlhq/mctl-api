@@ -15,7 +15,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -25,7 +28,15 @@ import (
 	"github.com/go-chi/httprate"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/jcs"
 )
+
+// ConnectRequestTimeout is the context deadline of an authenticated Connect
+// request. The Connect tools' loopback deadline stays below it.
+const ConnectRequestTimeout = 30 * time.Second
+
+// connectMCPBodyLimit bounds the body of one POST /mcp on the Connect host.
+const connectMCPBodyLimit = 2 << 20
 
 // ConnectRoutes is the Agent Connect surface (mctl-api#1230, slice #1236). It
 // is dark: the reserved host connect.mctl.ai is always served by the Connect
@@ -122,15 +133,18 @@ func (h *Handlers) connectRouter() http.Handler {
 			r.Use(opts.AuthMiddleware)
 		}
 		r.Use(connectHostAudienceGate)
-		r.Use(middleware.Timeout(30 * time.Second))
+		r.Use(middleware.Timeout(ConnectRequestTimeout))
 	}
 	r.Group(func(r chi.Router) {
 		authed(r)
-		mcpH := c.MCP
-		if mcpH == nil {
+		var mcpH, mcpPost http.Handler
+		if c.MCP == nil {
 			mcpH = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { connectUnavailable(w) })
+			mcpPost = mcpH
+		} else {
+			mcpH, mcpPost = c.MCP, connectMCPRawInput(c.MCP)
 		}
-		r.Post("/mcp", mcpH.ServeHTTP)
+		r.Post("/mcp", mcpPost.ServeHTTP)
 		r.Get("/mcp", mcpH.ServeHTTP)
 		r.Delete("/mcp", mcpH.ServeHTTP)
 		collab := c.Collab
@@ -150,6 +164,39 @@ func (h *Handlers) connectRouter() http.Handler {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 	})
 	return r
+}
+
+// connectMCPRawInput checks the raw bytes of a POST /mcp before any decoder
+// sees them. mcp-go decodes with encoding/json, which silently replaces
+// invalid UTF-8 and lone surrogates with U+FFFD, and the Connect tools then
+// re-marshal the altered text; it also reports a failed body read as a JSON-RPC
+// parse error. So the body is read here under its limit, refused unless it is
+// strict JSON, and handed on byte for byte.
+func connectMCPRawInput(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, connectMCPBodyLimit))
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErrorCode(w, http.StatusRequestEntityTooLarge, "collab_content_too_large",
+				"the request body exceeds 2 MiB", nil)
+			return
+		}
+		if err != nil {
+			// A partial body is not a shorter body.
+			writeErrorCode(w, http.StatusBadRequest, collabCodeInvalid, "the request body could not be read", nil)
+			return
+		}
+		// Only the verdict is used. The jcs errors are fixed reasons and carry
+		// none of the input.
+		if _, err := jcs.Canonicalize(raw); err != nil {
+			writeErrorCode(w, http.StatusBadRequest, collabCodeInvalid,
+				"the request body is not strict JSON: "+err.Error(), nil)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		r.ContentLength = int64(len(raw))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // handleConnectResourceMeta is the RFC 9728 document of the Connect host,
