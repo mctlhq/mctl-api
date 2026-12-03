@@ -177,9 +177,58 @@ brackets. Postgres-backed tests skip without `TEST_DATABASE_URL`; with
 | T10 no escalation | M1c: `TestCollabCallerRefusesAgentRelayedDelegatedWrites`, `TestCollabOwnerOnlyWritesNeverReachStore` [internal/api]; M1d: `TestCollabPageDecisionOutsideAllowed`, `TestCollabPageHappyPaths` [internal/api]; M1e1: `TestCollabToolsNeverReachDecideOrConfirmRoutes` [internal/mcp] |
 | T11 audience | `TestCollabForeignAudienceTokensRefused`, `TestCollabCallerRefusesNonConnectAudience` [internal/api], `TestCollabToolsAudienceAndHost` [internal/mcp] |
 | T12 dark by default | `TestConnectBootDarkByDefault`, `TestConnectBootNotPrincipalMode`, `TestConnectBootStoreFailure`, `TestDeriveConnectReady` [cmd/api], `TestConnectDarkInvariant` [internal/mcp] |
-| T13 mutation check | see the previous section for the audience run; the final run of this slice was not performed (no Postgres in the implementing environment) |
+| T13 mutation check | the audience run above, plus the final run on merged `main` in the next section: 34 mutations, 33 killed, 1 equivalent survivor |
 | T14 isolated registry | `TestConnectRegistryExactToolSet`, `TestConnectRegistryIsolationAndLoopback`, `TestCollabToolsRoundTrip` [internal/mcp] |
 | T15 fixed limits | `TestPGProjectsAndLimit`, `TestPGDeclineRevokeAndPendingCap`, `TestPGMemberLimitAndReactivation` [internal/collab], `TestCollabPGLimitsAndIdempotencyScope` [internal/api] |
 | T16 discovery and lifecycle | `TestConnectTokenLifecycle`, `TestResolveConnectResource` [internal/auth] |
 | T17 decide pages and host | `TestCollabPageHostBinding`, `TestCollabPageDarkAndStoreFailures`, `TestCollabPageRoutingThroughNewRouter` [internal/api] |
 | debt #1242 | not covered |
+
+## Final mutation run (T13)
+
+Run on merged `main` at `ba37313d` (all of M1a to M1e2), after the full suite
+`go test -p 1 -count=1 ./...` passed (75 packages ok, 0 failed) against a throwaway
+Postgres 16 (`TEST_DATABASE_URL`). Each mutation was applied alone to the tree,
+the package tests were run, and the file was restored. The audience mutations
+(M1b) are in the section above and were not repeated here.
+
+| Slice | Mutation | Failing tests |
+| --- | --- | --- |
+| M1a | recipient predicate removed from the accept CAS | `TestPGConcurrentRaces`, `TestPGGetInvitationForAndGrantFor`, `TestPGEventsAttribution` |
+| M1a | inviter predicate removed from the confirm CAS | `TestPGArchivedInvitationRefusalDoesNotLeakToWrongSigner`, `TestPGConcurrentRaces` |
+| M1a | `expires_at > now` removed from the accept CAS | `TestPGInvitationFlowReplayExpiryAndSigner` |
+| M1a | `expires_at > now` removed from the grant-confirm CAS | `TestPGGrantsAndAccess` |
+| M1a | `bumpRevision` removed from `RevokeGrant` | `TestPGConcurrentRaces`, `TestPGGrantsAndAccess` |
+| M1a | grant expiry check removed from `Access` | `TestPGGrantsAndAccess` |
+| M1a | owner-role check removed from `Access` | `TestPGGrantsAndAccess` |
+| M1a | member cap removed | `TestPGMemberLimitAndReactivation` |
+| M1a | expired-grant retirement disabled | `TestPGGrantsAndAccess` |
+| M1c | Connect audience check removed from the REST caller | `TestCollabCallerRefusesNonConnectAudience` |
+| M1c | principal-mode check removed from the REST caller | `TestCollabCallerRequiresPrincipalMode`, `TestCollabNotPrincipalMode` |
+| M1c | agent, relayed and delegated refusal removed | `TestCollabCallerRefusesAgentRelayedDelegatedWrites` |
+| M1c | owner-only check removed from writes | `TestCollabOwnerOnlyWritesNeverReachStore` |
+| M1d | signer binding removed from the invitation read | `TestPGGetInvitationForAndGrantFor` |
+| M1d | digest comparison removed from the confirm POST | `TestCollabPageDigestBinding` |
+| M1d | one-time flow `Take` no longer consumes | `TestCollabPageReplayAndBrowserBinding` |
+| M1d | callback URL built from a foreign host | `TestCollabPageHostBinding`, `TestCollabPageHappyPaths` and more |
+| M1e1 | second "must open" block dropped from request tools | `TestCollabRequestToolsCarryMustOpenNoteEveryCall` |
+| M1e1 | `decide_url` checked by prefix only | `TestCollabDecideURLOnlyFromRESTWithConnectPrefix` |
+| M1e1 | `CheckRedirect` removed from the loopback client | `TestConnectCallHelperProperties` |
+| M1e1 | `apiToken` fallback restored | `TestConnectCallHelperProperties` |
+| M1e1 | empty-token check removed | `TestConnectCallHelperProperties` |
+| M1e1 | a main-registry tool added to the Connect registry | `TestConnectRegistryExactToolSet`, `TestConnectRegistryIsolationAndLoopback`, `TestEveryToolDeclaresBothHintsInSource` |
+| M1e1 | `connectAudienceMiddleware` dropped | `TestConnectRegistryIsolationAndLoopback` |
+| M1e1 | `url.PathEscape` dropped | survives, by design (see below) |
+| M1e2 | store-nil case dropped from `deriveConnectReady` | `TestConfigureConnectNeverReadyWithoutStore`, `TestDeriveConnectReady` |
+| M1e2 | store-error case dropped | `TestDeriveConnectReady` |
+| M1e2 | both store guards dropped | `TestConfigureConnectNeverReadyWithoutStore`, `TestDeriveConnectReady` |
+| M1e2 | principal-mode case dropped | `TestConnectBootNotPrincipalMode`, `TestDeriveConnectReady` |
+| M1e2 | enabled case dropped | `TestDeriveConnectReady` |
+| M1e2 | "needs a database" config rule dropped | `TestConfigValidateCollabNeedsDB` |
+| M1e2 | pages options ignore readiness | `TestCollabPagesOptions` |
+| M1e2 | pages options ignore the UI flag | `TestCollabPagesOptions` |
+| M1e2 | readiness forced true | `TestConfigureConnectIsNotReadyByDefault`, `TestConfigureConnectNeverReadyWithoutStore`, `TestConnectBootDarkByDefault`, `TestConnectBootNotPrincipalMode` |
+
+The one survivor, dropping `url.PathEscape` alone, is an equivalent mutation: every
+path variable is already restricted by the id regular expressions, and dropping the
+id shape check fails its own tests. The escape stays as a second line of defence.
