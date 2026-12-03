@@ -85,7 +85,7 @@ by default: no environment sets the flags below, and the chart ships both as `"f
 | --- | --- |
 | `COLLAB_ENABLED` | exactly `true` builds the collaboration store and may open Connect |
 | `COLLAB_UI_ENABLED` | exactly `true` mounts the decide pages (needs Connect ready) |
-| `COLLAB_DB_URL` | database of the `collab_*` tables; falls back to `AUDIT_DB_URL` |
+| `COLLAB_DB_URL` | database of the `collab_*` tables. Required when `COLLAB_ENABLED=true`: there is no fallback to `AUDIT_DB_URL`, an unset or invalid value refuses boot, and so does a value naming the same host, port and database as `AUDIT_DB_URL` |
 | `COLLAB_UI_CLIENT_ID`, `COLLAB_UI_CLIENT_SECRET` | the ZITADEL web client of the decide pages; delivered only through the `envFromSecret` Secret, never as plain chart values |
 | `TENANT_AUTHZ_MODE` | must be `principal` for Connect to open |
 

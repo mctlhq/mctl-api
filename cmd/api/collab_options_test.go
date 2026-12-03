@@ -43,7 +43,7 @@ func TestCollabEnvFromLookup(t *testing.T) {
 	}
 	e := collabEnvFromLookup(lookupMap(map[string]string{
 		"COLLAB_ENABLED": "true", "COLLAB_UI_ENABLED": "true",
-		"AUDIT_DB_URL": pg, "COLLAB_UI_CLIENT_ID": "id", "COLLAB_UI_CLIENT_SECRET": "sec",
+		"COLLAB_DB_URL": pg, "COLLAB_UI_CLIENT_ID": "id", "COLLAB_UI_CLIENT_SECRET": "sec",
 	}))
 	if !e.Enabled || !e.UIEnabled || e.DBURL != pg || e.UIClientID != "id" || e.UIClientSecret != "sec" {
 		t.Fatalf("unexpected env %+v", e)
@@ -54,9 +54,59 @@ func TestCollabEnvFromLookup(t *testing.T) {
 	}
 }
 
+// An explicit but invalid COLLAB_DB_URL, or none at all, must never resolve to
+// AUDIT_DB_URL: the collab_* tables would be created in the audit database
+// (mctl-api#1252).
+func TestCollabEnvNeverFallsBackToAudit(t *testing.T) {
+	const audit = "postgres://h/audit?sslmode=require"
+	for name, collabURL := range map[string]string{
+		"unset":              "",
+		"unparsable":         "postgres://u:pa/ss@h/collab?sslmode=require",
+		"not-a-postgres-url": "mysql://h/collab",
+		"whitespace-only":    "   ",
+	} {
+		env := map[string]string{"COLLAB_ENABLED": "true", "AUDIT_DB_URL": audit}
+		if collabURL != "" {
+			env["COLLAB_DB_URL"] = collabURL
+		}
+		e := collabEnvFromLookup(lookupMap(env))
+		if e.DBURL != "" {
+			t.Errorf("%s: DBURL resolved to %q; it must stay empty, never the audit database", name, e.DBURL)
+		}
+	}
+}
+
+func TestCollabEnvSharesAuditDB(t *testing.T) {
+	for name, c := range map[string]struct {
+		collab, audit string
+		want          bool
+	}{
+		"same db":            {"postgres://a:b@h:5432/x?sslmode=require", "postgres://c:d@h/x?sslmode=require", true},
+		"same db other role": {"postgres://a@H/x?sslmode=require", "postgres://z@h:5432/x?sslmode=require", true},
+		"other database":     {"postgres://a@h/collab?sslmode=require", "postgres://z@h/audit?sslmode=require", false},
+		"other host":         {"postgres://a@h1/x?sslmode=require", "postgres://z@h2/x?sslmode=require", false},
+		"other port":         {"postgres://a@h:5433/x?sslmode=require", "postgres://z@h:5432/x?sslmode=require", false},
+		"audit unset":        {"postgres://a@h/x?sslmode=require", "", false},
+	} {
+		env := map[string]string{"COLLAB_DB_URL": c.collab}
+		if c.audit != "" {
+			env["AUDIT_DB_URL"] = c.audit
+		}
+		if got := collabEnvFromLookup(lookupMap(env)).SharesAuditDB; got != c.want {
+			t.Errorf("%s: SharesAuditDB = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
 func TestConfigValidateCollabNeedsDB(t *testing.T) {
 	if err := (config{CollabEnabled: true}).validate(); err == nil {
 		t.Fatal("COLLAB_ENABLED without a database URL was accepted")
+	}
+	if err := (config{CollabEnabled: true, CollabDBConfigured: true, CollabDBSharesAudit: true}).validate(); err == nil {
+		t.Fatal("COLLAB_ENABLED with the audit database as the collab database was accepted")
+	}
+	if err := (config{CollabEnabled: false, CollabDBSharesAudit: true}).validate(); err != nil {
+		t.Fatalf("a dark config must not be refused over the collab database: %v", err)
 	}
 	if err := (config{CollabEnabled: false}).validate(); err != nil {
 		t.Fatalf("dark config refused: %v", err)

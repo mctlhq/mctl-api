@@ -150,8 +150,8 @@ env:
   # by default. COLLAB_ENABLED "true" builds the collaboration store and, with
   # TENANT_AUTHZ_MODE=principal, opens connect.mctl.ai; anything else keeps
   # that host answering 503. COLLAB_UI_ENABLED "true" mounts the decide pages.
-  # COLLAB_DB_URL is optional (falls back to AUDIT_DB_URL) and
-  # COLLAB_ENABLED=true with neither refuses boot. COLLAB_UI_CLIENT_ID and
+  # COLLAB_DB_URL is required when COLLAB_ENABLED=true: there is no fallback
+  # to AUDIT_DB_URL, and an unset, invalid or audit-database value refuses boot. COLLAB_UI_CLIENT_ID and
   # COLLAB_UI_CLIENT_SECRET (the ZITADEL web client of the pages) arrive only
   # through the envFromSecret Secret, never as plain values here.
   COLLAB_ENABLED: "false"
