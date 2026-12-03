@@ -142,7 +142,7 @@ func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, bef
 		return err
 	}
 	defer cancel()
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	if bounded {
 		if _, err := tx.Exec(ctx, fenceLockTimeoutSQL); err != nil {
 			return fmt.Errorf("collab: lock timeout setting: %w", err)

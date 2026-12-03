@@ -31,7 +31,11 @@ import (
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 )
 
-const defaultTimeout = 5 * time.Second
+const (
+	defaultTimeout = 5 * time.Second
+	// rollbackTimeout bounds the rollback of a transaction that did not commit.
+	rollbackTimeout = 2 * time.Second
+)
 
 // Store is the Postgres-backed collaboration store.
 type Store struct {
@@ -107,13 +111,24 @@ func (s *Store) begin(ctx context.Context, opts pgx.TxOptions) (context.Context,
 	return ctx, cancel, tx, nil
 }
 
+// rollback ends tx unless it already committed. The caller's context may be
+// cancelled by then, and a rollback sent on it fails and destroys the
+// connection. Without a deadline of its own, though, a rollback on a stalled
+// connection blocks for as long as the socket does, holding the connection and,
+// in a bounded fence, its slots.
+func rollback(ctx context.Context, tx pgx.Tx) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	defer cancel()
+	_ = tx.Rollback(ctx)
+}
+
 func (s *Store) run(ctx context.Context, lock func(context.Context, pgx.Tx) error, fn func(context.Context, pgx.Tx) error) error {
 	ctx, cancel, tx, err := s.begin(ctx, pgx.TxOptions{})
 	if err != nil {
 		return err
 	}
 	defer cancel()
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	if err := lock(ctx, tx); err != nil {
 		return err
 	}

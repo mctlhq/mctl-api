@@ -48,7 +48,7 @@ func (s *Store) Access(ctx context.Context, projectID, callerPrincipal, operatio
 		return Decision{}, err
 	}
 	defer cancel()
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 
 	p := Project{ID: projectID}
 	err = tx.QueryRow(ctx, `SELECT owner_principal, owner_tenant, authority_revision, archived_at

@@ -198,6 +198,50 @@ func TestFeatureOptionsSelectSchema(t *testing.T) {
 	}
 }
 
+// pairRoles answers owner only for the one tenant and principal it was built
+// with, so a lookup with the wrong arguments denies.
+type pairRoles struct{ tenant, principal string }
+
+func (r pairRoles) MemberRolesForPrincipal(tenant, principalID string) ([][]string, error) {
+	if tenant == r.tenant && principalID == r.principal {
+		return [][]string{{"owner"}}, nil
+	}
+	return nil, nil
+}
+
+func TestRequireOwnerInTxReadsTheStoredOwner(t *testing.T) {
+	s := &Store{roles: pairRoles{"ta", "prn_owner"}}
+	if err := s.requireOwnerInTx(&Project{OwnerPrincipal: "prn_owner", OwnerTenant: "ta"}, "prn_owner", true); err != nil {
+		t.Fatalf("owner role looked up for the wrong tenant or principal: %v", err)
+	}
+}
+
+// The slot wait is one bound for both slots together, and a waiter that gets
+// its project slot but no global one gives the project slot back.
+func TestFenceSlotWaitCoversBothSlots(t *testing.T) {
+	var f fenceSlots
+	size := func() int { return 1 }
+	release, err := f.acquire(context.Background(), "a", size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// Another reference keeps the entry of b, so that a leaked slot stays
+	// visible; its slot is taken now and freed late in the wait.
+	b, _ := f.ref("b", size)
+	b.ch <- struct{}{}
+	time.AfterFunc(1500*time.Millisecond, func() { <-b.ch })
+
+	start := time.Now()
+	_, err = f.acquire(context.Background(), "b", size)
+	if elapsed := time.Since(start); !errors.Is(err, ErrBusy) || elapsed < 1900*time.Millisecond || elapsed > 3*time.Second {
+		t.Fatalf("project slot late, global slot full: %v after %s, want busy after 2s", err, elapsed)
+	}
+	if held, refs := len(b.ch), b.refs; held != 0 || refs != 1 {
+		t.Fatalf("after the refusal: project slot held=%d refs=%d", held, refs)
+	}
+}
+
 func TestFenceSlotsForgetIdleProjects(t *testing.T) {
 	var f fenceSlots
 	size := func() int { return 1 }

@@ -17,6 +17,7 @@ package collab
 import (
 	"context"
 	"errors"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -308,6 +309,89 @@ func TestPGRequireGrantInTx(t *testing.T) {
 	wantErr(t, err, ErrArchived)
 }
 
+// join makes an existing principal an active member of p.
+func (e *testEnv) join(p Project, principal string) {
+	e.t.Helper()
+	ctx := context.Background()
+	inv, err := e.s.RequestInvitation(ctx, p.ID, p.OwnerPrincipal, principal, e.clock().Add(time.Hour), key())
+	if err != nil {
+		e.t.Fatalf("RequestInvitation: %v", err)
+	}
+	if _, err := e.s.ConfirmInvitation(ctx, inv.ID, p.OwnerPrincipal); err != nil {
+		e.t.Fatalf("ConfirmInvitation: %v", err)
+	}
+	if _, err := e.s.AcceptInvitation(ctx, inv.ID, principal); err != nil {
+		e.t.Fatalf("AcceptInvitation: %v", err)
+	}
+}
+
+// both asks Access and the fence about the same caller and fails if they differ.
+func (e *testEnv) both(projectID, caller string) (Decision, AccessEvidence, error) {
+	e.t.Helper()
+	ctx := context.Background()
+	outside, err := e.s.Access(ctx, projectID, caller, OperationQuery, e.clock())
+	if err != nil {
+		e.t.Fatalf("Access: %v", err)
+	}
+	var inside Decision
+	if err := e.s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		var err error
+		inside, err = e.s.accessInTx(ctx, tx, p, caller, OperationQuery, now)
+		return err
+	}); err != nil {
+		e.t.Fatalf("accessInTx: %v", err)
+	}
+	if inside != outside {
+		e.t.Fatalf("Access %+v, accessInTx %+v", outside, inside)
+	}
+	ev, err := grantFence(ctx, e.s, projectID, caller)
+	return inside, ev, err
+}
+
+// A grant and a membership count in their own project only.
+func TestPGAccessIsScopedToTheProject(t *testing.T) {
+	e := newEnv(t)
+	a, b := e.project(e.owner), e.project(e.owner)
+	inBoth, onlyA := e.member(a), e.member(a)
+	e.join(b, inBoth)
+	g := e.grant(a, inBoth)
+	e.grant(a, onlyA)
+
+	if d, ev, err := e.both(a.ID, inBoth); !d.Allowed || err != nil || ev.GrantID != g.ID {
+		t.Fatalf("granted project: %+v %+v %v", d, ev, err)
+	}
+	for _, c := range []struct {
+		name, caller string
+		want         Reason
+		err          error
+	}{
+		{"grant on another project", inBoth, ReasonNoGrant, ErrAccessDenied},
+		{"member of another project", onlyA, ReasonProjectNotFound, ErrNotFound},
+	} {
+		d, ev, err := e.both(b.ID, c.caller)
+		if d.Allowed || d.Reason != c.want || !errors.Is(err, c.err) || ev != (AccessEvidence{}) {
+			t.Errorf("%s: %+v %+v %v", c.name, d, ev, err)
+		}
+	}
+}
+
+// Every path looks the owner role up for the stored tenant and owner.
+func TestPGOwnerRoleIsReadForTheStoredOwner(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.owner)
+	b := e.member(p)
+	g := e.grant(p, b)
+	e.s.roles = pairRoles{tenant: p.OwnerTenant, principal: p.OwnerPrincipal}
+	if d, ev, err := e.both(p.ID, b); !d.Allowed || err != nil || ev.GrantID != g.ID {
+		t.Fatalf("grantee path: %+v %+v %v", d, ev, err)
+	}
+	if err := e.s.withFence(context.Background(), p.ID, fenceBounded, func(_ context.Context, _ pgx.Tx, p *Project, _ time.Time) error {
+		return e.s.requireOwnerInTx(p, p.OwnerPrincipal, true)
+	}); err != nil {
+		t.Fatalf("owner path: %v", err)
+	}
+}
+
 func TestPGFenceCommitsOnlyOnSuccess(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
@@ -448,6 +532,53 @@ func TestPGFenceLockTimeoutIsBusy(t *testing.T) {
 	// Both slots came back.
 	if err := e.s.withFence(ctx, p.ID, fenceBounded, noop); err != nil {
 		t.Fatalf("after busy: %v", err)
+	}
+}
+
+// The contract value, on both bounded fences and not on a de-escalation.
+func TestPGFenceLockTimeoutSetting(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	var unset string
+	if err := e.s.pool.QueryRow(ctx, `SHOW lock_timeout`).Scan(&unset); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	show := func(ctx context.Context, tx pgx.Tx, _ *Project, _ time.Time) error {
+		return tx.QueryRow(ctx, `SHOW lock_timeout`).Scan(&got)
+	}
+	for _, c := range []struct {
+		name, want string
+		run        func() error
+	}{
+		{"bounded", "1500ms", func() error { return e.s.withFence(ctx, p.ID, fenceBounded, show) }},
+		{"ask", "1500ms", func() error { return e.s.withAskFence(ctx, p.ID, e.prn(), show) }},
+		{"de-escalation", unset, func() error { return e.s.withFence(ctx, p.ID, fenceDeescalate, show) }},
+	} {
+		if err := c.run(); err != nil || got != c.want {
+			t.Errorf("%s: lock_timeout %q, want %q (%v)", c.name, got, c.want, err)
+		}
+	}
+}
+
+// A de-escalation does not wait for the project slot a release holds: it goes
+// straight to the row lock and stays there however long the release takes.
+func TestPGDeescalationSkipsTheProjectSlot(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.owner)
+	h := hold(t, e.s, p.ID, fenceBounded)
+	done := make(chan error, 1)
+	go func() { done <- e.s.withFence(context.Background(), p.ID, fenceDeescalate, noop) }()
+	e.waitForLockWaiter()
+	select {
+	case err := <-done:
+		t.Fatalf("de-escalation gave up behind a release: %v", err)
+	case <-time.After(fenceSlotWait + 500*time.Millisecond):
+	}
+	h.finish(t)
+	if err := recv(t, done); err != nil {
+		t.Fatalf("de-escalation: %v", err)
 	}
 }
 
@@ -735,6 +866,38 @@ func TestPGAskFenceRefusalsAndBounds(t *testing.T) {
 	}
 }
 
+// The lock timeout is set before the principal locks, so an ask waiting for one
+// is busy rather than holding its slot and connection for the whole call.
+func TestPGAskFenceBoundsPrincipalLocks(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	sender := e.member(p)
+	for _, prn := range []string{sender, p.OwnerPrincipal} {
+		tx, err := e.s.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('collab_ask:' || $1, 0))`, prn); err != nil {
+			t.Fatal(err)
+		}
+		bctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+		start := time.Now()
+		err = e.s.withAskFence(bctx, p.ID, sender, noop)
+		cancel()
+		if elapsed := time.Since(start); !errors.Is(err, ErrBusy) || elapsed < time.Second || elapsed > 4*time.Second {
+			t.Fatalf("ask behind a held principal lock: %v after %s", err, elapsed)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.s.withAskFence(ctx, p.ID, sender, noop); err != nil {
+		t.Fatalf("after busy: %v", err)
+	}
+}
+
 func TestPGAskOperationGating(t *testing.T) {
 	e := newEnv(t) // e.s is dark: no EnableAskOperation
 	ctx := context.Background()
@@ -938,6 +1101,224 @@ func TestPGSchemaRollbackSurvivesCancel(t *testing.T) {
 	}
 	if got := e.tables(name); got != "" {
 		t.Fatalf("cancelled schema left tables: %s", got)
+	}
+}
+
+// ownStore is a store on a pool of its own that the test can instrument.
+func (e *testEnv) ownStore(maxConns int32, configure func(*pgxpool.Config)) *Store {
+	e.t.Helper()
+	cfg, err := pgxpool.ParseConfig(testConn(e.t, nil))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	cfg.MaxConns = maxConns
+	configure(cfg)
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(pool.Close)
+	return &Store{pool: pool, roles: e.roles, clock: e.s.clock, timeout: 20 * time.Second}
+}
+
+// A transaction that cannot commit is an error, so nothing read in it is
+// released and nothing it wrote is reported as done.
+func TestPGCommitFailureIsAnError(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	b := e.member(p)
+	e.grant(p, b)
+
+	// A statement error that fn swallows leaves a transaction that cannot commit.
+	abort := func(ctx context.Context, tx pgx.Tx, _ *Project, _ time.Time) error {
+		_, _ = tx.Exec(ctx, `SELECT 1/0`)
+		return nil
+	}
+	for name, err := range map[string]error{
+		"bounded":       e.s.withFence(ctx, p.ID, fenceBounded, abort),
+		"de-escalation": e.s.withFence(ctx, p.ID, fenceDeescalate, abort),
+		"ask":           e.s.withAskFence(ctx, p.ID, b, abort),
+	} {
+		if !errors.Is(err, pgx.ErrTxCommitRollback) {
+			t.Errorf("%s fence with a failed commit: %v", name, err)
+		}
+	}
+
+	name, params := e.freshSchema()
+	pool, err := pgxpool.New(ctx, testConn(t, params))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	err = ensureSchema(ctx, pool, featureDDL{"deferred",
+		`CREATE TABLE collab_probe (x int UNIQUE DEFERRABLE INITIALLY DEFERRED); INSERT INTO collab_probe VALUES (1), (1)`})
+	if err == nil || !strings.Contains(err.Error(), "commit schema") || e.tables(name) != "" {
+		t.Errorf("schema with a failed commit: %v", err)
+	}
+
+	// Access: the caller goes away after the last read, before the commit.
+	actx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s := e.ownStore(1, func(cfg *pgxpool.Config) {
+		cfg.ConnConfig.Tracer = &cancelAfter{marker: "FROM collab_grants", cancel: cancel}
+	})
+	d, err := s.Access(actx, p.ID, b, OperationQuery, e.clock())
+	if !errors.Is(err, context.Canceled) || d != (Decision{}) {
+		t.Errorf("Access with a failed commit: %+v %v", d, err)
+	}
+}
+
+// A transaction abandoned by a cancelled caller still rolls back on its
+// connection instead of destroying it (the schema case is above).
+func TestPGRollbackSurvivesCancel(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.owner)
+	tracer := &cancelAfter{marker: "no statement"}
+	s := e.ownStore(1, func(cfg *pgxpool.Config) { cfg.ConnConfig.Tracer = tracer })
+	backend := func() (pid int) {
+		if err := s.pool.QueryRow(context.Background(), `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+			t.Fatal(err)
+		}
+		return pid
+	}
+	boom := errors.New("boom")
+	for _, c := range []struct {
+		name, marker string
+		run          func(ctx context.Context, cancel context.CancelFunc) error
+		want         error
+	}{
+		{"fence", "no statement", func(ctx context.Context, cancel context.CancelFunc) error {
+			return s.withFence(ctx, p.ID, fenceBounded, func(context.Context, pgx.Tx, *Project, time.Time) error {
+				cancel()
+				return boom
+			})
+		}, boom},
+		{"project transaction", "no statement", func(ctx context.Context, cancel context.CancelFunc) error {
+			return s.withProjectTx(ctx, p.ID, func(context.Context, pgx.Tx, *Project) error {
+				cancel()
+				return boom
+			})
+		}, boom},
+		// A refusal by Access ends in the rollback too.
+		{"access", "FROM collab_memberships", func(ctx context.Context, _ context.CancelFunc) error {
+			d, err := s.Access(ctx, p.ID, e.prn(), OperationQuery, e.clock())
+			if err == nil && d.Reason != ReasonProjectNotFound {
+				t.Errorf("access: %+v", d)
+			}
+			return err
+		}, nil},
+	} {
+		before := backend()
+		ctx, cancel := context.WithCancel(context.Background())
+		tracer.marker, tracer.cancel = c.marker, cancel
+		err := c.run(ctx, cancel)
+		cancelled := ctx.Err() != nil
+		tracer.marker = "no statement"
+		cancel()
+		if !errors.Is(err, c.want) || !cancelled {
+			t.Fatalf("%s: err %v, cancelled %v", c.name, err, cancelled)
+		}
+		if after := backend(); after != before {
+			t.Errorf("%s: connection was destroyed: backend %d, then %d", c.name, before, after)
+		}
+	}
+}
+
+// stallConn drops what the client writes once stalled and reports success, like
+// a network that stopped carrying the client's bytes: no answer ever comes.
+type stallConn struct {
+	net.Conn
+	stalled atomic.Bool
+}
+
+func (c *stallConn) Write(b []byte) (int, error) {
+	if c.stalled.Load() {
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+// stallOnRollback stalls the connection that is about to send a rollback.
+type stallOnRollback struct{}
+
+func (stallOnRollback) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if c, ok := conn.PgConn().Conn().(*stallConn); ok && d.SQL == "rollback" {
+		c.stalled.Store(true)
+	}
+	return ctx
+}
+
+func (stallOnRollback) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// A rollback on a stalled connection gives up, so the call returns and a fence
+// gives its slots back.
+func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	var mu sync.Mutex
+	var conns []net.Conn
+	s := e.ownStore(4, func(cfg *pgxpool.Config) {
+		cfg.ConnConfig.TLSConfig, cfg.ConnConfig.Fallbacks = nil, nil
+		cfg.ConnConfig.Tracer = stallOnRollback{}
+		cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			conns = append(conns, c)
+			return &stallConn{Conn: c}, nil
+		}
+	})
+	// Runs before the pool closes: it unblocks a rollback that never gave up.
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	boom := errors.New("boom")
+	bounded := func(name string, run func() error) error {
+		t.Helper()
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- run() }()
+		select {
+		case err := <-done:
+			if elapsed := time.Since(start); elapsed < 1500*time.Millisecond || elapsed > 5*time.Second {
+				t.Fatalf("%s: returned after %s, want the rollback timeout", name, elapsed)
+			}
+			return err
+		case <-time.After(8 * time.Second):
+			t.Fatalf("%s: the rollback never gave up", name)
+			return nil
+		}
+	}
+
+	wantErr(t, bounded("fence", func() error {
+		return s.withFence(ctx, p.ID, fenceBounded, func(context.Context, pgx.Tx, *Project, time.Time) error { return boom })
+	}), boom)
+	// The slots came back and the server dropped the row lock with the socket.
+	if err := s.withFence(ctx, p.ID, fenceBounded, noop); err != nil {
+		t.Fatalf("fence after a stalled one: %v", err)
+	}
+	wantErr(t, bounded("project transaction", func() error {
+		return s.withProjectTx(ctx, p.ID, func(context.Context, pgx.Tx, *Project) error { return boom })
+	}), boom)
+	if err := bounded("access", func() error {
+		_, err := s.Access(ctx, p.ID, e.prn(), OperationQuery, e.clock())
+		return err
+	}); err != nil {
+		t.Fatalf("access: %v", err)
+	}
+	if err := bounded("schema", func() error {
+		return ensureSchema(ctx, s.pool, featureDDL{"broken", `THIS IS NOT SQL`})
+	}); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Fatalf("schema: %v", err)
 	}
 }
 

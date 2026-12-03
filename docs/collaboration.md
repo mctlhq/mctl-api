@@ -174,11 +174,17 @@ role is a fact outside the database: it takes effect within the staleness bound
 of the gitops snapshot (about 1 minute, at most 10). A role that cannot be read
 is 503 `collab_role_unavailable`, never an allow and never "not found".
 
-Releases and other state changes are bounded: at most one per project and
-`max(1, pool size - 2)` in total per replica hold a connection, they wait at most
-2 seconds for that turn and 1.5 seconds for a lock, and then fail with 503
-`collab_busy`. Operations that only take authority or content away are not
-subject to either limit.
+Releases and snapshot or request state changes run in bounded fences: at most one
+per project and `max(1, pool size - 2)` in total per replica hold a connection.
+They wait at most 2 seconds in total for that turn and at most 1.5 seconds in
+each lock wait, and a missed turn or lock wait is 503 `collab_busy`. The lock
+limit applies to every wait separately; the whole call is limited to 5 seconds
+(plus at most 2 seconds to roll back), and a call that runs out of that budget
+fails as an unavailable store instead.
+Fences that only take authority or content away (unshare, discard, refuse,
+cancel, reject) have neither a turn nor a lock limit. Changes to projects,
+invitations, memberships and grants do not run in a fence and are bounded only
+by the 5 second call budget.
 
 `agent.question.ask` is a separate operation from `agent.context.query`. A store
 refuses to request, confirm or allow it unless wiring enabled it, and nothing

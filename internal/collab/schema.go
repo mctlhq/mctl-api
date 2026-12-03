@@ -102,8 +102,7 @@ func ensureSchema(ctx context.Context, pool *pgxpool.Pool, features ...featureDD
 	if err != nil {
 		return fmt.Errorf("collab: begin schema: %w", err)
 	}
-	// A rollback sent on a cancelled context fails and destroys the connection.
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer rollback(ctx, tx)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('collab-schema'))`); err != nil {
 		return fmt.Errorf("collab: schema lock: %w", err)
 	}
