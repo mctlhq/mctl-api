@@ -155,6 +155,10 @@ type OAuthServer struct {
 	newClientID func() string
 	// BaseURL is the public base URL of this server, e.g. "https://api.mctl.ai".
 	BaseURL string
+	// ConnectReady opens the Connect resource (ConnectResource) at authorize,
+	// code exchange and refresh. Set once at startup from the same value the
+	// router gets; false (the zero value) answers invalid_target.
+	ConnectReady bool
 	// GitHubClientID / GitHubClientSecret are the GitHub OAuth App credentials.
 	GitHubClientID     string
 	GitHubClientSecret string
@@ -2251,6 +2255,7 @@ func (s *OAuthServer) ValidateJWT(token string) (*User, error) {
 	}
 	u.supportAudience = payload.support
 	u.glovoAudience = payload.glovo
+	u.connectAudience = payload.connect
 	if payload.glovo {
 		u.teamGrantID, u.selectedTenant = payload.TeamGrant, payload.SelectedTenant
 		u.personalGrant = payload.GrantKind == grantKindPersonal
@@ -2398,6 +2403,9 @@ type jwtPayload struct {
 	// glovo is set by verification, never by the token: its aud is exactly
 	// the Glovo resource.
 	glovo bool
+	// connect is set by verification, never by the token: its aud is
+	// exactly the Connect resource.
+	connect bool
 }
 
 func (s *OAuthServer) accessAudience() string {
@@ -2543,6 +2551,16 @@ func (s *OAuthServer) verifyAccessToken(token string) (*jwtPayload, error) {
 	}
 	if len(payload.Audience) > 0 {
 		switch {
+		case payload.Audience.contains(ConnectResource):
+			// First of all, so every mixture ([connect, default], [connect,
+			// support], [connect, glovo], [connect, downstream]) is refused
+			// outright instead of read as another audience. Classification
+			// does not depend on ConnectReady: a token minted while ready
+			// stays confinable after a flip.
+			if len(payload.Audience) != 1 {
+				return fail("aud_mismatch", errors.New("JWT audience for the connect resource must be exact"))
+			}
+			payload.connect = true
 		case s.audNamesDownstream(payload.Audience):
 			// First, so a mixed [downstream, api] aud is refused as well: a
 			// token minted for a downstream MCP server is never an API token.
@@ -2562,6 +2580,12 @@ func (s *OAuthServer) verifyAccessToken(token string) (*jwtPayload, error) {
 			// Wins over an API entry in the same aud: fail closed.
 			payload.support = true
 		case payload.Audience.contains(s.accessAudience()):
+			// Deliberate second check: unreachable while the first case holds,
+			// and the only thing standing if that case is ever moved (the
+			// mutation run in docs/collaboration.md exercises exactly that).
+			if payload.Audience.contains(ConnectResource) {
+				return fail("aud_mismatch", errors.New("JWT audience is the connect resource, not this API"))
+			}
 		default:
 			return fail("aud_mismatch", errors.New("JWT audience does not include this API"))
 		}

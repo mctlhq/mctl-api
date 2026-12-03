@@ -1475,6 +1475,12 @@ func main() {
 		stopSignals()
 		os.Exit(1)
 	}
+	connectRoutes, err := configureConnect(oauthServer, glovoBasketRoutes, mcpSrv.NewConnectStreamableHTTPHandler())
+	if err != nil {
+		slog.Error("invalid configuration", "error", err)
+		stopSignals()
+		os.Exit(1)
+	}
 	glovoBasketJoinRoutes, gbjErr := configureGlovoBasketJoin(os.LookupEnv, basketJoinDeps)
 	if gbjErr != nil {
 		slog.Error("glovo basket join disabled", "error", gbjErr)
@@ -1638,6 +1644,7 @@ func main() {
 		GlovoAllowlist:              glovoAllowlist(glovoStore),
 		Glovo:                       glovoRoutes,
 		GlovoBasket:                 glovoBasketRoutes,
+		Connect:                     connectRoutes,
 		GlovoControl:                glovoControlRoutes,
 		GlovoJoin:                   glovoJoinRoutes,
 		GlovoBasketJoin:             glovoBasketJoinRoutes,
