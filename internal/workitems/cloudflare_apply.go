@@ -189,7 +189,14 @@ func CloudflareApplyArgsDigest(a CloudflareApply) (string, error) {
 	return "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
-// CloudflareApplyIdempotencyKey is one request per content and base commit.
+// CloudflareApplyIdempotencyKey is "cloudflare-apply:" + content sha256 + ":"
+// + the mctl-api base commit the file was read at (internal/workitems/cloudflare_apply.go).
+// Including the base commit makes a later main a new grant, so a pull
+// request opened against the old commit is not replayed as if it still
+// applied. The cost is a second grant when the same bytes are proposed
+// again after main moves. The alternative is the content hash alone, which
+// reuses a grant whose base is stale. The store also scopes the key by
+// requester. The trade-off is written up on the pull request.
 func CloudflareApplyIdempotencyKey(a CloudflareApply) (string, error) {
 	if err := a.Validate(); err != nil {
 		return "", err

@@ -1538,6 +1538,12 @@ func main() {
 	// RELEASE_APPROVAL_UI_ENABLED is true and everything it reads is up.
 	releaseApprovalPage := releaseApprovalOptions(cfg, releaseApprovalUIEnvFromOS(), principalResolver, principalAuthz,
 		oauthFlowStore(oauthServer), workItemsStore != nil, releaseGrants != nil)
+	cloudflareApply := cloudflareApplyOptions(cfg.GitOpsActionsToken, workItemsStore != nil)
+	if releaseApprovalPage != nil && cloudflareApply != nil {
+		slog.Info("cloudflare-apply approval callback",
+			"redirect_uri", strings.TrimRight(releaseApprovalPage.BaseURL, "/")+mctlapi.CloudflareApplyCallbackPath,
+			"note", "mctl-gitops registers this URI on the release approval ZITADEL client")
+	}
 	// Glovo access page for the person asking (mctl-glovo#82): dark unless
 	// GLOVO_ACCESS_SELF_UI_ENABLED is true and everything it reads is up.
 	glovoAccessSelfPage := glovoAccessSelfOptions(cfg, glovoAccessSelfUIEnvFromOS(), principalResolver, oauthFlowStore(oauthServer),
@@ -1590,7 +1596,7 @@ func main() {
 		DeployApproval:                 deployApprovalPage,
 		ReleaseGrants:                  releaseGrants,
 		ReleaseWindows:                 releaseWindows,
-		CloudflareApply:                cloudflareApplyOptions(cfg.GitOpsActionsToken, workItemsStore != nil),
+		CloudflareApply:                cloudflareApply,
 		ReleaseApproval:                releaseApprovalPage,
 		GlovoAccessSelf:                glovoAccessSelfPage,
 		OAuthUpstream:                  cfg.oauthUpstreamMode(),

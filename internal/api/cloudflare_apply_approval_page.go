@@ -46,10 +46,16 @@ import (
 // run, still waits for the cloudflare-apply environment reviewer.
 
 const (
+	// CloudflareApplyCallbackPath is the ZITADEL redirect for this page.
+	// The release approval client's redirect URIs must include SELF_URL plus
+	// this path. mctl-gitops registers that URI. This process only builds it
+	// from ReleaseApprovalPageOptions.BaseURL, which cmd sets from SELF_URL.
+	CloudflareApplyCallbackPath = "/release/cloudflare-apply-approvals/callback"
+
 	cloudflareApplyPageCookie   = "__Host-mctl_cloudflare_apply_approval"
 	cloudflareApplyPagePrefix   = "/release/cloudflare-apply-approvals/"
 	cloudflareApplyStartPath    = "/release/cloudflare-apply-approvals/start"
-	cloudflareApplyCallbackPath = "/release/cloudflare-apply-approvals/callback"
+	cloudflareApplyCallbackPath = CloudflareApplyCallbackPath
 	cloudflareApplyConfirmPath  = "/release/cloudflare-apply-approvals/confirm"
 	cloudflareApplyPageAuditOp  = "cloudflare-apply-approval-page"
 	cloudflareApplyNotFoundMsg  = "There is no cloudflare-apply grant with this reference waiting for you."

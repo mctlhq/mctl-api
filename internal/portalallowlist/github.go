@@ -29,6 +29,18 @@ var (
 	// ErrBranchConflict: the deterministic branch already exists and does not
 	// carry this content. It is left as it is.
 	ErrBranchConflict = errors.New("allowlist branch exists with different content")
+
+	// errRefExists: creating the branch lost a race with another caller who
+	// created it first. The caller reads the branch again instead of failing.
+	errRefExists = errors.New("allowlist branch was created by someone else")
+
+	// ErrAppPermission: GitHub answered 403 or 404 on mctl-api itself.
+	// A repository outside the installation token's repository list is 404,
+	// not 403. A missing branch is also 404 and is not this error: that
+	// read is handled before any of these calls. Opening the allowlist
+	// pull request needs contents:write and pull-requests:write on
+	// mctlhq/mctl-api.
+	ErrAppPermission = errors.New("github app is missing contents:write or pull-requests:write on mctlhq/mctl-api")
 )
 
 // Client reads and proposes docs/portal-allowlist.json, and reads the
@@ -103,6 +115,9 @@ func (c *Client) do(ctx context.Context, method, path string, payload any) (int,
 func (c *Client) Current(ctx context.Context) (Snapshot, error) {
 	status, raw, err := c.do(ctx, http.MethodGet, "/repos/"+SourceRepository+"/commits/main", nil)
 	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := appPermission(status, "reading "+SourceRepository+" main", raw); err != nil {
 		return Snapshot{}, err
 	}
 	if status != http.StatusOK {
@@ -189,7 +204,18 @@ func (c *Client) OpenPullRequest(ctx context.Context, snap Snapshot, content []b
 		return c.pull(ctx, branch, title, body)
 	case http.StatusNotFound:
 		if err := c.commit(ctx, snap, branch, content, title); err != nil {
-			return "", err
+			if !errors.Is(err, errRefExists) {
+				return "", err
+			}
+			// Another caller created the branch between the read and the
+			// create. Use it when it carries these bytes; otherwise stop.
+			existing, status, rerr := c.branchFile(ctx, branch)
+			if rerr != nil {
+				return "", rerr
+			}
+			if status != http.StatusOK || !bytes.Equal(existing, content) {
+				return "", fmt.Errorf("%w: %s", ErrBranchConflict, branch)
+			}
 		}
 		return c.pull(ctx, branch, title, body)
 	default:
@@ -230,6 +256,9 @@ func (c *Client) commit(ctx context.Context, snap Snapshot, branch string, conte
 	if err != nil {
 		return err
 	}
+	if err := appPermission(status, "creating a blob on "+SourceRepository, raw); err != nil {
+		return err
+	}
 	if status != http.StatusCreated {
 		return fmt.Errorf("%w: creating the blob: %s", ErrGitUnavailable, trim(raw))
 	}
@@ -248,6 +277,9 @@ func (c *Client) commit(ctx context.Context, snap Snapshot, branch string, conte
 	if err != nil {
 		return err
 	}
+	if err := appPermission(status, "creating a tree on "+SourceRepository, raw); err != nil {
+		return err
+	}
 	if status != http.StatusCreated {
 		return fmt.Errorf("%w: creating the tree: %s", ErrGitUnavailable, trim(raw))
 	}
@@ -263,6 +295,9 @@ func (c *Client) commit(ctx context.Context, snap Snapshot, branch string, conte
 	if err != nil {
 		return err
 	}
+	if err := appPermission(status, "creating a commit on "+SourceRepository, raw); err != nil {
+		return err
+	}
 	if status != http.StatusCreated {
 		return fmt.Errorf("%w: creating the commit: %s", ErrGitUnavailable, trim(raw))
 	}
@@ -276,6 +311,12 @@ func (c *Client) commit(ctx context.Context, snap Snapshot, branch string, conte
 		"ref": "refs/heads/" + branch, "sha": commit.SHA,
 	})
 	if err != nil {
+		return err
+	}
+	if status == http.StatusUnprocessableEntity {
+		return fmt.Errorf("%w: %s", errRefExists, branch)
+	}
+	if err := appPermission(status, "creating "+branch, raw); err != nil {
 		return err
 	}
 	if status != http.StatusCreated {
@@ -298,6 +339,9 @@ func (c *Client) pull(ctx context.Context, branch, title, body string) (string, 
 	// of guessing from a list of unrelated ones: the head filter is the branch.
 	if status == http.StatusUnprocessableEntity {
 		return c.existingPull(ctx, branch)
+	}
+	if err := appPermission(status, "creating the pull request on "+SourceRepository, raw); err != nil {
+		return "", err
 	}
 	return "", fmt.Errorf("%w: opening the pull request: %s", ErrGitUnavailable, trim(raw))
 }
@@ -350,6 +394,17 @@ var (
 	shaRe     = regexp.MustCompile(`^[0-9a-f]{40}$`)
 	pullURLRe = regexp.MustCompile(`^https://github\.com/mctlhq/mctl-api/pull/[1-9][0-9]*$`)
 )
+
+// appPermission reports a 403 or 404 against mctl-api as a missing App
+// grant. StatusCreated and StatusOK are not errors. A 404 here is how
+// GitHub hides a repository outside the token's repository list.
+func appPermission(status int, what string, raw []byte) error {
+	if status != http.StatusForbidden && status != http.StatusNotFound {
+		return nil
+	}
+	return fmt.Errorf("%w: github answered %d %s. A repository outside this token's repository list is 404, not 403. Opening the allowlist pull request needs contents:write and pull-requests:write on %s: %s",
+		ErrAppPermission, status, what, SourceRepository, trim(raw))
+}
 
 func trim(b []byte) string {
 	s := strings.TrimSpace(string(b))

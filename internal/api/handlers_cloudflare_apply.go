@@ -63,6 +63,10 @@ const (
 	codeCloudflareApplyNoDispatch   = "cloudflare_apply_dispatch_unavailable"
 	codeCloudflareApplyInconsistent = "cloudflare_apply_record_inconsistent"
 	codeCloudflareApplyBranch       = "cloudflare_apply_branch_conflict"
+	// codeGitHubAppPermission: creating the allowlist pull request was refused
+	// because the GitHub App lacks contents:write or pull-requests:write on
+	// mctlhq/mctl-api. GitHub answers 404, not only 403, for a missing grant.
+	codeGitHubAppPermission = "github_app_missing_permission"
 
 	cloudflareApplyKind          = "cloudflare-apply"
 	cloudflareApplyAllowDestroy  = "false"
@@ -133,6 +137,10 @@ func (h *Handlers) requestCloudflareApplyGrant(w http.ResponseWriter, r *http.Re
 	}
 	snap, err := o.Git.Current(r.Context())
 	if err != nil {
+		if errors.Is(err, portalallowlist.ErrAppPermission) {
+			refuse(http.StatusForbidden, codeGitHubAppPermission, err.Error())
+			return
+		}
 		slog.Warn("cloudflare apply: allowlist unreadable", "error", err)
 		refuse(http.StatusServiceUnavailable, codeCloudflareApplyUnavailable, "the current allowlist could not be read")
 		return
@@ -160,6 +168,9 @@ func (h *Handlers) requestCloudflareApplyGrant(w http.ResponseWriter, r *http.Re
 	case err == nil:
 	case errors.Is(err, portalallowlist.ErrBranchConflict):
 		refuse(http.StatusConflict, codeCloudflareApplyBranch, err.Error())
+		return
+	case errors.Is(err, portalallowlist.ErrAppPermission):
+		refuse(http.StatusForbidden, codeGitHubAppPermission, err.Error())
 		return
 	default:
 		slog.Warn("cloudflare apply: pull request", "error", err)
@@ -246,11 +257,17 @@ func (h *Handlers) writeCloudflareApplyGrant(w http.ResponseWriter, r *http.Requ
 		out["decide_unavailable"] = "the cloudflare-apply approval page is not enabled on this server, so this grant cannot be decided"
 	}
 	if approval.State == workitems.ApprovalApproved || approval.State == workitems.ApprovalInFlight {
-		outcome := h.spendCloudflareApply(r.Context(), r, user, approval.ID, approval.RequestedBy)
+		// The row belongs to this caller (idempotency is per requester). Spend
+		// it as them, not as whatever RequestedBy the row happens to carry, so
+		// a replay cannot move a grant this caller does not hold.
+		outcome := h.spendCloudflareApply(r.Context(), r, user, approval.ID, principalOf(user))
 		out["dispatch_status"] = outcome.Status
 		out["dispatch_message"] = outcome.Message
 		if outcome.RunsURL != "" {
 			out["runs_url"] = outcome.RunsURL
+		}
+		if outcome.Status == "dispatched" {
+			out["state"] = workitems.ApprovalExecuted
 		}
 	}
 	if approval.State == workitems.ApprovalExecuted {
@@ -388,6 +405,13 @@ func (h *Handlers) spendCloudflareApply(ctx context.Context, r *http.Request, us
 		slog.Warn("cloudflare apply: vendored allowlist unreadable", "approval", id, "error", err)
 		return fail(http.StatusServiceUnavailable, codeCloudflareApplyUnavailable, "the vendored allowlist on gitops main could not be read")
 	}
+	// No reconciler scans approved grants. Until the requester calls execute
+	// again, a file that is not on gitops main yet stays approved
+	// (cloudflare_apply_not_vendored). A dispatch GitHub accepted whose
+	// settle did not land is claimable again after CloudflareApplyReclaimAfter
+	// and can start a second run; the environment reviewer is the backstop.
+	// The dispatch API returns no run id, so a run is not correlated by
+	// request id. The trade-off is written up on the pull request.
 	sum := sha256.Sum256(vendored)
 	if hex.EncodeToString(sum[:]) != grant.ContentSHA256 {
 		return fail(http.StatusConflict, codeCloudflareApplyNotVendored,

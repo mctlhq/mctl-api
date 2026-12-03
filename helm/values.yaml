@@ -328,8 +328,10 @@ deployApprovalUISecret: ""
 # release approval page (mctlhq/mctl-api#1022). In production the zitadel-iac
 # Job writes both into the same Secret as MCTL_OIDC_PROVIDERS. The page also
 # needs RELEASE_APPROVAL_UI_ENABLED="true", RELEASE_APPROVAL_DECIDERS,
-# SELF_URL and /release in ingress.extraPaths. Empty by default: renders
-# nothing.
+# SELF_URL and /release in ingress.extraPaths. The same client also serves
+# the cloudflare-apply allowlist page, whose redirect URI is
+# <SELF_URL>/release/cloudflare-apply-approvals/callback (mctl-gitops adds
+# that URI on the ZITADEL client). Empty by default: renders nothing.
 releaseApprovalUISecret: ""
 
 # Optional: Secret holding GLOVO_ACCESS_SELF_UI_CLIENT_ID and

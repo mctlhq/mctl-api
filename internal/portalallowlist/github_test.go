@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -106,6 +107,96 @@ func TestOpenPullRequestRefusesADifferentBranch(t *testing.T) {
 	_, err := c.OpenPullRequest(context.Background(), Snapshot{Commit: base, Tree: strings.Repeat("b", 40)}, content, "t", "b")
 	if err == nil || !strings.Contains(err.Error(), branch) {
 		t.Fatalf("err %v, want conflict on %s", err, branch)
+	}
+}
+
+func TestOpenPullRequestUsesABranchCreatedByARace(t *testing.T) {
+	content := []byte("{\n  \"portal\": \"mcp\"\n}\n")
+	base := strings.Repeat("c", 40)
+	branch := allowlistBranch(content, base)
+	var reads int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/contents/"):
+			reads++
+			if reads == 1 {
+				http.NotFound(w, r)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]string{
+				"encoding": "base64", "content": base64.StdEncoding.EncodeToString(content),
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/blobs"):
+			writeJSON(w, http.StatusCreated, map[string]string{"sha": strings.Repeat("a", 40)})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/trees"):
+			writeJSON(w, http.StatusCreated, map[string]string{"sha": strings.Repeat("b", 40)})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/commits"):
+			writeJSON(w, http.StatusCreated, map[string]string{"sha": strings.Repeat("d", 40)})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/refs"):
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"message":"Reference already exists"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+			writeJSON(w, http.StatusCreated, map[string]string{"html_url": "https://github.com/mctlhq/mctl-api/pull/43"})
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
+	url, err := c.OpenPullRequest(context.Background(), Snapshot{Commit: base, Tree: strings.Repeat("e", 40)}, content, "portal(api): allowlist", "body")
+	if err != nil || url != "https://github.com/mctlhq/mctl-api/pull/43" {
+		t.Fatalf("race: %q %v (branch %s)", url, err, branch)
+	}
+}
+
+func TestCurrentRepoOutsideTheTokenIsAPermissionError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/commits/main") {
+			t.Errorf("path %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+	}))
+	defer srv.Close()
+	c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
+	_, err := c.Current(context.Background())
+	if !errors.Is(err, ErrAppPermission) || !strings.Contains(err.Error(), "404") ||
+		!strings.Contains(err.Error(), "contents:write") || !strings.Contains(err.Error(), "pull-requests:write") {
+		t.Fatalf("current: %v", err)
+	}
+}
+
+func TestOpenPullRequestNamesAMissingAppPermission(t *testing.T) {
+	content := []byte("{\n}\n")
+	base := strings.Repeat("a", 40)
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/contents/"):
+				http.NotFound(w, r)
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/blobs"):
+				writeJSON(w, http.StatusCreated, map[string]string{"sha": strings.Repeat("b", 40)})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/trees"):
+				writeJSON(w, http.StatusCreated, map[string]string{"sha": strings.Repeat("c", 40)})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/commits"):
+				writeJSON(w, http.StatusCreated, map[string]string{"sha": strings.Repeat("d", 40)})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/git/refs"):
+				writeJSON(w, http.StatusCreated, map[string]string{"ref": "refs/heads/x"})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/pulls"):
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+			default:
+				t.Errorf("unexpected %s %s", r.Method, r.URL)
+				http.NotFound(w, r)
+			}
+		}))
+		c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
+		_, err := c.OpenPullRequest(context.Background(), Snapshot{Commit: base, Tree: strings.Repeat("e", 40)}, content, "portal(api): allowlist", "body")
+		srv.Close()
+		if !errors.Is(err, ErrAppPermission) || !strings.Contains(err.Error(), "contents:write") || !strings.Contains(err.Error(), "pull-requests:write") {
+			t.Fatalf("status %d: %v", status, err)
+		}
 	}
 }
 

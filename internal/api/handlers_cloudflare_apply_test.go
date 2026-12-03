@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -39,11 +40,15 @@ type fakeAllowlistGit struct {
 	prURL    string
 	vendored []byte
 	opens    int
+	permErr  bool
 }
 
 func (f *fakeAllowlistGit) Current(context.Context) (portalallowlist.Snapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.permErr {
+		return portalallowlist.Snapshot{}, fmt.Errorf("%w: github answered 404 reading mctlhq/mctl-api main. A repository outside this token's repository list is 404, not 403. Opening the allowlist pull request needs contents:write and pull-requests:write on mctlhq/mctl-api", portalallowlist.ErrAppPermission)
+	}
 	return portalallowlist.Snapshot{Content: append([]byte(nil), f.current...), Commit: f.commit, Tree: strings.Repeat("e", 40)}, nil
 }
 
@@ -52,6 +57,9 @@ func (f *fakeAllowlistGit) OpenPullRequest(_ context.Context, _ portalallowlist.
 	defer f.mu.Unlock()
 	f.opens++
 	f.opened = append([]byte(nil), content...)
+	if f.permErr {
+		return "", fmt.Errorf("%w: github answered 403 creating the pull request (needs contents:write and pull-requests:write on mctlhq/mctl-api)", portalallowlist.ErrAppPermission)
+	}
 	return f.prURL, nil
 }
 
@@ -274,6 +282,41 @@ func TestCloudflareApplyFailedDispatchReturnsTheGrant(t *testing.T) {
 	assertStatus(t, w, http.StatusOK)
 	if f.dispatch.count() != 2 {
 		t.Fatalf("retry dispatches %d, want 2 (the failed one and the accepted one)", f.dispatch.count())
+	}
+}
+
+func TestCloudflareApplyReplayReportsTheGrantExecuted(t *testing.T) {
+	f := newAllowlistFixture(t)
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusCreated)
+	id := decodeJSON(t, w)["grant_id"].(string)
+	a, err := f.wi.ActionApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.wi.DecideCloudflareApplyApproval(context.Background(), workitems.ReleaseDecisionInput{
+		ID: id, DecidedBy: "oidc:owner", DecidedByPrincipalID: "prn_owner", Approve: true,
+		Evidence: workitems.ReleaseEvidence{Schema: workitems.ReleaseEvidenceSchema, ArgsDigest: a.ArgsDigest,
+			Issuer: "https://auth.example", Subject: "owner", ClientID: "release-page", AuthTime: 1_800_000_000, AMR: []string{"mfa"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.git.setVendored(f.git.openedBytes())
+	w = postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusOK)
+	got := decodeJSON(t, w)
+	if got["state"] != workitems.ApprovalExecuted || got["dispatch_status"] != "dispatched" || f.dispatch.count() != 1 {
+		t.Fatalf("replay after approval: state %v status %v dispatches %d", got["state"], got["dispatch_status"], f.dispatch.count())
+	}
+}
+
+func TestCloudflareApplyGrantNamesAMissingAppPermission(t *testing.T) {
+	f := newAllowlistFixture(t)
+	f.git.permErr = true
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "github_app_missing_permission") ||
+		!strings.Contains(w.Body.String(), "contents:write") || !strings.Contains(w.Body.String(), "pull-requests:write") {
+		t.Fatalf("missing permission: %d %s", w.Code, w.Body)
 	}
 }
 
