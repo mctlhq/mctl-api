@@ -1144,6 +1144,14 @@ func TestPGSnapshotListCandidatesGone(t *testing.T) {
 	e.publish(e.stage(former, m))
 	want("named again", m, former.ID, kept.ID)
 	want("owner", e.owner, former.ID, kept.ID)
+	// A removal revokes the grants too; the membership alone is enough.
+	membership := func(state string) {
+		t.Helper()
+		e.exec(`UPDATE collab_memberships SET state = $3 WHERE project_id = $1 AND principal_id = $2`, former.ID, m, state)
+	}
+	membership("removed")
+	want("removed with a live grant", m, kept.ID)
+	membership("active")
 	if _, err := e.s.ArchiveProject(ctx, former.ID, e.owner); err != nil {
 		t.Fatal(err)
 	}
