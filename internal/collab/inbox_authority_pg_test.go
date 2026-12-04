@@ -927,7 +927,7 @@ func TestPGPurgeReportsWhatItCannotRead(t *testing.T) {
 	}
 	p, b := e.pair()
 	aged := e.ask(p, b)
-	e.exec(`UPDATE collab_requests SET deadline = $2 WHERE id = $1`, aged.ID, e.clock().Add(-RequestContentRetention))
+	e.age(aged.ID, e.clock().Add(-RequestContentRetention))
 	slices.SortFunc(projects, func(a, b Project) int { return strings.Compare(a.ID, b.ID) })
 	boom := errors.New("read broke")
 	broken := projects[0].ID

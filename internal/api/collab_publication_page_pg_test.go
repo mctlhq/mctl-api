@@ -61,6 +61,10 @@ func (p *pgPublication) key() string {
 	return "k-" + strconv.Itoa(p.keys)
 }
 
+// expireStageSQL moves the record of a stage back in time, past its expiry.
+const expireStageSQL = `UPDATE collab_snapshots SET created_at = created_at - interval '24 hours 1 minute',
+	stage_expires_at = stage_expires_at - interval '24 hours 1 minute' WHERE id = $1`
+
 func (p *pgPublication) exec(sql string, args ...any) {
 	p.t.Helper()
 	tag, err := p.db.Exec(context.Background(), sql, args...)
@@ -301,7 +305,7 @@ func TestCollabPGPublicationChangedSinceShown(t *testing.T) {
 			p.must(err)
 		},
 		"stage expired": func(w world) {
-			p.exec(`UPDATE collab_snapshots SET stage_expires_at = now() - interval '1 minute' WHERE id = $1`, w.snap.ID)
+			p.exec(expireStageSQL, w.snap.ID)
 		},
 		"project archived": func(w world) {
 			_, err := p.s.ArchiveProject(ctx, w.project, p.a)
@@ -430,7 +434,7 @@ func TestCollabPGPublicationRefusals(t *testing.T) {
 	// An expired stage shows no document and can only be discarded.
 	projectID, _ = p.setup("expired")
 	snap = p.stage(projectID, []string{p.b})
-	p.exec(`UPDATE collab_snapshots SET stage_expires_at = now() - interval '1 minute' WHERE id = $1`, snap.ID)
+	p.exec(expireStageSQL, snap.ID)
 	e = p.page()
 	rec, ck, form := e.signIn(collabKindPublication, snap.ID, "z-owner")
 	if rec.Code != http.StatusOK || !slices.Equal(offeredDecisions(t, rec.Body.String()), []string{"discard"}) ||

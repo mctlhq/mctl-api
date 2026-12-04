@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -39,6 +40,7 @@ import (
 // project.
 type oneSnapshot struct {
 	mu     sync.Mutex
+	broken error // what every check answers instead, if set
 	ref    collab.SnapshotRef
 	source collab.Source
 }
@@ -62,6 +64,9 @@ func (g *oneSnapshot) ResolveForReader(context.Context, pgx.Tx, collab.Project, 
 func (g *oneSnapshot) CheckForReader(_ context.Context, _ pgx.Tx, _ collab.Project, _ string, ref collab.SnapshotRef, _ time.Time) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.broken != nil {
+		return g.broken
+	}
 	if ref != g.ref {
 		return collab.ErrSnapshotSuperseded
 	}
@@ -308,5 +313,199 @@ func TestCollabPGReplyMalformedCitationIsNotLogged(t *testing.T) {
 		if strings.Contains(s, value[:6]) {
 			t.Errorf("%s holds the stored value: %s", where, s)
 		}
+	}
+}
+
+// replacedDraft stands for a replica that replaces the draft between the page's
+// own reading of it and the decision the page then takes.
+type replacedDraft struct {
+	collab.ReplyApprovalService
+	replace func(digest string)
+}
+
+func (s replacedDraft) ApproveReply(ctx context.Context, requestID, signer, digest string) (collab.Request, error) {
+	s.replace(digest)
+	return s.ReplyApprovalService.ApproveReply(ctx, requestID, signer, digest)
+}
+
+func (s replacedDraft) RejectReply(ctx context.Context, requestID, signer, digest string) (collab.Request, error) {
+	s.replace(digest)
+	return s.ReplyApprovalService.RejectReply(ctx, requestID, signer, digest)
+}
+
+// The store answers a decision on a replaced draft as a digest mismatch. The
+// page says what that can mean here, not that stored data is damaged, and
+// neither draft is decided.
+func TestCollabPGReplyPageDraftReplacedAtDecision(t *testing.T) {
+	for _, decision := range []string{"approve", "reject"} {
+		t.Run(decision, func(t *testing.T) {
+			e := newRealReplies(t)
+			ctx := context.Background()
+			var next collab.Request
+			e.opts.Replies = replacedDraft{ReplyApprovalService: e.store, replace: func(digest string) {
+				if _, err := e.store.RejectReply(ctx, e.request.ID, e.owner, digest); err != nil {
+					t.Fatalf("reject: %v", err)
+				}
+				next = e.draft("second", "reply-sentinel: second draft")
+			}}
+			e.page = e.h.collabPageRoutes()
+			e.draft("first", "reply-sentinel: first draft")
+			ck, form, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+			got := e.confirm(ck, form, decision)
+			body := got.Body.String()
+			if got.Code != http.StatusConflict || !strings.Contains(body, collabReplyDecisionRefused) || strings.Contains(body, collabReplyMismatch) {
+				t.Fatalf("%s = %d %s", decision, got.Code, body)
+			}
+			replyNoSentinel(t, "the refusal", body)
+			var state, digest string
+			if err := e.db.QueryRow(ctx, `SELECT state, reply_digest FROM collab_requests WHERE id = $1`, e.request.ID).Scan(&state, &digest); err != nil {
+				t.Fatal(err)
+			}
+			if state != collab.RequestStateAwaitingApproval || next.ReplyDigest == "" || digest != next.ReplyDigest {
+				t.Fatalf("after: %s %s, want the second draft %s undecided", state, digest, next.ReplyDigest)
+			}
+		})
+	}
+}
+
+func (g *oneSnapshot) breakWith(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.broken = err
+}
+
+// Rejecting deletes the draft that was shown also when the snapshot it cites
+// can no longer be read: it needs no authority to release. Approving does, and a
+// draft that replaced the shown one is not deleted.
+func TestCollabPGReplyRejectWithAnUnreadableSnapshot(t *testing.T) {
+	stored := func(t *testing.T, e *realReplies) (state, digest string) {
+		t.Helper()
+		if err := e.db.QueryRow(context.Background(), `SELECT state, COALESCE(reply_digest, '') FROM collab_requests WHERE id = $1`,
+			e.request.ID).Scan(&state, &digest); err != nil {
+			t.Fatal(err)
+		}
+		return state, digest
+	}
+	for name, broken := range map[string]error{"unavailable": errors.New("the snapshot tables are away"),
+		"does not match": collab.ErrDigestMismatch} {
+		t.Run(name, func(t *testing.T) {
+			e := newRealReplies(t)
+			e.draft("first", "reply-sentinel: first draft")
+			ck, form, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+			ck2, approve, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+			e.gate.breakWith(broken)
+			got := e.confirm(ck2, approve, "approve")
+			if got.Code == http.StatusOK {
+				t.Fatalf("approve = %d %s", got.Code, got.Body.String())
+			}
+			replyNoSentinel(t, "the refused approval", got.Body.String())
+			if state, digest := stored(t, e); state != collab.RequestStateAwaitingApproval || digest == "" {
+				t.Fatalf("after the approval: %s %s", state, digest)
+			}
+			got = e.confirm(ck, form, "reject")
+			if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "Done: reject") {
+				t.Fatalf("reject = %d %s", got.Code, got.Body.String())
+			}
+			replyNoSentinel(t, "the answer", got.Body.String())
+			if state, digest := stored(t, e); state != collab.RequestStatePending || digest != "" {
+				t.Fatalf("after the rejection: %s %s", state, digest)
+			}
+			entry := e.log.List(1)[0]
+			if entry.Operation != "collab.page.reply.reject" || entry.Status != "succeeded" ||
+				entry.Parameters["request_id"] != e.request.ID || entry.Parameters["snapshot_id"] != rpSnapshot {
+				t.Errorf("audit = %+v", entry)
+			}
+		})
+	}
+	t.Run("a newer draft", func(t *testing.T) {
+		e := newRealReplies(t)
+		first := e.draft("first", "reply-sentinel: first draft")
+		ck, form, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+		if _, err := e.store.RejectReply(context.Background(), e.request.ID, e.owner, first.ReplyDigest); err != nil {
+			t.Fatal(err)
+		}
+		next := e.draft("second", "reply-sentinel: second draft")
+		e.gate.breakWith(errors.New("the snapshot tables are away"))
+		got := e.confirm(ck, form, "reject")
+		if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), collabReplyDecisionRefused) {
+			t.Fatalf("reject = %d %s", got.Code, got.Body.String())
+		}
+		if state, digest := stored(t, e); state != collab.RequestStateAwaitingApproval || digest != next.ReplyDigest {
+			t.Fatalf("after: %s %s, want the second draft %s", state, digest, next.ReplyDigest)
+		}
+	})
+}
+
+// A rejection is bound to the draft that was shown, not to the rest of the page:
+// something else that changed refuses an approval and not a rejection.
+func TestCollabPGReplyRejectAfterAnUnrelatedChange(t *testing.T) {
+	e := newRealReplies(t)
+	ctx := context.Background()
+	e.draft("first", "reply-sentinel: first draft")
+	ck, form, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+	ck2, approve, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+	if _, err := e.db.Exec(ctx, `UPDATE collab_projects SET title = 'Renamed' WHERE id = $1`, e.request.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	got := e.confirm(ck2, approve, "approve")
+	if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "What you were shown changed; nothing was decided.") {
+		t.Fatalf("approve = %d %s", got.Code, got.Body.String())
+	}
+	got = e.confirm(ck, form, "reject")
+	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "Done: reject") {
+		t.Fatalf("reject = %d %s", got.Code, got.Body.String())
+	}
+	var state, digest string
+	if err := e.db.QueryRow(ctx, `SELECT state, COALESCE(reply_digest, '') FROM collab_requests WHERE id = $1`, e.request.ID).
+		Scan(&state, &digest); err != nil {
+		t.Fatal(err)
+	}
+	if state != collab.RequestStatePending || digest != "" {
+		t.Fatalf("after: %s %s", state, digest)
+	}
+	// The page decides once.
+	if got = e.confirm(ck, form, "reject"); got.Code != http.StatusBadRequest {
+		t.Fatalf("again = %d %s", got.Code, got.Body.String())
+	}
+}
+
+// Contract C14 lets a recipient reject a draft in an archived project, and the
+// store does. The page never has one to offer: archiving raises the authority
+// revision, so reading the draft for the page voids the request and deletes it.
+func TestCollabPGReplyPageOfAnArchivedProject(t *testing.T) {
+	for _, when := range []string{"before the link is opened", "after the draft was shown"} {
+		t.Run(when, func(t *testing.T) {
+			e := newRealReplies(t)
+			ctx := context.Background()
+			e.draft("first", "reply-sentinel: draft")
+			var ck *http.Cookie
+			var form url.Values
+			if when == "after the draft was shown" {
+				ck, form, _ = e.shown(http.StatusOK, []string{"approve", "reject"}, "reply-sentinel: draft")
+			}
+			if _, err := e.store.ArchiveProject(ctx, e.request.ProjectID, e.owner); err != nil {
+				t.Fatal(err)
+			}
+			if form != nil {
+				got := e.confirm(ck, form, "reject")
+				// The read for the decision has voided the request, which the
+				// rejection then finds closed.
+				if got.Code != http.StatusConflict || strings.Contains(got.Body.String(), "was recorded") {
+					t.Fatalf("reject = %d %s", got.Code, got.Body.String())
+				}
+				replyNoSentinel(t, "the refusal", got.Body.String())
+			}
+			_, _, body := e.shown(http.StatusOK, nil, collabReplyLost, "State: "+collab.RequestStateAuthorityLost)
+			replyNoSentinel(t, "the page", body)
+			var state string
+			var content int
+			if err := e.db.QueryRow(ctx, `SELECT state, num_nonnulls(question, reply_outcome, reply_text, reply_citations, reply_digest)
+				FROM collab_requests WHERE id = $1`, e.request.ID).Scan(&state, &content); err != nil {
+				t.Fatal(err)
+			}
+			if state != collab.RequestStateAuthorityLost || content != 0 {
+				t.Errorf("stored: %s with %d content columns", state, content)
+			}
+		})
 	}
 }

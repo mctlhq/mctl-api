@@ -76,6 +76,9 @@ func TestPGSnapshotRollbackRunbookVoidsPinnedRequests(t *testing.T) {
 		return p, sender, done.ID, inbox.ask(p, sender).ID
 	}
 	p, sender, completed, pending := shared()
+	// Content left on a request that should hold none goes too.
+	damaged := inbox.ask(p, sender).ID
+	e.exec(`UPDATE collab_requests SET state = 'cancelled', ended_at = created_at WHERE id = $1`, damaged)
 	_, otherSender, kept, _ := shared()
 	if row := inbox.row(completed); row.state != RequestStateCompleted || row.question == nil {
 		t.Fatalf("before the delete: %+v", row)
@@ -91,6 +94,9 @@ func TestPGSnapshotRollbackRunbookVoidsPinnedRequests(t *testing.T) {
 		if got, err := e.s.RequestStatus(ctx, id, sender); err != nil || got.State != RequestStateAuthorityLost || got.Reply != nil {
 			t.Errorf("status of %s: %+v %v", id, got, err)
 		}
+	}
+	if got := e.scalar(`SELECT state || ' ' || `+requestHasContentSQL+`::text FROM collab_requests WHERE id = $1`, damaged); got != "cancelled false" {
+		t.Errorf("the damaged request: %s", got)
 	}
 	if got, err := e.s.RequestStatus(ctx, kept, otherSender); err != nil || got.State != RequestStateCompleted || got.Reply == nil {
 		t.Errorf("a request of another project: %+v %v", got, err)

@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -468,10 +470,21 @@ func TestCollabReplyPageChangedSinceShown(t *testing.T) {
 	for name, change := range changes {
 		for _, decision := range []string{"approve", "reject"} {
 			t.Run(name+"/"+decision, func(t *testing.T) {
-				e := newReplyEnv(t, rpPreview(t))
+				p := rpPreview(t)
+				shown := p.Request.ReplyDigest
+				e := newReplyEnv(t, p)
 				ck, form := e.offer()
 				e.svc.change(func(f *fakeReplies) { change(t, &f.preview) })
 				got := e.confirm(ck, form, decision)
+				// A rejection only takes content away: it goes to the service
+				// with the digest of the draft that was shown, which decides.
+				if decision == "reject" {
+					want := []string{"reject " + rpID + " " + cpOwner + " " + shown}
+					if calls := e.svc.decided(); !slices.Equal(calls, want) {
+						t.Fatalf("calls = %q, want %q", calls, want)
+					}
+					return
+				}
 				if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "What you were shown changed; nothing was decided.") {
 					t.Fatalf("confirm = %d %s", got.Code, got.Body.String())
 				}
@@ -965,6 +978,22 @@ func TestCollabReplyPageReadRefusals(t *testing.T) {
 	}
 }
 
+// A preview that does not match its digest may mean damage in the request or in
+// the snapshot it pins: the log line sends an operator to both, as the page does.
+func TestCollabReplyPageDigestMismatchIsLogged(t *testing.T) {
+	logs := &bytes.Buffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	e := newReplyEnv(t, rpPreview(t))
+	e.svc.readErr = fmt.Errorf("preview: %w", collab.ErrDigestMismatch)
+	e.open()
+	want := `level=ERROR msg="collab page: stored reply or its pinned snapshot does not match its digest" request_id=` + rpID
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %s, want %s", logs.String(), want)
+	}
+}
+
 func TestCollabReplyPageDecisionRefusals(t *testing.T) {
 	unknown := replyNotFoundPage(t)
 	for _, c := range []struct {
@@ -984,7 +1013,7 @@ func TestCollabReplyPageDecisionRefusals(t *testing.T) {
 		{collab.ErrStateConflict, 409, collabReplyStale, "failed", "collab_state_conflict"},
 		{collab.ErrStaleFence, 409, collabReplyStale, "failed", "collab_stale_fence"},
 		{collab.ErrIdempotencyConflict, 409, collabReplyStale, "failed", "collab_idempotency_conflict"},
-		{collab.ErrDigestMismatch, 409, collabReplyMismatch, "failed", "collab_digest_mismatch"},
+		{collab.ErrDigestMismatch, 409, collabReplyDecisionRefused, "failed", "collab_digest_mismatch"},
 		{collab.ErrCitationInvalid, 422, collabReplyCitation, "failed", "collab_citation_invalid"},
 		{&collab.ContentError{Rule: "token"}, 422, collabReplyProhibited, "failed", "collab_prohibited_content"},
 		{collab.ErrArchived, 409, collabReplyProjectArchived, "failed", "collab_project_archived"},

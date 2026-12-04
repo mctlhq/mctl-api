@@ -142,6 +142,8 @@ type collabDecideEntry struct {
 	Identity    basketIdentity `json:"identity"`
 	Allowed     []string       `json:"allowed"`
 	ShownDigest string         `json:"shown_digest"`
+	// Withdraw is the Withdraw of the offered record.
+	Withdraw map[string]string `json:"withdraw,omitempty"`
 }
 
 type collabDecider struct {
@@ -827,7 +829,8 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 		d.failed(w, http.StatusBadRequest, "This page expired while ZITADEL was being verified.")
 		return
 	}
-	entry := collabDecideEntry{Kind: c.Kind, ID: c.ID, StartedAt: c.StartedAt, Identity: stored, Allowed: rec.Allowed, ShownDigest: digest}
+	entry := collabDecideEntry{Kind: c.Kind, ID: c.ID, StartedAt: c.StartedAt, Identity: stored, Allowed: rec.Allowed, ShownDigest: digest,
+		Withdraw: rec.Withdraw}
 	if err := d.put(r.Context(), collabKindDecide, basketDecideKey(challenge, csrf, browser), entry, left); err != nil {
 		d.storeDown(w, err)
 		return
@@ -893,12 +896,19 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
+	op := "page." + k.Kind + "." + decision
 	rec, ref := d.readCollab(r.Context(), user, k, c.ID)
 	if ref != nil {
+		// Taking content away must not need the authority a release needs,
+		// such as a readable snapshot. A record that is not the signer's stays
+		// not found.
+		if token, ok := c.Withdraw[decision]; ok && k.Withdraw != nil && !ref.notFound {
+			d.withdraw(w, r, user, id, op, k, c.ID, decision, token)
+			return
+		}
 		d.refuse(w, r, user, id, k, c.ID, ref)
 		return
 	}
-	op := "page." + k.Kind + "." + decision
 	digest, err := rec.shownDigest()
 	if err != nil {
 		slog.Error("collab page: record cannot be digested", "kind", k.Kind, "error", err)
@@ -906,6 +916,13 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(digest), []byte(c.ShownDigest)) != 1 {
+		// A decision that only takes content away is bound to its token, not to
+		// the page: something else that changed, a project title for one, must
+		// not refuse it. The kind refuses it if what the token names changed.
+		if token, ok := c.Withdraw[decision]; ok && k.Withdraw != nil {
+			d.withdraw(w, r, user, id, op, k, c.ID, decision, token)
+			return
+		}
 		d.auditPage(r, user, id, op, "denied", k, c.ID, rec, "collab_changed_since_shown")
 		d.failed(w, http.StatusConflict, "What you were shown changed; nothing was decided.")
 		return
@@ -937,8 +954,25 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		d.confirmFailed(w, r, user, id, op, k, c.ID, rec, err)
 		return
 	}
-	d.auditPage(r, user, id, op, "succeeded", k, c.ID, rec, "")
+	d.decided(w, r, user, id, op, k, c.ID, decision, rec)
+}
+
+// decided audits and answers a decision that was applied.
+func (d *collabDecider) decided(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, k collabPageKind, rid, decision string, rec collabPageRecord) {
+	d.auditPage(r, user, id, op, "succeeded", k, rid, rec, "")
 	d.render(w, http.StatusOK, "Done: "+decision, []string{"Your decision was recorded.", "You can close this tab."}, collabPageData{})
+}
+
+// withdraw applies a decision on what the one-time entry of the page stored for
+// it, without the record, which could not be read or no longer is as shown.
+// readCollab has refused a signer who is not a human principal as not found.
+func (d *collabDecider) withdraw(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, k collabPageKind, rid, decision, token string) {
+	rec, err := k.Withdraw(r.Context(), rid, user.PrincipalID(), decision, token)
+	if err != nil {
+		d.confirmFailed(w, r, user, id, op, k, rid, rec, err)
+		return
+	}
+	d.decided(w, r, user, id, op, k, rid, decision, rec)
 }
 
 // collabOutcomeUnknown answers a decision whose result was not observed.

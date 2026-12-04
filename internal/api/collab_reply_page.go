@@ -56,7 +56,8 @@ const (
 	collabReplyExpired         = "This request has expired; nothing was decided."
 	collabReplyClosed          = "This request is already closed: it expired, was refused or cancelled, or lost its authority; nothing was decided."
 	collabReplyStale           = "This draft is no longer the one waiting for your decision; nothing was decided. Open the link again."
-	collabReplyMismatch        = "The stored reply does not match its digest; nothing was decided."
+	collabReplyMismatch        = "What is stored for this reply, the reply itself or the snapshot it cites, does not match its digest; nothing was decided."
+	collabReplyDecisionRefused = "Nothing was decided: the draft waiting for you is no longer the one you were shown, or what is stored for it or for the snapshot it cites no longer matches its digest. Open the link again."
 	collabReplyCitation        = "A citation of this reply no longer matches the pinned snapshot; nothing was decided."
 	collabReplyProhibited      = "The content screening refuses this reply; nothing was decided."
 	collabReplyProjectArchived = "This project is archived; nothing was decided."
@@ -399,7 +400,41 @@ func replyPageKinds(_ *collabDecider, svc collab.ReplyApprovalService) []collabP
 			}
 			return collabReplyRecord(svc, signer, v, c), nil
 		},
+		// Rejecting deletes a draft: it needs the digest of the one that was
+		// shown and nothing of the snapshot it cites (contract C14).
+		Withdraw: func(ctx context.Context, id, signer, decision, digest string) (collabPageRecord, error) {
+			return collabReplyReject(ctx, svc, id, signer, decision, digest)
+		},
 	}}
+}
+
+// collabReplyReject rejects the draft with digest for signer, without a
+// preview. The record it returns is for the audit row and the naming of a
+// refusal; it states what the service answered and nothing on a failure.
+func collabReplyReject(ctx context.Context, svc collab.ReplyApprovalService, id, signer, decision, digest string) (collabPageRecord, error) {
+	rec := collabPageRecord{Failure: collabReplyDecisionFailure}
+	if decision != collabDecisionReject {
+		return rec, errCollabNoSuchDecision
+	}
+	out, err := svc.RejectReply(ctx, id, signer, digest)
+	switch {
+	case err != nil:
+		return rec, err
+	case inboxAuthorityLost(out):
+		return rec, collab.ErrAuthorityLost
+	// Only the record the decision leaves is a success (contract C9).
+	case out.ID != id || inboxState(out) != collab.RequestStatePending:
+		return rec, errors.New("collab page: unexpected answer to a reply decision")
+	}
+	rec.Audit = func(f *collabAuditFields) {
+		f.ProjectID, f.OwnerPrincipal, f.RecipientPrincipal = out.ProjectID, out.RecipientPrincipal, out.RecipientPrincipal
+		f.Extra["sender_principal"] = out.SenderPrincipal
+		f.Extra["snapshot_id"] = out.Snapshot.SnapshotID
+		f.Extra["snapshot_version"] = strconv.FormatInt(out.Snapshot.Version, 10)
+		f.Extra["state"] = collab.RequestStatePending
+		f.Extra["claim_fence"] = strconv.FormatInt(out.ClaimFence, 10)
+	}
+	return rec, nil
 }
 
 // collabReplyLostRecord is the page of a request without authority. It takes
@@ -432,6 +467,10 @@ func collabReplyLostRecord(p collab.ReplyPreview) collabPageRecord {
 func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabReplyPageView, c collabReplyContent) collabPageRecord {
 	// The audit entry of an applied decision states what the service answered.
 	state, fence := v.EffectiveState, v.ClaimFence
+	var withdraw map[string]string
+	if slices.Contains(v.allowed(), collabDecisionReject) {
+		withdraw = map[string]string{collabDecisionReject: v.ReplyDigest}
+	}
 	return collabPageRecord{
 		View: v, Title: "Approve or reject this reply", Lines: v.lines(c), Blocks: v.blocks(c), Wide: true,
 		Archived: v.Archived, Allowed: v.allowed(), Buttons: collabReplyButtons,
@@ -451,6 +490,7 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 				f.Extra["citation_count"] = strconv.Itoa(len(v.Citations))
 			}
 		},
+		Withdraw: withdraw,
 		Apply: func(ctx context.Context, decision string) error {
 			var out collab.Request
 			var err error
@@ -485,7 +525,7 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 			state = want
 			return nil
 		},
-		Failure: collabReplyFailure,
+		Failure: collabReplyDecisionFailure,
 	}
 }
 
@@ -498,11 +538,23 @@ func collabReplyReadRefusal(id string, err error) *collabRefusal {
 			return collabReadNotFound(f.Code)
 		}
 		if errors.Is(err, collab.ErrDigestMismatch) {
-			slog.Error("collab page: stored reply does not match its digest", "request_id", id)
+			slog.Error("collab page: stored reply or its pinned snapshot does not match its digest", "request_id", id)
 		}
 		return &collabRefusal{status: f.Status, msg: f.Message, audit: f.Code}
 	}
 	return collabReadUnavailable(collabKindReply, err)
+}
+
+// collabReplyDecisionFailure names the refusals of a decision. A digest mismatch
+// there follows a read that matched: the service answers it for a draft that was
+// replaced since as well as for stored data that no longer matches, and the page
+// cannot tell which.
+func collabReplyDecisionFailure(err error) (collabPageFailure, bool) {
+	f, ok := collabReplyFailure(err)
+	if ok && errors.Is(err, collab.ErrDigestMismatch) {
+		f.Message = collabReplyDecisionRefused
+	}
+	return f, ok
 }
 
 // collabReplyFailure names the refusals of the reply service. Any other error

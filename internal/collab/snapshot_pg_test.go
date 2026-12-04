@@ -1953,6 +1953,15 @@ func (e *snapEnv) backlog(id string, n int) {
 		FROM collab_snapshot_documents, generate_series(1, $2::int) g WHERE snapshot_id = $1`, id, n)
 }
 
+// retainUntil moves the whole record of a publication in time, so that its
+// retention ends at end and its times still agree with each other.
+func (e *snapEnv) retainUntil(snapshotID string, end time.Time) {
+	e.t.Helper()
+	e.exec(`UPDATE collab_snapshots SET created_at = created_at + ($2::timestamptz - retain_until),
+		stage_expires_at = stage_expires_at + ($2::timestamptz - retain_until),
+		published_at = published_at + ($2::timestamptz - retain_until), retain_until = $2 WHERE id = $1`, snapshotID, end)
+}
+
 // slow makes every statement, or every row, of the writes that end a snapshot
 // take d.
 func (e *snapEnv) slow(level string, d time.Duration, events ...string) {

@@ -41,6 +41,8 @@ spec:
               value: "argo-workflows"
             - name: COLLAB_ENABLED
               value: "false"
+            - name: COLLAB_INBOX_ENABLED
+              value: "false"
             - name: COLLAB_SNAPSHOTS_ENABLED
               value: "false"
             - name: COLLAB_UI_ENABLED

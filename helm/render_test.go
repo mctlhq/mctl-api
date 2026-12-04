@@ -1400,12 +1400,12 @@ func TestSlotsRenderIndependently(t *testing.T) {
 	}
 }
 
-// Agent Connect collaboration ships dark (mctl-api#1245, #1231): every flag "false",
+// Agent Connect collaboration ships dark (mctl-api#1245, #1231, #1232): every flag "false",
 // and the page client secret is never a plain value.
 func TestCollabDefaultsAreDark(t *testing.T) {
 	d, _ := renderDeployment(t)
 	c := mainContainer(t, d)
-	for _, name := range []string{"COLLAB_ENABLED", "COLLAB_UI_ENABLED", "COLLAB_SNAPSHOTS_ENABLED"} {
+	for _, name := range []string{"COLLAB_ENABLED", "COLLAB_UI_ENABLED", "COLLAB_SNAPSHOTS_ENABLED", "COLLAB_INBOX_ENABLED"} {
 		e, ok := findEnv(c, name)
 		if !ok || e.Value != "false" {
 			t.Errorf("%s = %q (present %v), want \"false\"", name, e.Value, ok)

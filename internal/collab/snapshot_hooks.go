@@ -16,6 +16,7 @@ package collab
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -35,14 +36,16 @@ func (s *Store) snapshotEnded(ctx context.Context, tx pgx.Tx, p *Project, snapsh
 	if err != nil || !exists {
 		return err
 	}
-	pinned, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND snapshot_id = $2 AND state = ANY($3) ORDER BY id`,
-		p.ID, snapshotID, voidableRequestStates)
+	// The ids alone: a damaged value of a pinned request, a time that cannot be
+	// read for one, must not keep the snapshot from ending.
+	rows, err := tx.Query(ctx, `SELECT id FROM collab_requests
+		WHERE project_id = $1 AND snapshot_id = $2 AND state = ANY($3) ORDER BY id`, p.ID, snapshotID, voidableRequestStates)
 	if err != nil {
-		return err
+		return fmt.Errorf("collab: pinned requests: %w", err)
 	}
-	ids := make([]string, len(pinned))
-	for i := range pinned {
-		ids[i] = pinned[i].id
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return fmt.Errorf("collab: pinned requests: %w", err)
 	}
 	// The ending has no caller of its own here; it is the owner's project.
 	return voidRequests(ctx, tx, p, ids, p.OwnerPrincipal, causeSnapshotEnded, now)

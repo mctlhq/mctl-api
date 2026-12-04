@@ -623,7 +623,7 @@ func TestPGStoreWithoutAskOperationVoidsNothing(t *testing.T) {
 	e.seedReply(completed.ID, RequestStateCompleted)
 	aged := e.ask(p, c)
 	e.seedReply(aged.ID, RequestStateCompleted)
-	e.exec(`UPDATE collab_requests SET ended_at = $2 WHERE id = $1`, aged.ID, e.clock().Add(-RequestContentRetention))
+	e.age(aged.ID, e.clock().Add(-RequestContentRetention))
 
 	dark := e.replica(false)
 	before := e.dump()

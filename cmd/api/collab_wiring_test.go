@@ -573,9 +573,23 @@ func waitFor(t *testing.T, what string, done func() bool) {
 }
 
 type fakePurger struct {
-	mu    sync.Mutex
-	runs  int
-	block bool
+	mu       sync.Mutex
+	runs     int
+	requests int
+	block    bool
+}
+
+func (p *fakePurger) PurgeRequestContent(context.Context) (int64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.requests++
+	return 3, errors.New("one request could not be read")
+}
+
+func (p *fakePurger) requestCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.requests
 }
 
 func (p *fakePurger) PurgeSnapshotContent(ctx context.Context) (int64, error) {
@@ -612,6 +626,17 @@ func TestCollabPurgeLoop(t *testing.T) {
 		if len(log.lines("collab snapshot purge deleted content")) == 0 || len(log.lines(wiredPurgeFailed)) == 0 {
 			t.Error("count or failure not logged")
 		}
+		// The failure of the snapshot purge does not keep the request purge
+		// from running, and each speaks for itself.
+		if p.requestCount() < 3 {
+			t.Errorf("request purge ran %d times beside %d snapshot runs", p.requestCount(), after)
+		}
+		if got := log.lines("collab request purge deleted content"); len(got) == 0 || !strings.Contains(got[0], `"requests":3`) {
+			t.Errorf("request count not logged: %v", got)
+		}
+		if got := log.lines("collab request purge failed"); len(got) == 0 || !strings.Contains(got[0], "one request could not be read") {
+			t.Errorf("request failure not logged: %v", got)
+		}
 	})
 	t.Run("the first run does not wait for the interval", func(t *testing.T) {
 		p := &fakePurger{}
@@ -630,6 +655,9 @@ func TestCollabPurgeLoop(t *testing.T) {
 		if got := log.lines(wiredPurgeFailed); len(got) != 0 {
 			t.Errorf("shutdown logged as a failure: %v", got)
 		}
+		if p.requestCount() != 0 {
+			t.Errorf("a stopped loop went on to the request purge")
+		}
 	})
 }
 
@@ -642,7 +670,8 @@ func TestMainWiresConnectThroughTheOneSeam(t *testing.T) {
 	}
 	// Each builds or joins a part of the surface.
 	parts := map[string]bool{"configureConnect": true, "NewConnectStreamableHTTPHandler": true, "collabPagesOptions": true,
-		"connectWithPages": true, "collab.NewStore": true, "startCollabPurge": true, "EnableConnectSnapshots": true}
+		"connectWithPages": true, "collab.NewStore": true, "startCollabPurge": true, "EnableConnectSnapshots": true,
+		"EnableConnectInbox": true, "SetSnapshotGate": true, "EnableAskOperation": true, "collab.PublishedSnapshotGate": true}
 	inMain := map[string]int{}
 	for _, file := range files {
 		if strings.HasSuffix(file, "_test.go") {
@@ -668,7 +697,7 @@ func TestMainWiresConnectThroughTheOneSeam(t *testing.T) {
 			case *ast.KeyValueExpr:
 				if key, ok := x.Key.(*ast.Ident); ok && file == "main.go" {
 					switch key.Name {
-					case "Connect", "CollabStore", "CollabPages", "CollabSnapshots":
+					case "Connect", "CollabStore", "CollabPages", "CollabSnapshots", "CollabInbox":
 						t.Errorf("%s sets the router option %s beside the seam", file, key.Name)
 					}
 				}

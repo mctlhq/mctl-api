@@ -34,7 +34,10 @@ func TestCollabEnvFromLookup(t *testing.T) {
 	const pg = "postgres://h/db?sslmode=require"
 	for _, v := range []string{"", "TRUE", "1", "yes", "true "} {
 		got := collabEnvFromLookup(lookupMap(map[string]string{"COLLAB_ENABLED": v, "COLLAB_UI_ENABLED": v,
-			"COLLAB_SNAPSHOTS_ENABLED": v}))
+			"COLLAB_SNAPSHOTS_ENABLED": v, "COLLAB_INBOX_ENABLED": v}))
+		if got.Inbox {
+			t.Errorf("COLLAB_INBOX_ENABLED=%q enabled", v)
+		}
 		if got.Snapshots {
 			t.Errorf("COLLAB_SNAPSHOTS_ENABLED=%q enabled", v)
 		}
@@ -57,6 +60,12 @@ func TestCollabEnvFromLookup(t *testing.T) {
 	}
 	if !collabEnvFromLookup(lookupMap(map[string]string{"COLLAB_SNAPSHOTS_ENABLED": "true"})).Snapshots {
 		t.Fatal("COLLAB_SNAPSHOTS_ENABLED=true not enabled")
+	}
+	if e.Inbox {
+		t.Fatal("inbox enabled without COLLAB_INBOX_ENABLED")
+	}
+	if got := collabEnvFromLookup(lookupMap(map[string]string{"COLLAB_INBOX_ENABLED": "true"})); !got.Inbox || got.Snapshots {
+		t.Fatalf("COLLAB_INBOX_ENABLED=true: %+v", got)
 	}
 	e = collabEnvFromLookup(lookupMap(map[string]string{"COLLAB_DB_URL": pg, "AUDIT_DB_URL": "postgres://z/other?sslmode=require"}))
 	if e.DBURL != pg {
