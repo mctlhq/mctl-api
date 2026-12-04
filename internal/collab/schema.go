@@ -99,8 +99,10 @@ type featureDDL struct{ name, ddl string }
 // features are one transaction, except the inbox: it rests on the others and
 // nothing of them rests on it, so it is applied afterwards in a transaction of
 // its own, and its failure is returned as inbox, beside a store that serves
-// everything else. It gets half of what is left of the budget of ctx, so that a
-// step that hangs, on a lock of its table for one, does not take the whole of it.
+// everything else. Nothing builds such a store again, so the step is retried
+// while the budget lasts. It leaves a quarter of what is left of ctx, a second at
+// most, so that a step that hangs, on a lock of its table for one, does not take
+// the whole of it.
 func createSchema(ctx context.Context, pool *pgxpool.Pool, features []featureDDL) (inbox, err error) {
 	var core, optional []featureDDL
 	for _, f := range features {
@@ -118,11 +120,31 @@ func createSchema(ctx context.Context, pool *pgxpool.Pool, features []featureDDL
 	}
 	if end, ok := ctx.Deadline(); ok {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, time.Until(end)/2)
+		left := time.Until(end)
+		ctx, cancel = context.WithTimeout(ctx, left-min(left/4, time.Second))
 		defer cancel()
 	}
-	return ensureSchema(ctx, pool, optional...), nil
+	delay := inboxSchemaDelay
+	for attempt := 1; ; attempt++ {
+		err := ensureSchema(ctx, pool, optional...)
+		if err == nil || attempt == inboxSchemaAttempts {
+			return err, nil
+		}
+		select {
+		case <-ctx.Done():
+			return err, nil
+		case <-time.After(delay):
+		}
+		delay *= 2
+	}
 }
+
+// The retries of the inbox schema step: a lock wait is one long attempt, an
+// error that returns at once, a deadlock victim for one, is tried again.
+const (
+	inboxSchemaAttempts = 5
+	inboxSchemaDelay    = 200 * time.Millisecond
+)
 
 // ensureSchema creates the base tables and the tables of the selected features
 // in one transaction under a schema advisory lock so replicas starting

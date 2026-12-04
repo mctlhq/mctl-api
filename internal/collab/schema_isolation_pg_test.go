@@ -16,6 +16,7 @@ package collab
 
 import (
 	"context"
+	"maps"
 	"testing"
 	"time"
 )
@@ -49,5 +50,53 @@ func TestPGHangingInboxSchemaStepLeavesTheStore(t *testing.T) {
 	defer s.Close()
 	if s.InboxSchemaError() == nil || budget.Err() != nil {
 		t.Fatalf("inbox schema error %v, budget %v", s.InboxSchemaError(), budget.Err())
+	}
+}
+
+// A lock on the inbox table that is released within the budget costs nothing:
+// the step waits or is retried, and the inbox is there.
+func TestPGInboxSchemaStepOutlastsATransientFailure(t *testing.T) {
+	for name, c := range map[string]struct {
+		conn  map[string]string
+		after time.Duration
+	}{
+		// Past half of the budget, which the step once had.
+		"a long lock wait": {after: 3500 * time.Millisecond},
+		// Each attempt fails at once.
+		"errors that return": {conn: map[string]string{"lock_timeout": "100ms"}, after: 700 * time.Millisecond},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base := newEnv(t)
+			_, params := base.freshSchema()
+			e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}, owner: base.prn()}
+			e.now.Store(base.now.Load())
+			first := e.store(params, WithInbox())
+			ctx := context.Background()
+			tx, err := first.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(ctx) //nolint:errcheck
+			if _, err := tx.Exec(ctx, `LOCK TABLE collab_requests IN ACCESS EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			released := make(chan error, 1)
+			time.AfterFunc(c.after, func() { released <- tx.Rollback(ctx) })
+			all := maps.Clone(params)
+			maps.Copy(all, c.conn)
+			budget, cancel := context.WithTimeout(ctx, 6*time.Second)
+			defer cancel()
+			s, err := NewStore(budget, testConn(t, all), WithSnapshots(), WithInbox())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.InboxSchemaError(); err != nil {
+				t.Fatalf("inbox schema: %v", err)
+			}
+			if err := <-released; err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
