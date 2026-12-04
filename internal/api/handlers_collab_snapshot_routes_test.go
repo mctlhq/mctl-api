@@ -27,6 +27,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -745,6 +746,93 @@ func TestCollabSnapshotBodyLimits(t *testing.T) {
 		if e := h.lastAudit(); e.Operation != r.op || e.RefusalCode != "collab_content_too_large" {
 			t.Errorf("%s audit = %+v", name, e)
 		}
+	}
+}
+
+// A body is bounded in JSON values before any decoder builds from it: 2 MiB of
+// empty documents decoded into hundreds of MiB.
+func TestCollabSnapshotBodyValueLimit(t *testing.T) {
+	// The values of each body before the padding: containers and scalars.
+	for name, base := range map[string]int{"stage": 13, "search": 2} {
+		r := snapRouteNamed(name)
+		// withValues pads the body with an ignored array to n values.
+		withValues := func(n int) string {
+			zeros := n - base - 1 // the array is a value itself
+			return strings.Replace(r.body, `{`, `{"x":[0`+strings.Repeat(",0", zeros-1)+`],`, 1)
+		}
+		svc := newFakeSnapshots()
+		h, _ := newSnapshotHarness(t, svc)
+		if rec := h.do(collabA, r.method, r.path, withValues(10000)); rec.Code >= 300 || len(svc.called()) != 1 {
+			t.Errorf("%s at 10000 values = %d %s", name, rec.Code, rec.Body.String())
+		}
+		svc = newFakeSnapshots()
+		h, _ = newSnapshotHarness(t, svc)
+		rec := h.do(collabA, r.method, r.path, withValues(10001))
+		if rec.Code != 413 || collabCode(rec) != "collab_content_too_large" || len(svc.called()) != 0 {
+			t.Errorf("%s at 10001 values = %d %s calls %v", name, rec.Code, rec.Body.String(), svc.called())
+		}
+		if e := h.lastAudit(); e.Operation != r.op || e.Status != "denied" || e.RefusalCode != "collab_content_too_large" {
+			t.Errorf("%s audit = %+v", name, e)
+		}
+	}
+
+	r := snapRouteNamed("stage")
+	head := `{"audience":["a"],"idempotency_key":"k","documents":[{}`
+	body := head + strings.Repeat(",{}", (2<<20-len(head)-2)/3) + `]}`
+	svc := newFakeSnapshots()
+	h, _ := newSnapshotHarness(t, svc)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	rec := h.do(collabA, r.method, r.path, body)
+	runtime.ReadMemStats(&after)
+	if rec.Code != 413 || collabCode(rec) != "collab_content_too_large" || len(svc.called()) != 0 {
+		t.Fatalf("flat body = %d %s calls %v", rec.Code, rec.Body.String(), svc.called())
+	}
+	// Reading 2 MiB costs a few times its size; decoding it cost over 400 MiB.
+	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 64 {
+		t.Errorf("a refused flat body allocated %d MiB", got)
+	}
+}
+
+// encoding/json matches field names without case and takes the last, so a body
+// may spell a field only as its exact name.
+func TestCollabSnapshotFieldNameCase(t *testing.T) {
+	for name, bad := range map[string][]string{
+		"stage": {
+			`"retain_days":1,"Retain_Days":30`, `"Retain_Days":30`, `"AUDIENCE":["` + collabD + `"]`,
+			`"Documents":[]`, `"idempotency_Key":"other"`, "\"idempotency_\u212aey\":\"other\"",
+			`"\u0041udience":["a"]`,
+		},
+		"search": {`"Query":"other"`, `"snapshot_ID":"x"`, "\"\u017fnapshot_id\":\"x\""},
+	} {
+		r := snapRouteNamed(name)
+		for _, field := range bad {
+			// After the exact fields, where the variant would win.
+			body := strings.TrimSuffix(r.body, `}`) + `,` + field + `}`
+			svc := newFakeSnapshots()
+			h, _ := newSnapshotHarness(t, svc)
+			rec := h.do(collabA, r.method, r.path, body)
+			if rec.Code != 400 || collabCode(rec) != "collab_invalid" || len(svc.called()) != 0 {
+				t.Errorf("%s %s = %d %s calls %v", name, field, rec.Code, rec.Body.String(), svc.called())
+			}
+		}
+	}
+	r := snapRouteNamed("stage")
+	for _, field := range []string{"Path", "SECTION", "Revision", "kinD", "Classification", "Content", "\u017fection"} {
+		body := strings.Replace(r.body, `"documents":[{`, `"documents":[{"path":"p","kind":"original"},{"`+field+`":"x",`, 1)
+		svc := newFakeSnapshots()
+		h, _ := newSnapshotHarness(t, svc)
+		rec := h.do(collabA, r.method, r.path, body)
+		if rec.Code != 400 || collabCode(rec) != "collab_invalid" || len(svc.called()) != 0 {
+			t.Errorf("document %s = %d %s calls %v", field, rec.Code, rec.Body.String(), svc.called())
+		}
+	}
+	// A key that is no field in any case is still ignored, at both levels.
+	body := strings.Replace(r.body, `"documents":[{`, `"Extra":{"Content":1},"documents":[{"Note":1,`, 1)
+	svc := newFakeSnapshots()
+	h, _ := newSnapshotHarness(t, svc)
+	if rec := h.do(collabA, r.method, r.path, body); rec.Code != 201 || len(svc.called()) != 1 {
+		t.Errorf("unknown keys = %d %s", rec.Code, rec.Body.String())
 	}
 }
 

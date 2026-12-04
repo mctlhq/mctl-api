@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -43,9 +44,90 @@ import (
 
 const (
 	collabSnapshotStageBodyLimit = 2 << 20
-	collabSnapshotTooLarge       = "collab_content_too_large"
-	collabSnapshotDecidePath     = "/collab/publications/"
+	// A body is bounded in JSON values too, as on Connect /mcp: a body of
+	// very many tiny elements decodes into hundreds of times its size. A
+	// valid stage has a few hundred values.
+	collabSnapshotMaxValues  = connectMCPMaxValues
+	collabSnapshotTooLarge   = "collab_content_too_large"
+	collabSnapshotDecidePath = "/collab/publications/"
 )
+
+// Request bodies. Their json tags are the only spellings of a field that
+// decodeStrict lets through.
+type collabSnapshotDocumentBody struct {
+	Path           string `json:"path"`
+	Section        string `json:"section"`
+	Revision       string `json:"revision"`
+	Kind           string `json:"kind"`
+	Classification string `json:"classification"`
+	Content        string `json:"content"`
+}
+
+type collabSnapshotStageBody struct {
+	Audience       []string                     `json:"audience"`
+	Documents      []collabSnapshotDocumentBody `json:"documents"`
+	RetainDays     *int                         `json:"retain_days"`
+	IdempotencyKey string                       `json:"idempotency_key"`
+}
+
+type collabSnapshotSearchBody struct {
+	Query      string `json:"query"`
+	SnapshotID string `json:"snapshot_id"`
+}
+
+type collabSnapshotRequest interface {
+	// exactKeys reports whether no key of raw differs from a field name only
+	// in case. raw has already been decoded into the body.
+	exactKeys(raw []byte) bool
+}
+
+// snapshotSkipped drops the value of a key, so that reading the keys of a body
+// copies none of its content.
+type snapshotSkipped struct{}
+
+func (*snapshotSkipped) UnmarshalJSON([]byte) error { return nil }
+
+type snapshotKeys map[string]snapshotSkipped
+
+// foldsOnly reports whether a key of keys is not a field name of body but is
+// one to encoding/json, which matches names without case.
+func foldsOnly(keys snapshotKeys, body any) bool {
+	t := reflect.TypeOf(body)
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		for key := range keys {
+			if key != name && strings.EqualFold(key, name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (collabSnapshotStageBody) exactKeys(raw []byte) bool {
+	var top snapshotKeys
+	if json.Unmarshal(raw, &top) != nil || foldsOnly(top, collabSnapshotStageBody{}) {
+		return false
+	}
+	// Only the exact "documents" key can be present here.
+	var nested struct {
+		Documents []snapshotKeys `json:"documents"`
+	}
+	if json.Unmarshal(raw, &nested) != nil {
+		return false
+	}
+	for _, d := range nested.Documents {
+		if foldsOnly(d, collabSnapshotDocumentBody{}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (collabSnapshotSearchBody) exactKeys(raw []byte) bool {
+	var top snapshotKeys
+	return json.Unmarshal(raw, &top) == nil && !foldsOnly(top, collabSnapshotSearchBody{})
+}
 
 // Shapes of the ids a request names. An id of any other shape is still passed
 // to the service, which answers it as unknown, but it is never written to the
@@ -243,11 +325,12 @@ type collabSnapshotUnshareView struct {
 
 // helpers
 
-// decodeStrict reads a body of at most limit bytes into dst. The raw bytes are
-// checked before any decoder sees them: encoding/json silently replaces invalid
-// UTF-8 and lone surrogates with U+FFFD, and takes the last of two equal keys.
-// It answers and audits a refusal itself.
-func (s *collabSnapshotAPI) decodeStrict(w http.ResponseWriter, r *http.Request, user *auth.User, op string, limit int64, dst any, f collabAuditFields) bool {
+// decodeStrict reads a body of at most limit bytes and collabSnapshotMaxValues
+// JSON values into dst. The raw bytes are checked before any decoder sees them:
+// encoding/json silently replaces invalid UTF-8 and lone surrogates with U+FFFD,
+// takes the last of two equal keys and matches field names without case. It
+// answers and audits a refusal itself.
+func (s *collabSnapshotAPI) decodeStrict(w http.ResponseWriter, r *http.Request, user *auth.User, op string, limit int64, dst collabSnapshotRequest, f collabAuditFields) bool {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
 	if errors.As(err, &tooLarge) {
@@ -261,13 +344,25 @@ func (s *collabSnapshotAPI) decodeStrict(w http.ResponseWriter, r *http.Request,
 		return false
 	}
 	// The jcs errors are fixed reasons and carry none of the input.
-	if err := jcs.Validate(raw, 0); err != nil {
+	err = jcs.Validate(raw, collabSnapshotMaxValues)
+	if errors.Is(err, jcs.ErrTooManyValues) {
+		s.h.collabRefuse(w, r, user, op, http.StatusRequestEntityTooLarge, collabSnapshotTooLarge,
+			"the request body has more than "+strconv.Itoa(collabSnapshotMaxValues)+" JSON values", f)
+		return false
+	}
+	if err != nil {
 		s.invalid(w, r, user, op, "the request body is not strict JSON: "+err.Error(), f)
 		return false
 	}
 	// The decoder's own error can quote the input, so it is not repeated.
 	if json.Unmarshal(raw, dst) != nil {
 		s.invalid(w, r, user, op, "the request body does not have the expected shape", f)
+		return false
+	}
+	// Otherwise "Retain_Days" would override "retain_days" for this server
+	// and for no reader of the exact names.
+	if !dst.exactKeys(raw) {
+		s.invalid(w, r, user, op, "the request body spells a field name in another case", f)
 		return false
 	}
 	return true
@@ -339,19 +434,7 @@ func (s *collabSnapshotAPI) stageSnapshot(w http.ResponseWriter, r *http.Request
 	}
 	id := chi.URLParam(r, "id")
 	f := collabAuditFields{ProjectID: snapshotShapedID(snapshotProjectShape, id)}
-	var body struct {
-		Audience  []string `json:"audience"`
-		Documents []struct {
-			Path           string `json:"path"`
-			Section        string `json:"section"`
-			Revision       string `json:"revision"`
-			Kind           string `json:"kind"`
-			Classification string `json:"classification"`
-			Content        string `json:"content"`
-		} `json:"documents"`
-		RetainDays     *int   `json:"retain_days"`
-		IdempotencyKey string `json:"idempotency_key"`
-	}
+	var body collabSnapshotStageBody
 	if !s.decodeStrict(w, r, user, op, collabSnapshotStageBodyLimit, &body, f) {
 		return
 	}
@@ -470,10 +553,7 @@ func (s *collabSnapshotAPI) searchSnapshot(w http.ResponseWriter, r *http.Reques
 	}
 	id := chi.URLParam(r, "id")
 	f := collabAuditFields{ProjectID: snapshotShapedID(snapshotProjectShape, id)}
-	var body struct {
-		Query      string `json:"query"`
-		SnapshotID string `json:"snapshot_id"`
-	}
+	var body collabSnapshotSearchBody
 	if !s.decodeStrict(w, r, user, op, collabBodyLimit, &body, f) {
 		return
 	}

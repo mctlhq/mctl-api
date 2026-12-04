@@ -1043,7 +1043,7 @@ components:
       required: [path, kind, classification, content]
     CollabSnapshotStageRequest:
       type: object
-      description: The acting principal and the owner are never read from the body.
+      description: The acting principal and the owner are never read from the body. A field name spelled in another case is refused (400 collab_invalid).
       properties:
         audience: {type: array, minItems: 1, maxItems: 10, items: {type: string}, description: Principals of active members}
         documents: {type: array, minItems: 1, maxItems: 20, items: {$ref: '#/components/schemas/CollabSnapshotSourceInput'}}
@@ -1052,6 +1052,7 @@ components:
       required: [audience, documents, idempotency_key]
     CollabSnapshotSearchRequest:
       type: object
+      description: A field name spelled in another case is refused (400 collab_invalid).
       properties:
         query: {type: string, description: 3 to 200 bytes}
         snapshot_id: {type: string, description: Empty or absent means the current snapshot}
@@ -8170,7 +8171,7 @@ paths:
         '403': {description: 'collab_audience_refused or collab_caller_refused, collab_not_owner or collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '404': {description: 'collab_project_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '409': {description: 'collab_project_archived, collab_not_member, collab_state_conflict, collab_idempotency_conflict or collab_limit_snapshots', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '413': {description: 'collab_content_too_large (a body over 2 MiB or a document or snapshot over its size)', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '413': {description: 'collab_content_too_large (a body over 2 MiB or of more than 10000 JSON values, or a document or snapshot over its size)', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '422': {description: 'collab_unsafe_path or collab_prohibited_content; the message names a document index and a rule only', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable, collab_store_unavailable or collab_busy', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
@@ -8232,7 +8233,7 @@ paths:
         '403': {description: 'collab_audience_refused or collab_caller_refused or collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '404': {description: 'collab_project_not_found or collab_snapshot_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '409': {description: 'collab_snapshot_superseded, collab_project_archived or collab_digest_mismatch', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '413': {description: 'collab_content_too_large (a body over 64 KiB)', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '413': {description: 'collab_content_too_large (a body over 64 KiB or of more than 10000 JSON values)', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_role_unavailable, collab_store_unavailable, collab_busy or collab_snapshot_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
   /api/v1/collab/projects/{id}/snapshots/{snapshot_id}/sources/{source_id}:
