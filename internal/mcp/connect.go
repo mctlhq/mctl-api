@@ -22,11 +22,46 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
+)
+
+// ConnectCallTimeout is the longest one Connect loopback call may take. It
+// stays below the Connect request timeout and the server WriteTimeout. The
+// WriteTimeout also covers what happened before the call, so a call ends
+// earlier when the request's answer-by time (WithConnectAnswerBy) comes first.
+// Either way a slow call ends with an answer that says the outcome is unknown
+// instead of a dropped connection.
+const ConnectCallTimeout = 20 * time.Second
+
+type connectAnswerByKey struct{}
+
+// WithConnectAnswerBy records the time by which the Connect loopback calls made
+// for a request must have ended, so that its answer can still be written.
+func WithConnectAnswerBy(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, connectAnswerByKey{}, t)
+}
+
+// ConnectAnswerBy is the time recorded by WithConnectAnswerBy.
+func ConnectAnswerBy(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(connectAnswerByKey{}).(time.Time)
+	return t, ok
+}
+
+// connectResponseLimit is the largest loopback response a Connect tool relays.
+const connectResponseLimit = 4 << 20
+
+var (
+	// errConnectTimeout is not a refusal: the API may or may not have applied
+	// the request.
+	errConnectTimeout = errors.New("collab_transport_timeout: no complete answer from the collaboration API in time; " +
+		"the outcome is unknown, so read the current state before retrying")
+	// errConnectTooLarge replaces a response that would otherwise be cut off.
+	errConnectTooLarge = errors.New("collab_response_too_large: the collaboration API response exceeds 4 MiB and was not returned")
 )
 
 // errConnectAudience is the refusal of a Connect-registry call whose caller
@@ -45,10 +80,42 @@ func connectAudienceMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFu
 	}
 }
 
+// EnableConnectSnapshots adds the published-snapshot tools (mctl-api#1231) to
+// the Connect registry. It is wiring: calling it after a Connect registry was
+// built panics, as that registry would silently lack the tools.
+func (s *Server) EnableConnectSnapshots() {
+	s.enableConnect("EnableConnectSnapshots", &s.connectSnapshots)
+}
+
+// EnableConnectInbox adds the question-inbox tools (mctl-api#1232) to the
+// Connect registry, with the same rule as EnableConnectSnapshots.
+func (s *Server) EnableConnectInbox() {
+	s.enableConnect("EnableConnectInbox", &s.connectInbox)
+}
+
+func (s *Server) enableConnect(name string, feature *bool) {
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	if s.connectBuilt {
+		panic("mcp: " + name + " called after the Connect registry was built") // wiring error
+	}
+	*feature = true
+}
+
+// sealConnectFeatures reads the switches and closes them for good.
+func (s *Server) sealConnectFeatures() (snapshots, inbox bool) {
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	s.connectBuilt = true
+	return s.connectSnapshots, s.connectInbox
+}
+
 // NewConnectMCPServer creates the isolated Agent Connect registry
-// (mctl-api#1236). It registers the eleven collaboration tools and never a
-// tool of the main registry; it does not replace the main registry's server handle.
+// (mctl-api#1236). It registers the eleven collaboration tools, plus those of
+// each enabled feature, and never a tool of the main registry; it does not
+// replace the main registry's server handle.
 func (s *Server) NewConnectMCPServer() *server.MCPServer {
+	snapshots, inbox := s.sealConnectFeatures()
 	srv := server.NewMCPServer(
 		"mctl-connect",
 		"0.1.0",
@@ -59,6 +126,12 @@ func (s *Server) NewConnectMCPServer() *server.MCPServer {
 		server.WithToolHandlerMiddleware(recoverToolPanic),
 	)
 	srv.AddTools(s.collabTools()...)
+	if snapshots {
+		srv.AddTools(s.collabSnapshotTools()...)
+	}
+	if inbox {
+		srv.AddTools(s.collabInboxTools()...)
+	}
 	if s.connectExtraTools != nil {
 		srv.AddTools(s.connectExtraTools()...)
 	}
@@ -101,11 +174,20 @@ func (s *Server) connectHTTPClient() *http.Client {
 // with Host set to the Connect host so the Connect router answers. The target
 // is the fixed loopback apiURL; no public DNS is resolved. The bearer is the
 // caller's own token and nothing else: there is no fallback to apiToken.
+//
+// The call has its own deadline, and a response over the limit is an error:
+// neither is ever reported as a shorter answer or as a refusal.
 func (s *Server) connectCall(ctx context.Context, method, path string, body any) ([]byte, error) {
 	tok := auth.TokenFromContext(ctx)
 	if tok == "" {
 		return nil, errConnectNoToken
 	}
+	deadline := time.Now().Add(s.connectTimeout)
+	if by, ok := ConnectAnswerBy(ctx); ok && by.Before(deadline) {
+		deadline = by
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -126,12 +208,16 @@ func (s *Server) connectCall(ctx context.Context, method, path string, body any)
 	}
 	resp, err := s.connectHTTPClient().Do(req)
 	if err != nil {
-		return nil, errors.New("request failed")
+		return nil, connectTransportError(ctx, "request failed")
 	}
 	defer resp.Body.Close() //nolint:errcheck
-	out, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	// One byte past the limit tells a response that fits from one that was cut.
+	out, err := io.ReadAll(io.LimitReader(resp.Body, connectResponseLimit+1))
 	if err != nil {
-		return nil, errors.New("reading response failed")
+		return nil, connectTransportError(ctx, "reading response failed")
+	}
+	if len(out) > connectResponseLimit {
+		return nil, errConnectTooLarge
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		var apiErr struct {
@@ -148,6 +234,15 @@ func (s *Server) connectCall(ctx context.Context, method, path string, body any)
 		return nil, fmt.Errorf("http_%d: %s", resp.StatusCode, snippet)
 	}
 	return out, nil
+}
+
+// connectTransportError names a failed exchange: past the deadline it is
+// errConnectTimeout, anything else keeps its fixed message.
+func connectTransportError(ctx context.Context, msg string) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errConnectTimeout
+	}
+	return errors.New(msg)
 }
 
 // connectRequest is connectCall without a body.

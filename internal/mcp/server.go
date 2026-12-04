@@ -50,7 +50,15 @@ type Server struct {
 	// registers besides its production set (none in M1b). Never set in
 	// production.
 	connectExtraTools func() []server.ServerTool
-	mcpServer         *server.MCPServer
+	// connectTimeout is the deadline of one Connect loopback call.
+	connectTimeout time.Duration
+	// The Connect feature switches. connectBuilt records that a Connect
+	// registry was built, after which they can no longer change.
+	connectMu        sync.Mutex
+	connectBuilt     bool
+	connectSnapshots bool
+	connectInbox     bool
+	mcpServer        *server.MCPServer
 
 	// ownerChecker answers the tools/list filter for owner-only tools. Unset
 	// (stdio) means no filtering; see ownerOnlyToolFilter.
@@ -91,9 +99,10 @@ type Server struct {
 func NewServer(apiURL, apiToken string) *Server {
 	trimmed := strings.TrimRight(apiURL, "/")
 	return &Server{
-		apiURL:    trimmed,
-		publicURL: trimmed,
-		apiToken:  apiToken,
+		apiURL:         trimmed,
+		publicURL:      trimmed,
+		apiToken:       apiToken,
+		connectTimeout: ConnectCallTimeout,
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: tracingTransport{base: http.DefaultTransport},

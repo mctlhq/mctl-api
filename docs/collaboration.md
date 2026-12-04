@@ -128,6 +128,40 @@ The tools are the single source `collabToolRoutes` in `internal/mcp/collab.go`.
 No tool confirms an invitation or activates a grant; those happen only on the decide
 pages after a fresh interactive sign-in.
 
+## Connect transport limits
+
+A `POST /mcp` body on the Connect host is read and checked before mcp-go decodes
+it (`connectMCPRawInput` in `internal/api/connect_host.go`):
+
+- more than 2 MiB, or more than 10000 JSON values (containers included, object
+  keys not): HTTP 413 `collab_content_too_large`;
+- not strict JSON (invalid UTF-8, a lone surrogate escape, a duplicate key, a BOM,
+  trailing bytes, nesting deeper than 32), or not readable in full: HTTP 400
+  `collab_invalid`;
+- more than 128 KiB while two other such bodies are being worked on in the same
+  process: HTTP 503 `collab_busy` with `Retry-After`. Nothing was applied.
+
+The check is `jcs.Validate`, which refuses what `jcs.Canonicalize` refuses
+without building the canonical form. A body is held and decoded several times on
+its way to the REST route, so the value limit and the two slots, not the 2 MiB
+limit alone, bound what these requests cost in memory. A slot is held from the
+first 128 KiB until the answer; a slow upload keeps it for at most the server's
+`ReadTimeout` plus the time to answer.
+
+An accepted body is passed on byte for byte. Each tool's loopback call
+(`connectCall`) has its own bounds, reported as tool errors:
+
+- `collab_transport_timeout`: no complete answer within 20 seconds, or by 27
+  seconds after the request reached the Connect host if that comes first (the
+  server's 30 second `WriteTimeout` also covers authentication and the upload).
+  This is not a refusal. The outcome is unknown: read the current state before retrying.
+- `collab_response_too_large`: the answer exceeds 4 MiB. It is not relayed, so a
+  cut answer is never presented as a shorter one. The request itself may have been
+  applied.
+- `collab_decide_url_untrusted`: the answer carries a `decide_url` other than the
+  tool's own decide page, lacks the one it must carry, or cannot be read for one.
+  Only the tools with a decide page may relay a `decide_url`.
+
 ## Connecting a client
 
 These are the intended commands for a later, separately approved pilot; they were

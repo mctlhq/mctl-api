@@ -50,6 +50,7 @@ const (
 	collabCodeWrongRecip    = "collab_wrong_recipient"
 	collabCodeInvalid       = "collab_invalid"
 	collabCodeRateLimited   = "collab_rate_limited"
+	collabCodeBusy          = "collab_busy"
 	collabCodeRoleForbidden = "tenant_role_forbidden"
 )
 
@@ -236,7 +237,7 @@ func collabErrorCode(err error, res collabResource, signerCode string) (int, str
 	case errors.Is(err, collab.ErrAccessDenied):
 		return http.StatusForbidden, "collab_access_denied"
 	case errors.Is(err, collab.ErrBusy):
-		return http.StatusServiceUnavailable, "collab_busy"
+		return http.StatusServiceUnavailable, collabCodeBusy
 	case errors.Is(err, collab.ErrSnapshotNotFound):
 		return http.StatusNotFound, "collab_snapshot_not_found"
 	case errors.Is(err, collab.ErrSnapshotSuperseded):
@@ -309,6 +310,13 @@ func (h *Handlers) collabRoutes(store CollabStore) http.Handler {
 		r.Delete("/grants/{id}", a.revokeGrant)
 		r.Get("/projects/{id}/access", a.access)
 		r.Get("/identity", a.identity)
+		// A feature without its service registers no route.
+		if svc := h.opts.CollabSnapshots; svc != nil {
+			a.mountSnapshots(r, svc)
+		}
+		if svc := h.opts.CollabInbox; svc != nil {
+			a.mountInbox(r, svc)
+		}
 	})
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})

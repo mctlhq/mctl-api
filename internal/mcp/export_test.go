@@ -16,6 +16,7 @@ package mcp
 
 import (
 	"context"
+	"time"
 
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -34,6 +35,12 @@ func (s *Server) ConnectRequest(ctx context.Context, method, path string) ([]byt
 func (s *Server) ConnectCall(ctx context.Context, method, path string, body any) ([]byte, error) {
 	return s.connectCall(ctx, method, path, body)
 }
+
+// SetConnectTimeout shortens the Connect loopback deadline.
+func (s *Server) SetConnectTimeout(d time.Duration) { s.connectTimeout = d }
+
+// ConnectTimeout is the deadline the Server's Connect loopback calls run under.
+func (s *Server) ConnectTimeout() time.Duration { return s.connectTimeout }
 
 // CollabRequestNote exposes the fixed must-open reminder to the external tests.
 const CollabRequestNote = collabRequestNote

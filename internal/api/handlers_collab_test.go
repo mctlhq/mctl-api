@@ -796,10 +796,19 @@ func TestCollabPerUserRateLimit(t *testing.T) {
 	}
 }
 
-// collabRouteList lists "METHOD path" of collabRoutes.
+// collabBaseRouteCount is the number of routes with every feature off.
+const collabBaseRouteCount = 14
+
+// collabRouteList lists "METHOD path" of collabRoutes with every feature
+// mounted over a fake service.
 func collabRouteList(t *testing.T, st CollabStore) []string {
 	t.Helper()
-	h := &Handlers{opts: Options{}}
+	return collabRouteListWith(t, st, Options{CollabSnapshots: &fakeCollabSnapshots{}, CollabInbox: &fakeCollabInbox{}})
+}
+
+func collabRouteListWith(t *testing.T, st CollabStore, opts Options) []string {
+	t.Helper()
+	h := &Handlers{opts: opts}
 	var out []string
 	err := chi.Walk(h.collabRoutes(st).(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		out = append(out, strings.ToLower(method)+" "+strings.TrimSuffix(route, "/"))
@@ -830,8 +839,8 @@ func TestCollabOpenAPIParity(t *testing.T) {
 	for _, r := range collabRouteList(t, &fakeCollab{}) {
 		routes[r] = true
 	}
-	if len(routes) != 14 {
-		t.Errorf("routes = %d, want 14: %v", len(routes), routes)
+	if want := collabBaseRouteCount + collabSnapshotRouteCount + collabInboxRouteCount; len(routes) != want {
+		t.Errorf("routes = %d, want %d: %v", len(routes), want, routes)
 	}
 	for r := range routes {
 		if !spec[r] {
@@ -842,5 +851,12 @@ func TestCollabOpenAPIParity(t *testing.T) {
 		if !routes[s] {
 			t.Errorf("OpenAPI %s has no route", s)
 		}
+	}
+}
+
+// With no feature service the collaboration router is the M1 surface.
+func TestCollabRoutesWithFeaturesOff(t *testing.T) {
+	if got := collabRouteListWith(t, &fakeCollab{}, Options{}); len(got) != 14 {
+		t.Fatalf("routes with features off = %d, want 14: %v", len(got), got)
 	}
 }
