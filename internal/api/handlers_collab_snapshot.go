@@ -503,16 +503,35 @@ func (s *collabSnapshotAPI) listSnapshots(w http.ResponseWriter, r *http.Request
 	}
 	v := collabSnapshotListView{Snapshots: make([]collabSnapshotItemView, 0, len(list.Items)),
 		Truncated: list.Truncated, ContentIsUntrustedData: true}
-	ids := make([]string, 0, len(list.Items))
 	for i := range list.Items {
 		it := &list.Items[i]
-		ids = append(ids, it.Snapshot.ID)
 		v.Snapshots = append(v.Snapshots, collabSnapshotItemView{snapshotRecordView(it.Snapshot), snapshotEvidenceView(it.Evidence)})
 	}
-	extra := snapshotExtra("items", strconv.Itoa(len(ids)), "truncated", strconv.FormatBool(list.Truncated))
-	snapshotAuditIDs(extra, "snapshot_id", ids)
-	s.h.auditCollab(r, user, op, "succeeded", collabAuditFields{Extra: extra})
+	s.auditList(r, user, op, list)
 	writeJSON(w, http.StatusOK, v)
+}
+
+// auditList writes one row for every owner whose snapshots a list released,
+// naming that owner and their snapshots only: the owner reads it, and learns
+// nothing of another owner. An empty list writes one row that names no owner.
+func (s *collabSnapshotAPI) auditList(r *http.Request, user *auth.User, op string, list collab.SnapshotList) {
+	var owners []string
+	ids := map[string][]string{}
+	for i := range list.Items {
+		snap := &list.Items[i].Snapshot
+		if _, seen := ids[snap.OwnerPrincipal]; !seen {
+			owners = append(owners, snap.OwnerPrincipal)
+		}
+		ids[snap.OwnerPrincipal] = append(ids[snap.OwnerPrincipal], snap.ID)
+	}
+	if len(owners) == 0 {
+		owners = []string{""}
+	}
+	for _, owner := range owners {
+		extra := snapshotExtra("items", strconv.Itoa(len(ids[owner])), "truncated", strconv.FormatBool(list.Truncated))
+		snapshotAuditIDs(extra, "snapshot_id", ids[owner])
+		s.h.auditCollab(r, user, op, "succeeded", collabAuditFields{OwnerPrincipal: owner, Extra: extra})
+	}
 }
 
 func (s *collabSnapshotAPI) getSnapshot(w http.ResponseWriter, r *http.Request) {

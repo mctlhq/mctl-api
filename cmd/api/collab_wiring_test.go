@@ -464,8 +464,14 @@ func TestCollabBootSnapshotsNotMountable(t *testing.T) {
 				if status, body := wiredDo(t, ts, auth.ConnectHost, http.MethodGet, wiredPublicationPage, ""); status != http.StatusNotFound {
 					t.Errorf("publication page = %d %s, want 404", status, body)
 				}
-			} else if status, body := wiredDo(t, ts, auth.ConnectHost, http.MethodGet, wiredPublicationPage, ""); status != http.StatusServiceUnavailable {
-				t.Errorf("publication page = %d %s, want 503", status, body)
+			} else {
+				// A host that is not ready serves nothing, M1 included.
+				for _, path := range []string{wiredPublicationPage, "/api/v1/collab/projects", "/mcp"} {
+					status, body := wiredDo(t, ts, auth.ConnectHost, http.MethodGet, path, "")
+					if status != http.StatusServiceUnavailable || !strings.Contains(body, "connect_unavailable") {
+						t.Errorf("%s = %d %s, want 503 connect_unavailable", path, status, body)
+					}
+				}
 			}
 			wantNames(t, "tables", db.tables(t), wiredBaseTables, wiredSnapshotTables)
 			if got := log.lines(wiredNotMounted); len(got) != 1 || !strings.Contains(got[0], c.reason) {

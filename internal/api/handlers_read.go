@@ -371,7 +371,11 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 	// Operator-initiated runs from the audit log. Don't cap here —
 	// merge with cron-driven runs first, then sort+truncate so the
 	// response shows the actual most-recent activity.
-	entries := h.opts.AuditLog.List(50)
+	// No collaboration row is a run, so none takes a place among the 50.
+	entries, ok := h.auditFeed(w, r, audit.CollabReader{})
+	if !ok {
+		return
+	}
 	items := []map[string]interface{}{}
 	for i := range entries {
 		e := &entries[i]
@@ -476,7 +480,12 @@ func (h *Handlers) ListWorkflows(w http.ResponseWriter, r *http.Request) {
 	teamFilter := r.URL.Query().Get("team")
 
 	// Get workflows from audit log, filtered by team access.
-	entries := h.opts.AuditLog.List(50)
+	// No collaboration row starts a workflow, so none takes a place among
+	// the 50.
+	entries, ok := h.auditFeed(w, r, audit.CollabReader{})
+	if !ok {
+		return
+	}
 	var items []map[string]interface{}
 	for i := range entries {
 		e := &entries[i]
@@ -1012,15 +1021,15 @@ func (h *Handlers) ListAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries := h.opts.AuditLog.List(50)
+	entries, ok := h.auditFeed(w, r, collabAuditReader(user))
+	if !ok {
+		return
+	}
 	var items []interface{}
 	for i := range entries {
 		team := auditEntryTenant(&entries[i])
 		if !user.IsAdmin() && (entries[i].ParametersUnreadable || (team != "" && !user.HasTenantAccess(team))) {
 			// An unreadable row's empty team is "unknown", not "platform".
-			continue
-		}
-		if collabAuditHidden(user, &entries[i]) {
 			continue
 		}
 		// Redact at read-time so historical entries persisted before the
@@ -1056,6 +1065,18 @@ func (h *Handlers) GetOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, op)
+}
+
+// auditFeed reads the newest 50 audit rows a reader with collab may be served.
+// It answers a failed read itself: that is not an empty feed.
+func (h *Handlers) auditFeed(w http.ResponseWriter, r *http.Request, collab audit.CollabReader) ([]audit.Entry, bool) {
+	entries, err := h.opts.AuditLog.ListFeed(r.Context(), 50, collab)
+	if err != nil {
+		slog.Error("audit feed read failed", "error", err)
+		writeError(w, http.StatusServiceUnavailable, "audit log unavailable")
+		return nil, false
+	}
+	return entries, true
 }
 
 // auditEntryTenant extracts the tenant/team from an audit entry's parameters.

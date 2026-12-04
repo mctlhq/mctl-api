@@ -21,7 +21,6 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -167,28 +166,14 @@ func (h *Handlers) auditCollab(r *http.Request, user *auth.User, op, status stri
 }
 
 // collabAuditPrefix starts the operation of every collaboration audit row.
-const collabAuditPrefix = "collab."
+const collabAuditPrefix = audit.CollabOperationPrefix
 
-// collabAuditHidden reports whether e is a collaboration row that u may not
-// read. Such a row names no tenant, so the tenant rule alone would take it for
-// a platform row and show every user who read whose data. Only a platform admin
-// and the principals the row names see it.
-func collabAuditHidden(u *auth.User, e *audit.Entry) bool {
-	if !strings.HasPrefix(e.Operation, collabAuditPrefix) || u.IsAdmin() {
-		return false
-	}
-	// A reader without a principal is named by no row, not by a row that
-	// lacks one of these parameters.
-	prn := u.PrincipalID()
-	if prn == "" {
-		return true
-	}
-	for _, key := range []string{"caller_principal", "owner_principal", "recipient_principal"} {
-		if e.Parameters[key] == prn {
-			return false
-		}
-	}
-	return true
+// collabAuditReader is what u may see of the collaboration audit rows. Such a
+// row names no tenant, so the tenant rule alone would take it for a platform
+// row and show every user who read whose data. Only a platform admin and the
+// principals the row names see it.
+func collabAuditReader(u *auth.User) audit.CollabReader {
+	return audit.CollabReader{All: u.IsAdmin(), Principal: u.PrincipalID()}
 }
 
 // collabCaller runs decideCollabCaller on the verified user and answers and

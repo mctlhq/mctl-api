@@ -117,10 +117,19 @@ handler, whose tool list is fixed when it is built.
 
 Published snapshots are mounted only if `COLLAB_SNAPSHOTS_ENABLED` is exactly
 `true`, Connect is ready and the decide pages are configured. Mounted, the Connect
-host serves 17 tools, 20 REST routes and the publication page. Otherwise it serves
-the surface without them (11 tools, 14 routes), and with the flag on one log line
-says why (`collab snapshots not mounted`). The two snapshot tables are created
-whenever the store is built with the flag on, mounted or not.
+host serves 17 tools, 20 REST routes and the publication page. Not mounted while
+Connect is ready (the flag off, or no decide pages), it serves the surface without
+them (11 tools, 14 routes). While Connect is not ready it serves none of this: the
+host answers 503 `connect_unavailable`, whatever the snapshot flag says. With the
+flag on and snapshots not mounted, one log line says why
+(`collab snapshots not mounted`). The two snapshot tables are created whenever the
+store is built with the flag on, mounted or not.
+
+A successful list writes one audit row for every owner whose snapshots it
+released, naming that owner and only their snapshot ids; an empty list writes one
+row that names no owner. Collaboration rows a reader may not see take no place in
+the newest 50 rows of `GET /api/v1/audit`, and none takes one in the workflow and
+agent-run lists. All three answer 503 if the audit log cannot be read.
 
 Whenever the collaboration store was built, whatever the other flags and
 readiness say, a purge runs at start and then hourly. It deletes the documents of

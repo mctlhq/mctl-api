@@ -406,7 +406,7 @@ func TestCollabSnapshotList(t *testing.T) {
 	if !slices.Equal(svc.args, []string{collabB}) || len(st.calls) != 0 {
 		t.Errorf("args %v store %v", svc.args, st.calls)
 	}
-	wantAudit(t, h, "collab.snapshot.list", collabB, map[string]string{"items": "1", "truncated": "true", "snapshot_id_1": snapID})
+	wantAudit(t, h, "collab.snapshot.list", collabB, map[string]string{"owner_principal": collabA, "items": "1", "truncated": "true", "snapshot_id_1": snapID})
 
 	// The owner's own item carries the owner facts and the owner path no grant.
 	owned := snapFixture()

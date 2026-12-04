@@ -17,6 +17,7 @@ package audit
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -91,6 +92,37 @@ const UserOAuthRegistration = "oauth-dcr"
 // OperationAgentScopeDenied is the operation of a scope refusal row.
 const OperationAgentScopeDenied = "agent_scope.denied"
 
+// CollabOperationPrefix starts the operation of every collaboration row.
+const CollabOperationPrefix = "collab."
+
+// CollabReader says which collaboration rows a reader of a feed may see: all of
+// them, or those that name Principal as caller, owner or recipient. The zero
+// value sees none.
+type CollabReader struct {
+	All       bool
+	Principal string
+}
+
+// Sees reports whether the reader may see e. A row of another surface is not
+// its business and is always seen.
+func (c CollabReader) Sees(e *Entry) bool {
+	if !strings.HasPrefix(e.Operation, CollabOperationPrefix) || c.All {
+		return true
+	}
+	// A reader without a principal is named by no row, not by a row that
+	// lacks one of these parameters.
+	if c.Principal == "" {
+		return false
+	}
+	// The SQL of PostgresLogger.ListFeed names the same parameters.
+	for _, key := range []string{"caller_principal", "owner_principal", "recipient_principal"} {
+		if e.Parameters[key] == c.Principal {
+			return true
+		}
+	}
+	return false
+}
+
 // SupportFilter selects support rows. At least one of Tenant and
 // ExecutionID is expected; Limit is applied as given (the caller bounds it).
 type SupportFilter struct {
@@ -109,6 +141,11 @@ type SupportReader interface {
 type Log interface {
 	Log(entry Entry)
 	List(limit int) []Entry
+	// ListFeed is List for a feed shown to a reader: the collaboration rows the
+	// reader may not see are left out before the limit, so that they cannot
+	// push other rows out of it. A failed query or iteration is an error, never
+	// a shorter or empty feed.
+	ListFeed(ctx context.Context, limit int, collab CollabReader) ([]Entry, error)
 	// LookupByWorkflow returns the newest entry for the workflow. It tells
 	// "no such record" ((nil, nil)) from "could not look" ((nil, err)); a
 	// caller must never treat the second as the first (mctl-api#586).
@@ -206,6 +243,24 @@ func (l *Logger) List(limit int) []Entry {
 		result = append(result, l.entries[i])
 	}
 	return result
+}
+
+// ListFeed returns the most recent entries that collab sees, most recent first.
+// The in-memory store cannot fail.
+func (l *Logger) ListFeed(_ context.Context, limit int, collab CollabReader) ([]Entry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	var out []Entry
+	for i := len(l.entries) - 1; i >= 0 && len(out) < limit; i-- {
+		e := &l.entries[i]
+		if e.Operation != OperationSupportRequest && collab.Sees(e) {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
 }
 
 // ListSupport returns support rows, newest first.

@@ -185,6 +185,45 @@ func (p *PostgresLogger) List(limit int) []Entry {
 	return entries
 }
 
+// ListFeed returns the most recent entries that collab sees, newest first. A
+// failed query, row or iteration is an error, never a shorter feed.
+func (p *PostgresLogger) ListFeed(ctx context.Context, limit int, collab CollabReader) ([]Entry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// The condition on collaboration rows is CollabReader.Sees.
+	rows, err := p.pool.Query(ctx,
+		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code
+		   FROM audit_events
+		  WHERE operation <> $2
+		    AND (NOT starts_with(operation, $3) OR $4::boolean
+		         OR ($5::text <> '' AND (params->>'caller_principal' = $5::text
+		                                 OR params->>'owner_principal' = $5::text
+		                                 OR params->>'recipient_principal' = $5::text)))
+		  ORDER BY timestamp DESC LIMIT $1`,
+		limit, OperationSupportRequest, CollabOperationPrefix, collab.All, collab.Principal)
+	if err != nil {
+		return nil, fmt.Errorf("audit postgres: list feed: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		e, err := scanAuditEntry(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("audit postgres: list feed: scan: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("audit postgres: list feed: iterate: %w", err)
+	}
+	return entries, nil
+}
+
 // LookupByWorkflow returns the newest entry for workflowName. Only
 // pgx.ErrNoRows means "no record" ((nil, nil)); every other failure, including
 // the caller's context ending and the 5 s bound below, is an error.

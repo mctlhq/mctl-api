@@ -52,7 +52,9 @@ func (unreadableAuditLog) LookupByWorkflow(context.Context, string) (*audit.Entr
 	return &e, nil
 }
 
-func (unreadableAuditLog) List(int) []audit.Entry { return []audit.Entry{unreadableEntry()} }
+func (unreadableAuditLog) ListFeed(context.Context, int, audit.CollabReader) ([]audit.Entry, error) {
+	return []audit.Entry{unreadableEntry()}, nil
+}
 
 // countingExecutor records every live status lookup, so a test can prove the
 // cron fallback was not taken.
@@ -226,6 +228,25 @@ func TestGetWorkflow_ReadableRowUnchanged(t *testing.T) {
 	for _, k := range []string{"workflow", "audit", "namespace", "live"} {
 		if _, ok := body[k]; !ok {
 			t.Errorf("response lost key %q: %v", k, body)
+		}
+	}
+}
+
+// failingFeedLog fails every read of the audit feed.
+type failingFeedLog struct{ *audit.Logger }
+
+func (failingFeedLog) ListFeed(context.Context, int, audit.CollabReader) ([]audit.Entry, error) {
+	return nil, errors.New("pool closed")
+}
+
+// A feed that could not be read is not an empty feed.
+func TestAuditFeedReadFailureIsNotAnEmptyFeed(t *testing.T) {
+	router, _ := auditRouter(failingFeedLog{audit.NewLogger()})
+	for _, path := range []string{"/api/v1/audit", "/api/v1/workflows", "/api/v1/agent-runs"} {
+		w := getAs(t, router, path, adminUser)
+		wantStatus(t, path, w.Code, http.StatusServiceUnavailable, w.Body.String())
+		if strings.Contains(w.Body.String(), "pool closed") {
+			t.Errorf("%s leaks the cause: %s", path, w.Body.String())
 		}
 	}
 }
