@@ -1004,7 +1004,12 @@ const baseTables = "collab_events,collab_grants,collab_invitations,collab_member
 
 const baseAndSnapshotTables = "collab_events,collab_grants,collab_invitations,collab_memberships,collab_projects,collab_snapshot_documents,collab_snapshots"
 
-func TestPGFreshSchemaHasOnlyBaseTables(t *testing.T) {
+// inboxTables are the tables of a store built WithInbox.
+const inboxTables = baseTables + ",collab_requests"
+
+const allTables = "collab_events,collab_grants,collab_invitations,collab_memberships,collab_projects,collab_requests,collab_snapshot_documents,collab_snapshots"
+
+func TestPGFreshSchemaTablesFollowTheOptions(t *testing.T) {
 	e := newEnv(t)
 	for i, c := range []struct {
 		opts []Option
@@ -1012,8 +1017,8 @@ func TestPGFreshSchemaHasOnlyBaseTables(t *testing.T) {
 	}{
 		{nil, baseTables},
 		{[]Option{WithSnapshots()}, baseAndSnapshotTables},
-		{[]Option{WithInbox()}, baseTables},
-		{[]Option{WithSnapshots(), WithInbox()}, baseAndSnapshotTables},
+		{[]Option{WithInbox()}, inboxTables},
+		{[]Option{WithSnapshots(), WithInbox()}, allTables},
 	} {
 		name, params := e.freshSchema()
 		e.store(params, c.opts...)
