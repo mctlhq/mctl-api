@@ -685,3 +685,190 @@ func TestPGChainCountsWhatIsEffectivelyOpen(t *testing.T) {
 		t.Fatalf("a request of another revision counted: %v", err)
 	}
 }
+
+// beside runs call while an admission is in flight, runs meanwhile once call
+// waits for it, ends the admission and returns what call answered.
+func (e *inboxEnv) beside(meanwhile func(), call func() error) error {
+	e.t.Helper()
+	ctx := context.Background()
+	tx, err := e.s.pool.Begin(ctx)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if err := lockAskAdmission(ctx, tx); err != nil {
+		e.t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- call() }()
+	for deadline := time.Now().Add(5 * time.Second); e.advisoryWaiters() == 0; {
+		select {
+		case err := <-done:
+			e.t.Fatalf("the call did not wait for the admission: %v", err)
+		default:
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatal("the call did not wait for the admission")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	meanwhile()
+	if err := tx.Rollback(ctx); err != nil {
+		e.t.Fatal(err)
+	}
+	return recv(e.t, done)
+}
+
+// expireAt sets the end of a grant to d after now.
+func (e *inboxEnv) expireAt(g Grant, d time.Duration) {
+	e.t.Helper()
+	e.exec(`UPDATE collab_grants SET expires_at = $2 WHERE id = $1`, g.ID, e.clock().Add(d))
+}
+
+// An ask decides at one instant, read after its last lock: a grant, role or
+// snapshot that ran out while it waited for the admission lock refuses it, just
+// as the running lease that ended in the same wait no longer does. A refusal
+// keeps what was voided on the way; a read that fails changes nothing.
+func TestPGAskDecidesAgainAfterAdmission(t *testing.T) {
+	boom := errors.New("read broke")
+	denied := func(reason Reason) func(error) bool {
+		return func(err error) bool {
+			var de *DeniedError
+			return errors.As(err, &de) && de.Reason == reason
+		}
+	}
+	is := func(want error) func(error) bool {
+		return func(err error) bool { return errors.Is(err, want) }
+	}
+	for name, c := range map[string]struct {
+		// before prepares the wait, during happens in it.
+		before     func(e *inboxEnv, query, ask Grant)
+		during     func(e *inboxEnv, p Project)
+		refused    func(error) bool
+		definitive bool
+	}{
+		"ask grant expired": {
+			before:  func(e *inboxEnv, _, ask Grant) { e.expireAt(ask, 1500*time.Millisecond) },
+			refused: denied(ReasonGrantExpired), definitive: true,
+		},
+		"query grant expired": {
+			before:  func(e *inboxEnv, query, _ Grant) { e.expireAt(query, 1500*time.Millisecond) },
+			refused: denied(ReasonGrantExpired), definitive: true,
+		},
+		"owner role lost": {
+			during:  func(e *inboxEnv, _ Project) { e.roles.set([][]string{{"viewer"}}, nil) },
+			refused: denied(ReasonOwnerRoleLost), definitive: true,
+		},
+		"snapshot gone": {
+			during:  func(e *inboxEnv, p Project) { e.gate.unpublish(p.ID) },
+			refused: is(ErrSnapshotNotFound), definitive: true,
+		},
+		"owner role unreadable": {
+			during:  func(e *inboxEnv, _ Project) { e.roles.set(nil, boom) },
+			refused: is(ErrOwnerRoleUnavailable),
+		},
+		"snapshot unreadable": {
+			during:  func(e *inboxEnv, p Project) { e.gate.failProject(p.ID, boom) },
+			refused: is(boom),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newInbox(t)
+			ctx := context.Background()
+			a, b, cc, d := e.prn(), e.prn(), e.prn(), e.prn()
+			ab, bc, cd := e.edge(a, b), e.edge(b, cc), e.edge(cc, d)
+			// A request of A in ab's project that lost its authority before
+			// the ask, which voids it on its way.
+			stale := e.mustAsk(ab)
+			// It is set aside while the others are asked: the three would be a
+			// chain.
+			e.exec(`UPDATE collab_requests SET ask_grant_id = 'cgr_gone', deadline = $2 WHERE id = $1`, stale.ID, e.clock())
+			running := e.start(e.claim(e.mustAsk(bc)))
+			e.mustAsk(cd)
+			e.exec(`UPDATE collab_requests SET deadline = $2 WHERE id = $1`, stale.ID, stale.Deadline)
+			e.toLeaseEnd(running, time.Second)
+			var query, ask Grant
+			for op, g := range map[string]*Grant{OperationQuery: &query, OperationAsk: &ask} {
+				if err := e.s.pool.QueryRow(ctx, `SELECT id FROM collab_grants
+					WHERE project_id = $1 AND grantee_principal = $2 AND operation = $3 AND state = 'active'`,
+					ab.p.ID, ab.from, op).Scan(&g.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.before != nil {
+				c.before(e, query, ask)
+			}
+			var requests int
+			count := func() (n int) {
+				if err := e.s.pool.QueryRow(ctx, `SELECT count(*) FROM collab_requests`).Scan(&n); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			requests = count()
+			var got Request
+			before := e.dump()
+			err := e.beside(func() {
+				// Past the lease of B->C and past a grant set to end.
+				e.advance(2 * time.Second)
+				if c.during != nil {
+					c.during(e, ab.p)
+				}
+			}, func() (err error) {
+				got, err = e.s.Ask(ctx, askInput(ab.p, ab.from))
+				return err
+			})
+			if !c.refused(err) || got != (Request{}) {
+				t.Fatalf("ask: %+v %v", got, err)
+			}
+			if n := count(); n != requests {
+				t.Fatalf("a refused ask stored a request: %d, had %d", n, requests)
+			}
+			if c.definitive {
+				e.wantLost(stale.ID)
+			} else if got := e.dump(); got != before {
+				t.Fatalf("a failed ask changed something:\n%s\n%s", before, got)
+			}
+		})
+	}
+}
+
+// What an ask stores and reports is of the instant it decided at.
+func TestPGAskStoresTheTimeItDecidedAt(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	var got Request
+	var want time.Time
+	if err := e.beside(func() {
+		e.advance(time.Second)
+		want = e.clock()
+	}, func() (err error) {
+		got, err = e.s.Ask(ctx, askInput(p, b))
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row := e.row(got.ID)
+	if !got.CreatedAt.Equal(want) || !row.createdAt.Equal(want) ||
+		!got.Deadline.Equal(want.Add(DefaultRequestDeadline)) || !row.deadline.Equal(got.Deadline) {
+		t.Fatalf("created %v/%v deadline %v/%v, decided at %v", got.CreatedAt, row.createdAt, got.Deadline, row.deadline, want)
+	}
+}
+
+// A running step reads R, not only its lease, after the admission it waited
+// for.
+func TestPGRunningStepRunsRAfterAdmission(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	running := e.start(e.claim(e.ask(p, b)))
+	e.exec(`UPDATE collab_grants SET expires_at = $3 WHERE project_id = $1 AND grantee_principal = $2 AND operation = $4`,
+		p.ID, b, e.clock().Add(time.Second), OperationAsk)
+	err := e.beside(func() { e.advance(2 * time.Second) }, func() error {
+		_, err := e.s.StartRequest(ctx, running.ID, p.OwnerPrincipal, running.ClaimFence)
+		return err
+	})
+	wantErr(t, err, ErrAuthorityLost)
+	e.wantLost(running.ID)
+}

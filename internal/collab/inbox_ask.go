@@ -81,6 +81,14 @@ func askShape(in AskInput) (AskInput, error) {
 // Before it counts, it runs R on the sender's open requests of the project and
 // voids those that fail definitively; that stays committed even when the ask is
 // then refused.
+//
+// Grants and snapshot are decided twice: when the project is locked, so that an
+// ask without them waits for no admission, and again once it holds the
+// admission lock, at the one time read there. The new request is admitted,
+// counted in its chain and stored as of that time. The quotas are not counted
+// again: nothing writes the requests of a locked project but this call, and
+// time only ends them or moves them out of the day, so a quota that held still
+// holds.
 func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 	in, err := askShape(in)
 	if err != nil {
@@ -113,24 +121,39 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 			out, refusal, err = s.replayAsk(ctx, tx, p, &prev, now)
 			return err
 		}
-		ask, err := s.requireGrantInTx(ctx, tx, p, in.Sender, OperationAsk, now)
-		if err != nil {
-			return err
-		}
-		query, err := s.requireGrantInTx(ctx, tx, p, in.Sender, OperationQuery, now)
+		ask, query, err := s.askGrants(ctx, tx, p, in.Sender, now)
 		if err != nil {
 			return err
 		}
 		if found {
 			return ErrIdempotencyConflict
 		}
-		ref, err := s.gate().ResolveForReader(ctx, tx, *p, in.Sender, in.SnapshotID, now)
+		ref, err := s.askSnapshot(ctx, tx, p, in, now)
 		if err != nil {
-			return fmt.Errorf("collab: ask snapshot: %w", err)
+			return err
 		}
 		// From here on a refusal still commits the requests voided on the way.
-		hop, err := s.admitAsk(ctx, tx, p, in.Sender, now)
-		if errors.Is(err, ErrLimitRequests) || errors.Is(err, ErrHopLimit) {
+		if err := s.admitQuotas(ctx, tx, p, in.Sender, now); errors.Is(err, ErrLimitRequests) {
+			refusal = err
+			return nil
+		} else if err != nil {
+			return err
+		}
+		// The last lock, held to commit. The wait for it may have outlived a
+		// grant, the owner role or the snapshot, so they are decided again, at
+		// the time the chain is read.
+		if err := lockAskAdmission(ctx, tx); err != nil {
+			return err
+		}
+		now = s.now()
+		if ask, query, err = s.askGrants(ctx, tx, p, in.Sender, now); err == nil {
+			ref, err = s.askSnapshot(ctx, tx, p, in, now)
+		}
+		var hop int
+		if err == nil {
+			hop, err = s.admitHop(ctx, tx, in.Sender, p.OwnerPrincipal, now)
+		}
+		if refusesAsk(err) {
 			refusal = err
 			return nil
 		}
@@ -225,42 +248,69 @@ func (s *Store) replayAsk(ctx context.Context, tx pgx.Tx, p *Project, r *request
 	return out, nil, nil
 }
 
-// admitAsk applies the quotas and the hop limit to a new ask of sender to the
-// owner of p and returns its hop.
-func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender string, now time.Time) (int, error) {
+// askGrants is the two grants a new ask of sender to the owner of p needs.
+func (s *Store) askGrants(ctx context.Context, tx pgx.Tx, p *Project, sender string, now time.Time) (ask, query AccessEvidence, err error) {
+	if ask, err = s.requireGrantInTx(ctx, tx, p, sender, OperationAsk, now); err != nil {
+		return AccessEvidence{}, AccessEvidence{}, err
+	}
+	if query, err = s.requireGrantInTx(ctx, tx, p, sender, OperationQuery, now); err != nil {
+		return AccessEvidence{}, AccessEvidence{}, err
+	}
+	return ask, query, nil
+}
+
+// askSnapshot is the snapshot a new ask is pinned to.
+func (s *Store) askSnapshot(ctx context.Context, tx pgx.Tx, p *Project, in AskInput, now time.Time) (SnapshotRef, error) {
+	ref, err := s.gate().ResolveForReader(ctx, tx, *p, in.Sender, in.SnapshotID, now)
+	if err != nil {
+		return SnapshotRef{}, fmt.Errorf("collab: ask snapshot: %w", err)
+	}
+	return ref, nil
+}
+
+// refusesAsk reports a decision against a new ask, as opposed to a read that
+// failed: the chain is full, or a grant, the owner role or the snapshot is
+// observed to be gone.
+func refusesAsk(err error) bool {
+	var denied *DeniedError
+	return errors.Is(err, ErrHopLimit) || errors.As(err, &denied) ||
+		errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrSnapshotSuperseded)
+}
+
+// admitQuotas applies the quotas to a new ask of sender in p.
+func (s *Store) admitQuotas(ctx context.Context, tx pgx.Tx, p *Project, sender string, now time.Time) error {
 	own, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND sender_principal = $2 AND state = ANY($3) ORDER BY id`,
 		p.ID, sender, openRequestStates)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	held, _, err := s.voidFailing(ctx, tx, p, openRows(own, now), sender, now)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if len(held) >= MaxOpenRequestsPerSender {
-		return 0, ErrLimitRequests
+		return ErrLimitRequests
 	}
 	// A request of an earlier revision can never progress again, so it holds
 	// no place.
 	all, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND authority_revision = $2 AND state = ANY($3)`,
 		p.ID, p.AuthorityRevision, openRequestStates)
 	if err != nil {
-		return 0, err
+		return err
 	}
 	if len(openRows(all, now)) >= MaxOpenRequestsPerProject {
-		return 0, ErrLimitRequests
+		return ErrLimitRequests
 	}
 	var today int
 	if err := tx.QueryRow(ctx, `SELECT count(*) FROM collab_requests
 		WHERE project_id = $1 AND sender_principal = $2 AND created_at > $3`,
 		p.ID, sender, now.Add(-24*time.Hour)).Scan(&today); err != nil {
-		return 0, fmt.Errorf("collab: count asks: %w", err)
+		return fmt.Errorf("collab: count asks: %w", err)
 	}
 	if today >= MaxAsksPerSenderPerDay {
-		return 0, ErrLimitRequests
+		return ErrLimitRequests
 	}
-	// Last: what it takes is held to the end of the transaction.
-	return s.admitHop(ctx, tx, sender, p.OwnerPrincipal)
+	return nil
 }
 
 // admitHop applies the hop limit to a new ask from sender to recipient and
@@ -273,11 +323,11 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 // two; a third request between the same two principals, in either direction,
 // completes a chain of three with it.
 //
-// It first takes the admission lock, which the fence holds until the ask has
+// The caller holds the admission lock, which the fence keeps until the ask has
 // committed, so that no other ask is admitted beside this one: two asks that
 // share no principal and no project can still be the two ends of one chain.
-// The clock is read after the lock: what committed while the ask waited for it
-// is read with the rest, and has to be judged beside requests that are open now.
+// now is read after the lock: what committed while the ask waited for it is
+// read with the rest, and has to be judged beside requests that are open now.
 //
 // The other projects are read without their locks. What commits there beside
 // this read keeps a request open or ends it, and no call reopens one that is
@@ -286,11 +336,8 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 // has committed before this read, or it reads its clock after this ask and
 // finds the lease lapsed as well. That compares the clocks of two calls, which
 // replicas have to agree on.
-func (s *Store) admitHop(ctx context.Context, tx pgx.Tx, sender, recipient string) (int, error) {
-	if err := lockAskAdmission(ctx, tx); err != nil {
-		return 0, err
-	}
-	follows, completes, err := readChain(ctx, tx, sender, recipient, s.now())
+func (s *Store) admitHop(ctx context.Context, tx pgx.Tx, sender, recipient string, now time.Time) (int, error) {
+	follows, completes, err := readChain(ctx, tx, sender, recipient, now)
 	switch {
 	case err != nil:
 		return 0, err
