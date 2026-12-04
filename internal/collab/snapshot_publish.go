@@ -506,10 +506,14 @@ func (s *Store) DiscardSnapshot(ctx context.Context, snapshotID, signer string) 
 }
 
 // UnshareProject withdraws the published snapshot and discards every stage of
-// the project in one transaction. When it returns, nothing in the project is
-// published or publishable as of that commit. Only the owner may call it; it
-// needs neither the owner role nor a live project. A repeat returns an empty
-// result. Content already delivered cannot be recalled.
+// the project that still holds content, in one transaction. When it returns,
+// nothing in the project is published or publishable as of that commit. Only
+// the owner may call it; it needs neither the owner role nor a live project. A
+// repeat returns an empty result. Content already delivered cannot be recalled.
+//
+// A stage the purge has already emptied stays as it is: it can never be
+// published, and such rows accumulate for ever, so touching them would in time
+// push the call past its budget and leave the publication in place.
 func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (UnshareResult, error) {
 	if !projectRe.MatchString(projectID) || !validPrincipal(actor) {
 		return UnshareResult{}, ErrInvalid
@@ -521,7 +525,8 @@ func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (Un
 			return err
 		}
 		refs, err := collectStateRefs(tx.Query(ctx, `SELECT id, state FROM collab_snapshots
-			WHERE project_id = $1 AND state IN ('staged','published') ORDER BY id`, p.ID))
+			WHERE project_id = $1 AND (state = 'published' OR (state = 'staged' AND ended_at IS NULL))
+			ORDER BY id`, p.ID))
 		if err != nil {
 			return err
 		}

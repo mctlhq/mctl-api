@@ -1554,6 +1554,89 @@ func TestPGSnapshotPurge(t *testing.T) {
 	}
 }
 
+// A stage whose content the purge removed is history: unshare leaves it alone,
+// so its cost does not grow with every stage that ever expired.
+func TestPGSnapshotUnshareLeavesPurgedStages(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	q := e.project(e.owner)
+	retired := e.publish(e.stage(q, e.member(q)))
+	purged := []Snapshot{e.stage(p, m), e.stage(p, m)}
+	e.advance(8 * 24 * time.Hour) // the stages and the publication of q are due
+	if n, err := e.s.PurgeSnapshotContent(ctx); err != nil || n != 3 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	endedAt := func(id string) string { return e.scalar(`SELECT ended_at FROM collab_snapshots WHERE id = $1`, id) }
+	stamps := []string{endedAt(purged[0].ID), endedAt(purged[1].ID)}
+	expired := e.stage(p, m)
+	e.advance(SnapshotStageTTL) // expired, but still holding content
+	published := e.publish(e.stage(p, m))
+	live := e.stage(p, m)
+	events := e.eventCount(p.ID)
+
+	got, err := e.s.UnshareProject(ctx, p.ID, e.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{expired.ID, live.ID}
+	slices.Sort(want)
+	if !slices.Equal(got.Unshared, []string{published.ID}) || !slices.Equal(got.Discarded, want) {
+		t.Fatalf("result: %+v", got)
+	}
+	if e.allDocuments(p.ID) != "0" || e.eventCount(p.ID) != events+3 {
+		t.Fatalf("documents %s, events %d", e.allDocuments(p.ID), e.eventCount(p.ID)-events)
+	}
+	for i, s := range purged {
+		if e.state(s.ID) != SnapshotStateStaged || endedAt(s.ID) != stamps[i] {
+			t.Fatalf("purged stage touched: %s %s", e.state(s.ID), endedAt(s.ID))
+		}
+		// Not publishable, even by a replica whose clock lags.
+		e.advance(-9 * 24 * time.Hour)
+		_, err := tryPublish(e.s, s)
+		wantErr(t, err, ErrExpired)
+		e.advance(9 * 24 * time.Hour)
+	}
+	// A purged publication is still the published row, so unshare withdraws it.
+	got, err = e.s.UnshareProject(ctx, q.ID, e.owner)
+	if err != nil || !slices.Equal(got.Unshared, []string{retired.ID}) || got.Discarded != nil || e.state(retired.ID) != SnapshotStateUnshared {
+		t.Fatalf("unshare of a purged publication: %+v %v", got, err)
+	}
+}
+
+// The purge ends a backlog in batches, each in a fence of its own, so that one
+// too large for a single call budget still shrinks.
+func TestPGSnapshotPurgeCommitsInBatches(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	first := e.stage(p, m)
+	// Copies of the stage, without documents, that sort after it.
+	extra := 2*purgeBatch + purgeBatch/2
+	e.exec(`INSERT INTO collab_snapshots (id, project_id, created_by, state, base_version, salt, manifest_digest, request_digest,
+		idempotency_key, audience, retain_days, document_count, total_bytes, created_at, stage_expires_at)
+		SELECT id || '-' || to_char(g, 'FM00000'), project_id, created_by, state, base_version, salt, manifest_digest, request_digest,
+		idempotency_key || '-' || g, audience, retain_days, document_count, total_bytes, created_at, stage_expires_at
+		FROM collab_snapshots, generate_series(1, $2::int) g WHERE id = $1`, first.ID, extra)
+	e.advance(SnapshotStageTTL)
+	ended := func() string {
+		return e.scalar(`SELECT count(*) FROM collab_snapshots WHERE project_id = $1 AND ended_at IS NOT NULL`, p.ID)
+	}
+	// The last row cannot be ended: the batches before its own stay committed.
+	e.exec(`CREATE FUNCTION ` + e.schema + `.refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$`)
+	e.exec(fmt.Sprintf(`CREATE TRIGGER refuse_last BEFORE UPDATE ON collab_snapshots FOR EACH ROW
+		WHEN (OLD.id = '%s-%05d') EXECUTE FUNCTION %s.refuse()`, first.ID, extra, e.schema))
+	n, err := e.s.PurgeSnapshotContent(ctx)
+	if err == nil || n != int64(2*purgeBatch) || ended() != fmt.Sprint(2*purgeBatch) {
+		t.Fatalf("purge with a failing last batch: %d %v, ended %s", n, err, ended())
+	}
+	e.exec(`DROP TRIGGER refuse_last ON collab_snapshots`)
+	n, err = e.s.PurgeSnapshotContent(ctx)
+	if err != nil || n != int64(extra+1-2*purgeBatch) || ended() != fmt.Sprint(extra+1) || e.documents(first.ID) != "0" {
+		t.Fatalf("second purge: %d %v, ended %s", n, err, ended())
+	}
+}
+
 func TestPGSnapshotPurgeWithoutTables(t *testing.T) {
 	e := newEnv(t)
 	name, params := e.freshSchema()

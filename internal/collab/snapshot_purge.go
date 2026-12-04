@@ -26,6 +26,11 @@ import (
 // purgeActor is the actor of the events the purge appends: no principal acts.
 const purgeActor = "system:purge"
 
+// purgeBatch is how many snapshots of a project one fence of the purge ends.
+// Each costs several statements and the fence has the budget of one call, so a
+// backlog ended in one transaction could outgrow it and never shrink.
+const purgeBatch = 100
+
 // duePredicate selects the snapshots of a project whose content must go: all
 // that still hold it once the project is archived, and otherwise expired stages
 // and expired publications. $1 is the time, archived the condition under which
@@ -37,7 +42,7 @@ func duePredicate(archived string) string {
 }
 
 // PurgeSnapshotContent deletes the documents of expired stages, expired
-// publications and archived projects, each project under its own fence, and
+// publications and archived projects, each project under fences of its own, and
 // returns how many snapshots lost their content. An expired row keeps its
 // stored state; one of an archived project becomes unshared or discarded.
 //
@@ -91,13 +96,29 @@ func (s *Store) purgeCandidates(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
+// purgeProject ends everything due in a project, a batch at a time. The count
+// covers the committed batches, also when a later one fails.
 func (s *Store) purgeProject(ctx context.Context, projectID string) (int64, error) {
+	var total int64
+	for {
+		n, err := s.purgeProjectBatch(ctx, projectID)
+		total += n
+		// An ended row is no longer due, so every full batch makes progress.
+		if err != nil || n < purgeBatch {
+			return total, err
+		}
+	}
+}
+
+// purgeProjectBatch ends up to purgeBatch due snapshots of a project in one
+// fence.
+func (s *Store) purgeProjectBatch(ctx context.Context, projectID string) (int64, error) {
 	var n int64
 	err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		n = 0
 		archived := p.ArchivedAt != nil
 		refs, err := collectStateRefs(tx.Query(ctx, `SELECT s.id, s.state FROM collab_snapshots s
-			WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 ORDER BY s.id`, now, p.ID, archived))
+			WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 ORDER BY s.id LIMIT $4`, now, p.ID, archived, purgeBatch))
 		if err != nil {
 			return err
 		}
