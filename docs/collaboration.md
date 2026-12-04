@@ -185,7 +185,9 @@ delay the next gitops refresh.
 
 Releases and snapshot or request state changes run in bounded fences: at most one
 per project and `max(1, pool size - 2)` in total per replica and connection pool
-hold a connection.
+hold a connection. Connections are left for revocations and other callers only
+with a pool of at least 3; the pool is shared with other stores, so the two are
+not reserved for collaboration alone.
 They wait at most 2 seconds in total for that turn and at most 1.5 seconds in
 each lock wait, and a missed turn or lock wait is 503 `collab_busy`. The lock
 limit applies to every wait separately; the whole call is limited to 5 seconds
