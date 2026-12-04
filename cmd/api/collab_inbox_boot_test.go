@@ -363,6 +363,7 @@ func TestCollabBootRequestPurgeFollowsTheMount(t *testing.T) {
 	db := newWiredSchema(t)
 	on := wiredEnv(db.url, "COLLAB_SNAPSHOTS_ENABLED", "true", "COLLAB_INBOX_ENABLED", "true")
 	req := db.pendingRequest(t, time.Now())
+	held := db.pendingRequest(t, time.Now()) // nothing about this one changed
 	db.exec(t, `UPDATE `+db.name+`.collab_grants SET state = 'revoked', revoked_at = now() WHERE id = '`+req.askGrantID+`'`)
 	db.exec(t, `UPDATE `+db.name+`.collab_projects SET authority_revision = authority_revision + 1 WHERE id = '`+req.projectID+`'`)
 
@@ -374,8 +375,18 @@ func TestCollabBootRequestPurgeFollowsTheMount(t *testing.T) {
 		}
 	})
 	t.Run("mounted", func(t *testing.T) {
+		log := captureLog(t)
 		wiredBoot(t, on, wiredBootOptions{})
 		waitFor(t, "the lost request to be voided", func() bool { return db.question(t, req.id) == "authority_lost without a question" })
+		// Time for the run to end: judging the request that holds needs the
+		// gate to read its publication.
+		time.Sleep(300 * time.Millisecond)
+		if got := log.lines(wiredRequestPurgeFailed); len(got) != 0 {
+			t.Errorf("purge failed: %v", got)
+		}
+		if got := db.question(t, held.id); got != "pending with a question" {
+			t.Errorf("the request that holds is %s", got)
+		}
 	})
 }
 
