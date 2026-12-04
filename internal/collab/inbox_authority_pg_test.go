@@ -657,6 +657,48 @@ func TestPGInboxFailsAsAWhole(t *testing.T) {
 	unmarked("failed mark")
 }
 
+// A project of the second pass has its own fence: when R cannot be decided for
+// a later one, the call fails as a whole, and the marks the earlier ones
+// committed stay although the recipient got nothing.
+func TestPGInboxLaterProjectOfTheSecondPassFails(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, q := e.shared(e.owner), e.shared(e.owner)
+	if q.ID < p.ID {
+		p, q = q, p
+	}
+	rp, rq := e.ask(p, e.sender(p)), e.ask(q, e.sender(q))
+	boom := errors.New("read broke")
+	// Locks one and two are the first pass, three and four the second.
+	locks := 0
+	e.s.fenceHook = func(point string) {
+		if point == fencePointLocked {
+			if locks++; locks == 4 {
+				e.gate.failProject(q.ID, boom)
+			}
+		}
+	}
+	listed := e.clock()
+	list, err := e.s.Inbox(ctx, e.owner)
+	e.s.fenceHook = nil
+	if locks != 4 || !errors.Is(err, boom) || len(list.Items) != 0 || list.Truncated {
+		t.Fatalf("after %d locks: %+v %v", locks, list, err)
+	}
+	if at := e.row(rp.ID).listedAt; at == nil || !at.Equal(listed) {
+		t.Fatalf("the committed mark of the first project: %v", at)
+	}
+	if e.row(rq.ID).listedAt != nil || !e.hasContent(rp.ID) || !e.hasContent(rq.ID) || e.row(rq.ID).state != RequestStatePending {
+		t.Fatalf("the failed project changed:\n%s", e.dump())
+	}
+	// The next call lists both and keeps the first mark.
+	e.gate.failProject(q.ID, nil)
+	e.advance(time.Minute)
+	list, err = e.s.Inbox(ctx, e.owner)
+	if err != nil || len(list.Items) != 2 || !e.row(rp.ID).listedAt.Equal(listed) || e.row(rq.ID).listedAt == nil {
+		t.Fatalf("next call: %+v %v", list, err)
+	}
+}
+
 // The second pass takes each project fence again, so it decides again: what was
 // revoked, cancelled or lapsed since the first pass is neither listed nor
 // marked, and what moved is listed as it is now.

@@ -65,9 +65,11 @@ func (s *Store) RequestStatus(ctx context.Context, requestID, caller string) (Re
 // The page is chosen and cut by the first pass. A request that the second finds
 // over or without authority leaves it, and nothing takes its place.
 //
-// A project has its own fence, so a marking failure in one project leaves the
-// marks already made in others. Each of those requests was read and listed by
-// this call, and the caller is told that it failed.
+// A project has its own fence, so the second pass is not atomic. A failure of
+// it in one project, whether R cannot be decided there or the mark fails,
+// leaves the marks already committed for the projects before it. R held for
+// each of those requests in this call, but the call fails and returns nothing:
+// such a mark records a server-side listing the recipient did not receive.
 func (s *Store) Inbox(ctx context.Context, recipient string) (RequestList, error) {
 	if !validPrincipal(recipient) {
 		return RequestList{}, ErrInvalid
