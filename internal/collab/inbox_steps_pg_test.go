@@ -609,6 +609,69 @@ func TestPGStoreWithoutAskOperationVoidsNothing(t *testing.T) {
 	e.start(claimed) // nothing was lost
 }
 
+// Contract C10, amendment v2.3: a store that does not allow OperationAsk still
+// deletes the content of requests in archived projects. It reads no snapshot or
+// role for it, changes no state and leaves other projects alone.
+func TestPGPurgeWithoutAskOperationDeletesArchivedContent(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	archived, other, kept := e.shared(e.owner), e.shared(e.owner), e.shared(e.owner)
+	if other.ID < archived.ID {
+		archived, other = other, archived
+	}
+	b := e.sender(archived)
+	pending := e.ask(archived, b)
+	running := e.start(e.claim(e.ask(archived, b)))
+	completed := e.ask(archived, e.sender(archived))
+	e.seedReply(completed.ID, RequestStateCompleted)
+	second := e.ask(other, e.sender(other))
+	live := e.ask(kept, e.sender(kept))
+	for _, p := range []Project{archived, other} {
+		if _, err := e.s.ArchiveProject(ctx, p.ID, e.owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dark := e.replica(false)
+	e.gate.fail(errors.New("must not be asked"))
+	e.roles.set(nil, errors.New("must not be asked"))
+
+	// A project that cannot be locked is reported and keeps its content;
+	// the one after it is still purged.
+	tx, err := e.s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := lockProject(ctx, tx, archived.ID); err != nil {
+		t.Fatal(err)
+	}
+	n, err := dark.PurgeRequestContent(ctx)
+	if !errors.Is(err, ErrBusy) || n != 1 || e.hasContent(second.ID) || !e.hasContent(pending.ID) {
+		t.Fatalf("with one project locked: %d %v", n, err)
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	n, err = dark.PurgeRequestContent(ctx)
+	if err != nil || n != 3 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	for id, state := range map[string]string{
+		pending.ID: RequestStatePending, running.ID: RequestStateRunning,
+		completed.ID: RequestStateCompleted, second.ID: RequestStatePending,
+	} {
+		if e.hasContent(id) || e.row(id).state != state || e.events(id, "request_authority_lost") != 0 {
+			t.Errorf("%s request: content %v, state %s", state, e.hasContent(id), e.row(id).state)
+		}
+	}
+	if !e.hasContent(live.ID) || e.row(live.ID).state != RequestStatePending {
+		t.Fatalf("a live project lost content:\n%s", e.dump())
+	}
+	if n, err := dark.PurgeRequestContent(ctx); err != nil || n != 0 {
+		t.Fatalf("again: %d %v", n, err)
+	}
+}
+
 // A request that ended on a party's word runs no R: nothing about it can be
 // lost any more.
 func TestPGEndedRequestsRunNoR(t *testing.T) {

@@ -32,8 +32,10 @@ const purgeBatch = 50
 // request on which R now fails definitively, which becomes authority_lost. It
 // returns how many requests lost content.
 //
-// A store that does not allow OperationAsk evaluates no R and only deletes by
-// time. Where the table was never created there is nothing to do. Anything that
+// A store that does not allow OperationAsk evaluates no R. Besides deleting by
+// time it only deletes the content of requests in archived projects: that a
+// project is archived is stored, and archiving is how an owner deletes content
+// while the inbox is off. No state changes with it. Where the table was never created there is nothing to do. Anything that
 // cannot be read is an error; the purge goes on with what it can and reports
 // both.
 func (s *Store) PurgeRequestContent(ctx context.Context) (int64, error) {
@@ -43,8 +45,11 @@ func (s *Store) PurgeRequestContent(ctx context.Context) (int64, error) {
 	}
 	total, err := s.purgeAged(ctx)
 	if !s.operationAllowed(OperationAsk) {
-		return total, err
+		archived, archivedErr := s.purgeArchived(ctx)
+		return total + archived, errors.Join(err, archivedErr)
 	}
+	// Where R runs, an archived project fails it, and the request then
+	// becomes authority_lost as it loses its content.
 	lost, lostErr := s.purgeLost(ctx)
 	return total + lost, errors.Join(err, lostErr)
 }
@@ -72,18 +77,48 @@ func (s *Store) purgeAged(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	return s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) (int64, error) {
+		tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+`
+			WHERE `+aged+` AND project_id = $2`, now.Add(-RequestContentRetention), p.ID)
+		if err != nil {
+			return 0, fmt.Errorf("collab: purge aged requests: %w", err)
+		}
+		return tag.RowsAffected(), nil
+	})
+}
+
+// purgeArchived deletes the content of every request in an archived project.
+func (s *Store) purgeArchived(ctx context.Context) (int64, error) {
+	projects, err := s.requestProjects(ctx, requestHasContentSQL+
+		` AND project_id IN (SELECT id FROM collab_projects WHERE archived_at IS NOT NULL)`)
+	if err != nil {
+		return 0, err
+	}
+	return s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, _ time.Time) (int64, error) {
+		if p.ArchivedAt == nil {
+			return 0, nil
+		}
+		tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+`
+			WHERE `+requestHasContentSQL+` AND project_id = $1`, p.ID)
+		if err != nil {
+			return 0, fmt.Errorf("collab: purge archived requests: %w", err)
+		}
+		return tag.RowsAffected(), nil
+	})
+}
+
+// purgeEach runs one deletion in a fence of each project and adds up what it
+// deleted. A project that fails changes nothing; the others still run.
+func (s *Store) purgeEach(ctx context.Context, projects []string,
+	del func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) (int64, error)) (int64, error) {
 	var total int64
 	var errs []error
 	for _, projectID := range projects {
 		var n int64
 		err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-			tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+`
-				WHERE `+aged+` AND project_id = $2`, now.Add(-RequestContentRetention), p.ID)
-			if err != nil {
-				return fmt.Errorf("collab: purge aged requests: %w", err)
-			}
-			n = tag.RowsAffected()
-			return nil
+			var err error
+			n, err = del(ctx, tx, p, now)
+			return err
 		})
 		if err != nil {
 			errs = append(errs, err)
