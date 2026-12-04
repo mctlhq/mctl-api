@@ -121,21 +121,58 @@ func TestCollabPageBlockDirectionLine(t *testing.T) {
 }
 
 // The title of an invitation or grant page stands in a line with the ids of the
-// project, which it must not be able to reorder.
+// project, which it must not be able to reorder. A title that closes the
+// isolate or ends the paragraph would leave an override loose in that line, so
+// no such character reaches it: each is a marker.
 func TestCollabPageM1TitleIsolated(t *testing.T) {
-	const title = "\u05d0 \u202e) x(\u05d1"
-	for _, c := range []struct{ kind, id string }{{"invitation", cpInvID}, {"grant", cpGrantID}} {
-		t.Run(c.kind, func(t *testing.T) {
-			e := newCollabPageEnv(t)
-			e.store.inv.Project.Title, e.store.grant.Project.Title = title, title
-			rec, _, _ := e.signIn(c.kind, c.id, "z-owner")
-			found := elements(t, rec.Body.String(), "bdi")
-			if rec.Code != http.StatusOK || len(found) != 1 || found[0].FirstChild == nil || found[0].FirstChild.Data != title ||
-				found[0].PrevSibling == nil || found[0].PrevSibling.Data != "Project: " ||
-				found[0].NextSibling == nil || !strings.HasPrefix(found[0].NextSibling.Data, " (cprj_") {
-				t.Fatalf("page = %d %s", rec.Code, rec.Body.String())
-			}
-		})
+	for name, c := range map[string]struct {
+		title, drawn string
+		marked       bool
+	}{
+		"override":            {"\u05d0 \u202e) x(\u05d1", "\u05d0 <U+202E>) x(\u05d1", true},
+		"isolate closed":      {"Acme\u2069\u202e", "Acme<U+2069><U+202E>", true},
+		"paragraph separator": {"Acme\u2029\u202e", "Acme<U+2029><U+202E>", true},
+		"next line":           {"Acme\u0085\u202e", "Acme<U+0085><U+202E>", true},
+		"file separator":      {"Acme\u001c\u202e", "Acme<U+001C><U+202E>", true},
+		"carriage return":     {"Acme\r\u202e", "Acme<U+000D><U+202E>", true},
+		"imitated marker":     {"\u05d0 U+202E <mark>", "\u05d0 U+202E <mark>", false},
+	} {
+		for _, k := range []struct{ kind, id string }{{"invitation", cpInvID}, {"grant", cpGrantID}} {
+			t.Run(k.kind+" "+name, func(t *testing.T) {
+				e := newCollabPageEnv(t)
+				e.store.inv.Project.Title, e.store.grant.Project.Title = c.title, c.title
+				rec, _, _ := e.signIn(k.kind, k.id, "z-owner")
+				body := rec.Body.String()
+				found := elements(t, body, "bdi")
+				if rec.Code != http.StatusOK || len(found) != 1 ||
+					found[0].PrevSibling == nil || found[0].PrevSibling.Data != "Project: " ||
+					found[0].NextSibling == nil || !strings.HasPrefix(found[0].NextSibling.Data, " (cprj_") {
+					t.Fatalf("page = %d %s", rec.Code, body)
+				}
+				var drawn strings.Builder
+				for n := found[0].FirstChild; n != nil; n = n.NextSibling {
+					switch {
+					case n.Type == html.TextNode:
+						drawn.WriteString(n.Data)
+					case n.Data == "mark" && n.FirstChild != nil:
+						drawn.WriteString("<" + n.FirstChild.Data + ">")
+					default:
+						t.Fatalf("title holds %q", n.Data)
+					}
+				}
+				if drawn.String() != c.drawn {
+					t.Errorf("title = %+q, want %+q", drawn.String(), c.drawn)
+				}
+				line := drawnApart(found[0].Parent)
+				if i := strings.IndexFunc(line, collabMarked); i >= 0 {
+					t.Errorf("line %+q holds a character that must be a marker", line)
+				}
+				const style = "p bdi mark{direction:ltr;unicode-bidi:isolate;"
+				if got := strings.Contains(body, style); got != c.marked {
+					t.Errorf("marker style drawn = %v, want %v", got, c.marked)
+				}
+			})
+		}
 	}
 }
 
@@ -244,9 +281,12 @@ func TestCollabPublicationPageAdmission(t *testing.T) {
 	}
 	e.page = routes
 	reads, decided := e.svc.read(), len(e.svc.decided())
+	// The refusal must not invite a repeat of the request: its one-time entry
+	// is gone.
 	busy := func(what string, got int, body, retry string) {
 		t.Helper()
-		if got != http.StatusServiceUnavailable || !strings.Contains(body, collabPageLargeBusy) || retry == "" ||
+		if got != http.StatusServiceUnavailable || !strings.Contains(body, collabPageLargeBusy) || retry != "" ||
+			!strings.Contains(body, "reloading will not help") || !strings.Contains(body, "sign in again") ||
 			strings.Contains(body, "secret body") {
 			t.Fatalf("%s while full = %d %q %s", what, got, retry, body)
 		}
@@ -271,6 +311,11 @@ func TestCollabPublicationPageAdmission(t *testing.T) {
 		if code := <-done; code != http.StatusOK {
 			t.Fatalf("held response = %d", code)
 		}
+	}
+	// As the refusal says, the refused decision cannot be sent again.
+	if got := e.confirm(waitingCk, waitingForm, "publish"); got.Code != http.StatusBadRequest ||
+		!strings.Contains(got.Body.String(), collabUnknownConfirm) || len(e.svc.decided()) != decided {
+		t.Fatalf("refused decision sent again = %d %s", got.Code, got.Body.String())
 	}
 	// Every slot is free again, after refusals and failed reads too.
 	e.svc.setReadErr(errors.New("boom"))

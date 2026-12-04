@@ -226,6 +226,10 @@ func setCollabCookie(w http.ResponseWriter, value string, maxAge int) {
 // Stored labels are drawn as left-to-right isolates, markers too, so that a
 // path keeps its order; a block that holds right-to-left text says so.
 //
+// The isolated title of an invitation or grant page shows markers as blocks do:
+// an isolate alone does not hold a title that closes it (U+2069) or ends the
+// paragraph (U+2029). Their style is drawn only when there is a marker.
+//
 // The newline after <pre> is deliberate: an HTML parser drops the first one,
 // which would otherwise be the first newline of the content.
 // In the text of a block, every newline is preceded by an empty <i> that the
@@ -234,7 +238,10 @@ func setCollabCookie(w http.ResponseWriter, value string, maxAge int) {
 // the text of the page stays that of the block, and no text can imitate the
 // box. Spaces take their width wherever they fall. The style is drawn with the
 // blocks only, so a page without them is unchanged.
-var collabPage = shellPage("collab-decide", `{{if .Blocks}}<style>
+var collabPage = shellPage("collab-decide", `{{if .Apart.Marked}}<style>
+p bdi mark{direction:ltr;unicode-bidi:isolate;border:1px solid var(--warn);border-radius:.25rem;padding:0 .125rem;background:transparent;color:var(--warn)}
+</style>
+{{end}}{{if .Blocks}}<style>
 .block h2,.block pre{white-space:break-spaces}
 .block pre i{font-style:normal;border:1px solid var(--muted);border-radius:.25rem;padding:0 .125rem;color:var(--muted);user-select:none}
 .block pre i::after{content:"\21B5"}
@@ -620,7 +627,9 @@ const (
 	// collabPageLargeWait is how long a page waits for such a slot.
 	collabPageLargeWait = 2 * time.Second
 
-	collabPageLargeBusy = "Too many large pages are being prepared right now; nothing was decided."
+	// collabPageLargeBusy says that reloading cannot help: the one-time sign-in
+	// or confirmation was taken before the page could know it needs a slot.
+	collabPageLargeBusy = "Too many large pages are being prepared right now; nothing was decided. Your sign-in is used up, so reloading will not help: wait a few seconds, then open the link and sign in again."
 )
 
 // admit takes the slot that the work on a page of kind k needs, if it needs
@@ -639,7 +648,7 @@ func (d *collabDecider) admit(w http.ResponseWriter, r *http.Request, user *auth
 	case <-wait.C:
 	case <-r.Context().Done():
 	}
-	w.Header().Set("Retry-After", "5")
+	// No Retry-After: repeating this request finds its one-time entry gone.
 	d.refuse(w, r, user, id, k, rid, &collabRefusal{status: http.StatusServiceUnavailable, msg: collabPageLargeBusy, audit: collabCodeBusy})
 	return nil, false
 }
