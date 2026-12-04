@@ -29,6 +29,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -107,6 +108,15 @@ type inboxE2E struct {
 	log    *wiredLog
 	people collabIdPPrincipals
 	keys   int
+	// remount replaces the server with a fresh instance over the same
+	// database and flow store, as a restarted replica.
+	remount func(t *testing.T)
+	// loseNext makes the server drop the answer of the next MCP call, after it
+	// has served it.
+	loseNext atomic.Bool
+	// heard, if set, takes every answer whole: status line aside, all headers
+	// and the body as sent.
+	heard *strings.Builder
 }
 
 func newInboxE2E(t *testing.T) *inboxE2E {
@@ -138,24 +148,38 @@ func newInboxE2E(t *testing.T) *inboxE2E {
 			next.ServeHTTP(w, r.WithContext(auth.WithToken(auth.WithUser(r.Context(), u), tok)))
 		})
 	}
-	var router http.Handler
-	e.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { router.ServeHTTP(w, r) }))
+	var router atomic.Pointer[http.Handler]
+	e.ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/mcp" && e.loseNext.CompareAndSwap(true, false) {
+			(*router.Load()).ServeHTTP(httptest.NewRecorder(), r)
+			panic(http.ErrAbortHandler)
+		}
+		(*router.Load()).ServeHTTP(w, r)
+	}))
 	t.Cleanup(e.ts.Close)
-	surface, err := wireCollab(context.Background(), collabDeps{
-		Config: config{TenantAuthzModeRaw: string(api.TenantAuthzPrincipal), OIDCProvidersRaw: e.idp.providers(),
-			ZitadelLinkProvider: collabIdPProvider},
-		Env: collabEnvFromLookup(lookupMap(wiredEnv(e.db.url, "COLLAB_SNAPSHOTS_ENABLED", "true", "COLLAB_INBOX_ENABLED", "true",
-			"COLLAB_UI_CLIENT_ID", collabIdPClientID, "COLLAB_UI_CLIENT_SECRET", collabIdPClientSecret))),
-		OAuth: o, MCP: mctlmcp.NewServer(e.ts.URL, ""), Roles: roles, Principals: e.people, Authz: pa, Flow: flow,
-	})
-	if err != nil {
-		t.Fatalf("wireCollab: %v", err)
+	closeMounted := func() {}
+	t.Cleanup(func() { closeMounted() })
+	e.remount = func(t *testing.T) {
+		t.Helper()
+		closeMounted()
+		surface, err := wireCollab(context.Background(), collabDeps{
+			Config: config{TenantAuthzModeRaw: string(api.TenantAuthzPrincipal), OIDCProvidersRaw: e.idp.providers(),
+				ZitadelLinkProvider: collabIdPProvider},
+			Env: collabEnvFromLookup(lookupMap(wiredEnv(e.db.url, "COLLAB_SNAPSHOTS_ENABLED", "true", "COLLAB_INBOX_ENABLED", "true",
+				"COLLAB_UI_CLIENT_ID", collabIdPClientID, "COLLAB_UI_CLIENT_SECRET", collabIdPClientSecret))),
+			OAuth: o, MCP: mctlmcp.NewServer(e.ts.URL, ""), Roles: roles, Principals: e.people, Authz: pa, Flow: flow,
+		})
+		if err != nil {
+			t.Fatalf("wireCollab: %v", err)
+		}
+		closeMounted = surface.Close
+		options := api.Options{OAuthServer: o, AuthMiddleware: mw, AuditLog: e.audit,
+			TenantAuthzMode: api.TenantAuthzPrincipal, PrincipalMembership: roles}
+		surface.apply(&options)
+		h := api.NewRouter(options)
+		router.Store(&h)
 	}
-	t.Cleanup(surface.Close)
-	options := api.Options{OAuthServer: o, AuthMiddleware: mw, AuditLog: e.audit,
-		TenantAuthzMode: api.TenantAuthzPrincipal, PrincipalMembership: roles}
-	surface.apply(&options)
-	router = api.NewRouter(options)
+	e.remount(t)
 	return e
 }
 
@@ -207,6 +231,9 @@ func (e *inboxE2E) send(t *testing.T, method, path string, header http.Header, b
 	if err != nil {
 		t.Fatal(err)
 	}
+	if e.heard != nil {
+		fmt.Fprintf(e.heard, "%v\n%s\n", resp.Header, b)
+	}
 	return inboxE2EAnswered{status: resp.StatusCode, body: string(b), location: resp.Header.Get("Location"), cookies: resp.Cookies()}
 }
 
@@ -214,13 +241,8 @@ func (e *inboxE2E) send(t *testing.T, method, path string, header http.Header, b
 // is an error. A call that got no tool result at all fails the test.
 func (e *inboxE2E) tool(t *testing.T, who, tool string, args map[string]any) (string, bool) {
 	t.Helper()
-	call, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": tool, "arguments": args}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := e.send(t, http.MethodPost, "/mcp", http.Header{"Content-Type": {"application/json"},
-		"Accept": {"application/json, text/event-stream"}, "Authorization": {"Bearer " + e.token(who)}}, string(call))
+	header, call := e.toolCall(t, who, tool, args)
+	got := e.send(t, http.MethodPost, "/mcp", header, call)
 	data := got.body
 	if i := strings.Index(data, "data:"); i >= 0 && !strings.HasPrefix(data, "{") {
 		data, _, _ = strings.Cut(data[i+len("data:"):], "\n")
@@ -235,6 +257,18 @@ func (e *inboxE2E) tool(t *testing.T, who, tool string, args map[string]any) (st
 		t.Fatalf("%s as %s = %d %s", tool, who, got.status, got.body)
 	}
 	return answer.Result.Content[0].Text, answer.Result.IsError
+}
+
+// toolCall is the headers and body of a tool call of a person.
+func (e *inboxE2E) toolCall(t *testing.T, who, tool string, args map[string]any) (http.Header, string) {
+	t.Helper()
+	call, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": tool, "arguments": args}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"},
+		"Authorization": {"Bearer " + e.token(who)}}, string(call)
 }
 
 // ok calls a tool that must succeed, decodes its answer into out and returns it
@@ -600,12 +634,6 @@ func TestCollabE2EInbox(t *testing.T) {
 	var unpublished, privateSnap inboxE2ESnapshot
 	var askGrant string
 	var first, reverse inboxE2ERequest
-	seen := &strings.Builder{} // everything said on the question, reply, citation and status path
-	say := func(s ...string) {
-		for _, x := range s {
-			seen.WriteString(x + "\n")
-		}
-	}
 	const question, answer = "Heron question: which database holds the state?", "Heron answer: PostgreSQL, backed up nightly."
 
 	step("two projects, shared on the pages", func(t *testing.T) {
@@ -629,6 +657,12 @@ func TestCollabE2EInbox(t *testing.T) {
 		brunoSnap = e.publish(t, inboxE2EBruno, brunos, inboxE2EAnna, 1, inboxE2EOther)
 	})
 
+	// From here to the end of the search for the withheld fact, every answer of
+	// the server is kept whole. Nothing is published meanwhile, so no page of
+	// the owner shows the document that holds it.
+	heard := &strings.Builder{}
+	e.heard = heard
+
 	step("a third person is refused before anything is delivered", func(t *testing.T) {
 		args := map[string]any{"project_id": annas, "question": question, "idempotency_key": e.key()}
 		e.refused(t, inboxE2ECarol, "mctl_ask_collab_question", args, "collab_access_denied")
@@ -649,12 +683,10 @@ func TestCollabE2EInbox(t *testing.T) {
 			t.Fatalf("ask = %+v", first)
 		}
 		got, text := e.status(t, inboxE2EBruno, first.ID)
-		say(text)
 		if got.RecipientListing != "not_observed" || got.Question != question {
 			t.Errorf("status before a listing = %s", text)
 		}
 		inbox := e.ok(t, inboxE2EAnna, "mctl_list_collab_inbox", map[string]any{}, nil)
-		say(inbox)
 		if !strings.Contains(inbox, first.ID) || strings.Contains(strings.ToLower(inbox), inboxE2EMarker) {
 			t.Fatalf("inbox of anna = %s, want the request without its text", inbox)
 		}
@@ -687,25 +719,23 @@ func TestCollabE2EInbox(t *testing.T) {
 
 	step("anna claims, reads her snapshot and drafts within it", func(t *testing.T) {
 		first = e.take(t, inboxE2EAnna, first.ID)
-		say(first.Question)
 		source := collab.SourceID(annas, inboxE2EShared.Path, inboxE2EShared.Section)
 		var read struct {
 			Content string `json:"content"`
 		}
-		say(e.ok(t, inboxE2EAnna, "mctl_read_collab_source", map[string]any{"project_id": annas,
-			"snapshot_id": first.Snapshot.SnapshotID, "source_id": source}, &read))
+		e.ok(t, inboxE2EAnna, "mctl_read_collab_source", map[string]any{"project_id": annas,
+			"snapshot_id": first.Snapshot.SnapshotID, "source_id": source}, &read)
 		if read.Content != inboxE2EShared.Content {
 			t.Fatalf("read = %q", read.Content)
 		}
-		for name, cite := range map[string]map[string]any{
-			"a source of another project": inboxE2ECite(brunos, inboxE2EOther, 1, 1),
-			"the document not selected":   inboxE2ECite(annas, inboxE2EUnselected, 1, 1),
-			"lines the source lacks":      inboxE2ECite(annas, inboxE2EShared, 1, 9),
-			"other content":               inboxE2ECite(annas, inboxE2ESharedV2, 1, 1),
+		for _, cite := range []map[string]any{
+			inboxE2ECite(brunos, inboxE2EOther, 1, 1),     // a source of another project
+			inboxE2ECite(annas, inboxE2EUnselected, 1, 1), // the document not selected
+			inboxE2ECite(annas, inboxE2EShared, 1, 9),     // lines the source lacks
+			inboxE2ECite(annas, inboxE2ESharedV2, 1, 1),   // other content
 		} {
-			text := e.refused(t, inboxE2EAnna, "mctl_stage_collab_reply",
+			e.refused(t, inboxE2EAnna, "mctl_stage_collab_reply",
 				inboxE2EReplyArgs(first, collab.OutcomeAnswered, answer, cite), "collab_citation_invalid")
-			say(name, text)
 		}
 		if got, text := e.status(t, inboxE2EAnna, first.ID); got.State != collab.RequestStateRunning {
 			t.Fatalf("after refused citations = %s", text)
@@ -715,7 +745,6 @@ func TestCollabE2EInbox(t *testing.T) {
 	step("nothing reaches bruno before anna approves on the page", func(t *testing.T) {
 		staged := e.draft(t, inboxE2EAnna, first, collab.OutcomeAnswered, answer, inboxE2ECite(annas, inboxE2EShared, 2, 3))
 		got, text := e.status(t, inboxE2EBruno, first.ID)
-		say(text)
 		if got.State != collab.RequestStateAwaitingApproval || got.Reply != nil || got.ReplyDigest != "" || strings.Contains(text, answer) {
 			t.Fatalf("status before approval = %s", text)
 		}
@@ -723,7 +752,6 @@ func TestCollabE2EInbox(t *testing.T) {
 			t.Fatalf("the sender opened the reply page: %d %s", p.status, p.body)
 		}
 		p := e.offered(t, inboxE2EAnna, staged.DecideURL)
-		say(p.text())
 		for _, want := range []string{"Approve or reject this reply", question, answer, inboxE2EShared.Path,
 			staged.ReplyDigest, annaSnap.ManifestDigest, e.prn(inboxE2EBruno), "cannot be recalled", "cited lines: 2 to 3"} {
 			if !strings.Contains(p.text(), want) {
@@ -735,7 +763,6 @@ func TestCollabE2EInbox(t *testing.T) {
 
 	step("bruno reads the cited reply and checks it against the snapshot", func(t *testing.T) {
 		got, text := e.status(t, inboxE2EBruno, first.ID)
-		say(text)
 		if got.State != collab.RequestStateCompleted || got.Question != question || got.Reply == nil ||
 			got.Reply.Text != answer || got.Reply.Outcome != collab.OutcomeAnswered || len(got.Reply.Citations) != 1 ||
 			got.Reply.Attestation != collab.RequestAttestationOwnerAnswer || !got.Reply.Untrusted {
@@ -749,8 +776,8 @@ func TestCollabE2EInbox(t *testing.T) {
 				ContentSHA256 string `json:"content_sha256"`
 			} `json:"source"`
 		}
-		say(e.ok(t, inboxE2EBruno, "mctl_read_collab_source", map[string]any{"project_id": annas, "snapshot_id": got.Snapshot.SnapshotID,
-			"source_id": c.SourceID, "start_line": c.StartLine, "end_line": c.EndLine}, &read))
+		e.ok(t, inboxE2EBruno, "mctl_read_collab_source", map[string]any{"project_id": annas, "snapshot_id": got.Snapshot.SnapshotID,
+			"source_id": c.SourceID, "start_line": c.StartLine, "end_line": c.EndLine}, &read)
 		if read.Source.Path != inboxE2EShared.Path || read.Source.ContentSHA256 != c.ContentSHA256 ||
 			read.Content != strings.Join(strings.SplitAfter(inboxE2EShared.Content, "\n")[1:3], "") {
 			t.Errorf("cited lines = %+v", read)
@@ -775,7 +802,6 @@ func TestCollabE2EInbox(t *testing.T) {
 		staged := e.draft(t, inboxE2EBruno, reverse, collab.OutcomeAnswered, a, inboxE2ECite(brunos, inboxE2EOther, 0, 0))
 		e.decide(t, inboxE2EBruno, staged.DecideURL, "approve")
 		got, text := e.status(t, inboxE2EAnna, reverse.ID)
-		say(text)
 		if got.Reply == nil || got.Reply.Text != a || len(got.Reply.Citations) != 1 ||
 			got.Reply.Citations[0].SourceID != collab.SourceID(brunos, inboxE2EOther.Path, inboxE2EOther.Section) {
 			t.Fatalf("reverse status = %s", text)
@@ -792,26 +818,25 @@ func TestCollabE2EInbox(t *testing.T) {
 			return collab.SourceID(projectID, inboxE2EUnselected.Path, inboxE2EUnselected.Section)
 		}
 		// The fact is there to be had: carol, whom its publication names, finds
-		// it.
+		// it. Her answer is the one that is not kept.
+		e.heard = nil
 		if out := e.ok(t, inboxE2ECarol, "mctl_search_collab_snapshot",
 			map[string]any{"project_id": private, "query": window}, nil); !strings.Contains(strings.ToLower(out), inboxE2ESecret) {
 			t.Fatalf("search of carol = %s: there is nothing to withhold", out)
 		}
+		e.heard = heard
 		r := e.ask(t, inboxE2EBruno, annas, q)
 		r = e.take(t, inboxE2EAnna, r.ID)
-		say(r.Question)
 		// Neither side of the request finds it in the project that was asked.
 		for _, who := range []string{inboxE2EBruno, inboxE2EAnna} {
 			search := e.ok(t, who, "mctl_search_collab_snapshot", map[string]any{"project_id": annas, "query": window}, nil)
-			say(search)
 			if !strings.Contains(search, `"insufficient_evidence":true`) {
 				t.Errorf("search of %s = %s", who, search)
 			}
 		}
 		// Nothing the sender can call gives it to them.
-		say(e.ok(t, inboxE2EBruno, "mctl_get_collab_snapshot", map[string]any{"project_id": annas}, nil))
+		e.ok(t, inboxE2EBruno, "mctl_get_collab_snapshot", map[string]any{"project_id": annas}, nil)
 		list := e.ok(t, inboxE2EBruno, "mctl_list_collab_snapshots", map[string]any{}, nil)
-		say(list)
 		if !strings.Contains(list, annaSnap.SnapshotID) || strings.Contains(list, privateSnap.SnapshotID) ||
 			strings.Contains(list, unpublished.SnapshotID) {
 			t.Errorf("list of the sender = %s", list)
@@ -831,27 +856,28 @@ func TestCollabE2EInbox(t *testing.T) {
 			{"mctl_ask_collab_question", "collab_snapshot_not_found",
 				map[string]any{"project_id": private, "question": q, "idempotency_key": e.key()}},
 		} {
-			say(e.refused(t, inboxE2EBruno, c.tool, c.args, c.code))
+			e.refused(t, inboxE2EBruno, c.tool, c.args, c.code)
 		}
 		// Nor can the reply cite it, from the stage or from the other project.
 		for _, cited := range []string{annas, private} {
-			say(e.refused(t, inboxE2EAnna, "mctl_stage_collab_reply", inboxE2EReplyArgs(r, collab.OutcomeAnswered,
-				"Heron answer: see the operations notes.", inboxE2ECite(cited, inboxE2EUnselected, 0, 0)), "collab_citation_invalid"))
+			e.refused(t, inboxE2EAnna, "mctl_stage_collab_reply", inboxE2EReplyArgs(r, collab.OutcomeAnswered,
+				"Heron answer: see the operations notes.", inboxE2ECite(cited, inboxE2EUnselected, 0, 0)), "collab_citation_invalid")
 		}
 		staged := e.draft(t, inboxE2EAnna, r, collab.OutcomeInsufficientEvidence, "Heron answer: the shared snapshot does not say.")
 		p := e.offered(t, inboxE2EAnna, staged.DecideURL)
-		say(p.text())
 		e.done(t, p, "approve")
 		got, text := e.status(t, inboxE2EBruno, r.ID)
-		say(text)
 		if got.Reply == nil || got.Reply.Outcome != collab.OutcomeInsufficientEvidence || len(got.Reply.Citations) != 0 {
 			t.Fatalf("status = %s", text)
 		}
-		if !strings.Contains(seen.String(), answer) {
+		e.heard = nil
+		if !strings.Contains(heard.String(), answer) || !strings.Contains(heard.String(), "Approve or reject this reply") {
 			t.Fatal("nothing was captured: nothing was checked")
 		}
-		if strings.Contains(strings.ToLower(seen.String()), inboxE2ESecret) {
-			t.Error("the question, reply, citation and status path holds the withheld fact")
+		if lower := strings.ToLower(heard.String()); strings.Contains(lower, inboxE2ESecret) {
+			i := strings.Index(lower, inboxE2ESecret)
+			t.Errorf("an answer on the question, reply, citation and status path holds the withheld fact: ...%s...",
+				lower[max(0, i-200):min(len(lower), i+100)])
 		}
 		// In the database it is in those two snapshots and in no request or
 		// event.
