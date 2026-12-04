@@ -35,9 +35,10 @@ const requestPurgeBatch = 50
 // A store that does not allow OperationAsk evaluates no R. Besides deleting by
 // time it only deletes the content of requests in archived projects: that a
 // project is archived is stored, and archiving is how an owner deletes content
-// while the inbox is off. No state changes with it. Where the table was never created there is nothing to do. Anything that
-// cannot be read is an error; the purge goes on with what it can and reports
-// both.
+// while the inbox is off. No state changes with it.
+//
+// Where the table was never created there is nothing to do. Anything that cannot
+// be read is an error; the purge goes on with what it can and reports both.
 func (s *Store) PurgeRequestContent(ctx context.Context) (int64, error) {
 	exists, err := s.requestsExist(ctx)
 	if err != nil || !exists {
