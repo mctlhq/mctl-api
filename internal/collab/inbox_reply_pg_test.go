@@ -252,6 +252,12 @@ func TestPGStageReplyRefusals(t *testing.T) {
 		}, ErrCitationInvalid},
 		"prohibited text": {func(in *ReplyInput) { in.Text = "use " + secret }, ErrProhibitedContent},
 		"NUL in text":     {func(in *ReplyInput) { in.Text = "a\x00b" }, ErrProhibitedContent},
+		// A shape is refused ahead of anything the record could say.
+		"text not UTF-8 under another fence": {func(in *ReplyInput) { in.Text, in.ClaimFence = "\xff", in.ClaimFence+1 }, ErrInvalid},
+		"source not UTF-8 under another fence": {func(in *ReplyInput) {
+			one(func(c *Citation) { c.SourceID = "\xff" })(in)
+			in.ClaimFence++
+		}, ErrCitationInvalid},
 		// State and fence come before content.
 		"prohibited text under another fence": {func(in *ReplyInput) { in.Text, in.ClaimFence = secret, in.ClaimFence+1 }, ErrStaleFence},
 	} {
