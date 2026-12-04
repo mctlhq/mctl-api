@@ -23,9 +23,9 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// purgeBatch bounds the requests one purge fence runs R on, so that a project
+// requestPurgeBatch bounds the requests one purge fence runs R on, so that a project
 // with much content still fits a call budget.
-const purgeBatch = 50
+const requestPurgeBatch = 50
 
 // PurgeRequestContent deletes the question, draft and reply of requests: 30
 // days after they ended, or after their deadline if they never did, and for any
@@ -146,7 +146,7 @@ func (s *Store) purgeLost(ctx context.Context) (int64, error) {
 				batch, n = nil, 0
 				var err error
 				batch, err = queryRequests(ctx, tx, `WHERE project_id = $1 AND id > $2 AND state = ANY($3) AND `+
-					requestHasContentSQL+` ORDER BY id LIMIT $4`, p.ID, after, voidableRequestStates, purgeBatch)
+					requestHasContentSQL+` ORDER BY id LIMIT $4`, p.ID, after, voidableRequestStates, requestPurgeBatch)
 				if err != nil {
 					return err
 				}
@@ -158,7 +158,7 @@ func (s *Store) purgeLost(ctx context.Context) (int64, error) {
 			} else {
 				total += int64(n)
 			}
-			if len(batch) < purgeBatch {
+			if len(batch) < requestPurgeBatch {
 				break
 			}
 			after = batch[len(batch)-1].id

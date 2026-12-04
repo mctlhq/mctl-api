@@ -278,14 +278,6 @@ func (e *inboxEnv) wantLost(id string) {
 	}
 }
 
-func wantDenied(t *testing.T, err error, reason Reason) {
-	t.Helper()
-	var de *DeniedError
-	if !errors.As(err, &de) || de.Reason != reason {
-		t.Fatalf("got %v, want denial %s", err, reason)
-	}
-}
-
 func TestPGInboxSchema(t *testing.T) {
 	e := newEnv(t)
 	name, params := e.freshSchema()

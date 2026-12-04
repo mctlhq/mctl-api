@@ -923,9 +923,9 @@ func TestPGPurgeBatches(t *testing.T) {
 	ctx := context.Background()
 	p, b := e.pair()
 	r := e.ask(p, b)
-	e.clone(r.ID, 2*purgeBatch+5)
+	e.clone(r.ID, 2*requestPurgeBatch+5)
 	e.gate.publish(p.ID)
-	total := 2*purgeBatch + 6
+	total := 2*requestPurgeBatch + 6
 
 	var fences int
 	e.s.fenceHook = func(point string) {
@@ -940,12 +940,12 @@ func TestPGPurgeBatches(t *testing.T) {
 		}
 	}
 	n, err := e.s.PurgeRequestContent(ctx)
-	if !errors.Is(err, ErrSnapshotUnavailable) || n != int64(total-purgeBatch) {
+	if !errors.Is(err, ErrSnapshotUnavailable) || n != int64(total-requestPurgeBatch) {
 		t.Fatalf("with a failing batch: %d %v", n, err)
 	}
 	e.s.fenceHook = nil
 	n, err = e.s.PurgeRequestContent(ctx)
-	if err != nil || n != purgeBatch {
+	if err != nil || n != requestPurgeBatch {
 		t.Fatalf("the rest: %d %v", n, err)
 	}
 }

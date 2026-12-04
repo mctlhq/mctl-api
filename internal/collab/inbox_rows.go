@@ -90,14 +90,6 @@ func (r *requestRow) effective(now time.Time) string {
 	return effectiveState(r.state, r.claimFence, r.leaseExpiresAt, r.deadline, now)
 }
 
-func utcTime(t *time.Time) *time.Time {
-	if t == nil {
-		return nil
-	}
-	u := t.UTC()
-	return &u
-}
-
 func deref(s *string) string {
 	if s == nil {
 		return ""
