@@ -82,19 +82,40 @@ CREATE TABLE IF NOT EXISTS collab_events (
   PRIMARY KEY (project_id, seq));
 `
 
-// ensureSchema creates the tables in one transaction under a schema advisory
-// lock so replicas starting together do not race the DDL.
-func ensureSchema(ctx context.Context, pool *pgxpool.Pool) error {
+// Feature names used in schema errors.
+const (
+	featureSnapshots = "snapshots"
+	featureInbox     = "inbox"
+)
+
+// featureDDL is the schema of one optional feature. Once such a constant has
+// merged to main it is append-only: later changes are idempotent ALTER TABLE
+// ... ADD COLUMN IF NOT EXISTS or CREATE INDEX IF NOT EXISTS statements, safe
+// beside a replica running the previous image.
+type featureDDL struct{ name, ddl string }
+
+// ensureSchema creates the base tables and the tables of the selected features
+// in one transaction under a schema advisory lock so replicas starting
+// together do not race the DDL.
+func ensureSchema(ctx context.Context, pool *pgxpool.Pool, features ...featureDDL) error {
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("collab: begin schema: %w", err)
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer rollback(ctx, tx)
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('collab-schema'))`); err != nil {
 		return fmt.Errorf("collab: schema lock: %w", err)
 	}
 	if _, err := tx.Exec(ctx, schema); err != nil {
 		return fmt.Errorf("collab: create schema: %w", err)
+	}
+	for _, f := range features {
+		if f.ddl == "" {
+			continue
+		}
+		if _, err := tx.Exec(ctx, f.ddl); err != nil {
+			return fmt.Errorf("collab: create %s schema: %w", f.name, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("collab: commit schema: %w", err)

@@ -276,3 +276,84 @@ func TestRefreshDoesNotKeepAnIOError(t *testing.T) {
 		t.Fatal("an unreadable tenant did not fail the role read")
 	}
 }
+
+// The loaded read never builds a snapshot: where MemberRolesForPrincipal
+// would read the checkout it reports "not observed", and the load that reads
+// for it makes it answer.
+func TestLoadedPrincipalRolesReadNothing(t *testing.T) {
+	dir, r := syncedRepo(t)
+	writeTenantYAML(t, dir, "acme", keyedAcmeYAML)
+	notObserved := func(what string) {
+		t.Helper()
+		before := r.principals.Load()
+		roles, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob)
+		if !errors.Is(err, errMembershipNotObserved) || roles != nil {
+			t.Fatalf("%s: %q, %v; want not observed", what, roles, err)
+		}
+		if r.principals.Load() != before {
+			t.Fatalf("%s: the loaded read built a snapshot", what)
+		}
+	}
+	answers := func(what string, want [][]string) {
+		t.Helper()
+		roles, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob)
+		if err != nil || !reflect.DeepEqual(roles, want) {
+			t.Fatalf("%s: %q, %v; want %q", what, roles, err, want)
+		}
+	}
+
+	notObserved("no snapshot")
+	r.LoadPrincipalMembership()
+	answers("loaded", [][]string{{"developer"}})
+
+	// A new sync with nothing loaded for it: the previous snapshot must not
+	// answer while the checkout is free to be read.
+	writeTenantYAML(t, dir, "acme", "tenant:\n  name: acme\n")
+	r.lastSync.Store(time.Now().UnixNano())
+	notObserved("a newer sync")
+
+	// While a refresh holds the checkout the previous snapshot answers, as it
+	// does for MemberRolesForPrincipal, and neither call waits.
+	func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		withinDeadline(t, "loaded reads", func(errorf func(string, ...any)) {
+			r.LoadPrincipalMembership()
+			roles, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob)
+			if err != nil || !reflect.DeepEqual(roles, [][]string{{"developer"}}) {
+				errorf("during a refresh: %q, %v", roles, err)
+			}
+		})
+	}()
+	r.LoadPrincipalMembership()
+	answers("the newer sync, loaded", nil)
+
+	// A stale sync is refused, loaded or not.
+	r.lastSync.Store(time.Now().Add(-CheckoutMaxAge - time.Minute).UnixNano())
+	r.LoadPrincipalMembership()
+	if _, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob); err == nil {
+		t.Fatal("a stale checkout answered")
+	}
+}
+
+// A load that hits an I/O error keeps nothing, and the next one reads again:
+// the loaded read does not stay unavailable once the checkout is readable.
+func TestLoadPrincipalMembershipRetriesAnIOError(t *testing.T) {
+	dir, r := syncedRepo(t)
+	tenants := filepath.Join(dir, "platform-gitops", "tenants")
+	if err := os.RemoveAll(tenants); err != nil {
+		t.Fatal(err)
+	}
+	r.LoadPrincipalMembership()
+	if _, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob); !errors.Is(err, errMembershipNotObserved) {
+		t.Fatalf("after a failed load: %v, want not observed", err)
+	}
+	if miss, ok := errMembershipNotObserved.(interface{ NotLoaded() bool }); !ok || !miss.NotLoaded() {
+		t.Fatal("a snapshot that is not loaded does not say that a load may answer")
+	}
+	writeTenantYAML(t, dir, "acme", keyedAcmeYAML) // same sync
+	r.LoadPrincipalMembership()
+	if roles, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob); err != nil || !reflect.DeepEqual(roles, [][]string{{"developer"}}) {
+		t.Fatalf("after the repair: %q, %v", roles, err)
+	}
+}

@@ -152,10 +152,55 @@ Record a pilot run in `docs/collaboration-pilot-record.md`.
 
 ## Fence contract for M2/M3
 
-A later slice that acts on a project must call `Access` and compare the
-`authority_revision` of the returned decision with the one it holds. A changed
-revision (revocation, leave, archive, owner losing the tenant `owner` role) means
-the earlier decision is void and the action is refused.
+`Access` is a point-in-time decision: it takes no lock and reads the owner role
+after its transaction ends. It never allows the project owner. An operation that
+releases protected content or changes snapshot or request state therefore does
+not rely on an earlier `Access` answer. It runs in one transaction (`withFence`
+in `internal/collab/fence.go`) that locks the project row `FOR UPDATE`, reads the
+clock after the lock and decides everything again: archive, membership, grant
+state and expiry, owner role, and the state of what is released.
+
+`authority_revision` alone is never sufficient. It is raised only by a grant
+revoke, a member removal or leave, an invitation revoke and a project archive. A
+grant expiring and the owner losing the tenant `owner` role do not raise it.
+Whoever holds earlier evidence needs a full re-evaluation that allows, and in
+addition the same grant ids, the same revision and the same snapshot reference.
+
+The guarantee is this and no more. A release and a revoke each linearize at
+commit and hold the same row lock, so after a revoke, removal, archive or unshare
+call has returned success, no release linearized later succeeds. Bytes of an
+earlier release may still be in transit (at most 30 seconds). Loss of the owner
+role is a fact outside the database: it takes effect within the staleness bound
+of the gitops snapshot (about 1 minute, at most 10). A role that cannot be read
+is 503 `collab_role_unavailable`, never an allow and never "not found".
+
+A fence reads no file under the lock: it decides the owner role from memory
+only. A bounded fence that finds no usable gitops membership snapshot rolls back,
+loads one while it holds no turn, connection or lock, and decides everything
+again, once. If nothing usable is loaded then, the role is unavailable. A fence
+that needs no owner role reads no file. A load takes the gitops checkout read
+lock, as `Access` does when it finds no snapshot, so a stalled file system holds
+up the calls that are loading, which can then outlast the call budget, and can
+delay the next gitops refresh.
+
+Releases and snapshot or request state changes run in bounded fences: at most one
+per project and `max(1, pool size - 2)` in total per replica and connection pool
+hold a connection. Connections are left for revocations and other callers only
+with a pool of at least 3; the pool is shared with other stores, so the two are
+not reserved for collaboration alone.
+They wait at most 2 seconds in total for that turn and at most 1.5 seconds in
+each lock wait, and a missed turn or lock wait is 503 `collab_busy`. The lock
+limit applies to every wait separately; the whole call is limited to 5 seconds
+(plus at most 2 seconds to roll back), and a call that runs out of that budget
+fails as an unavailable store instead.
+Fences that only take authority or content away (unshare, discard, refuse,
+cancel, reject) have neither a turn nor a lock limit. Changes to projects,
+invitations, memberships and grants do not run in a fence and are bounded only
+by the 5 second call budget.
+
+`agent.question.ask` is a separate operation from `agent.context.query`. A store
+refuses to request, confirm or allow it unless wiring enabled it, and nothing
+does so yet. Revoking a grant never depends on that.
 
 ## Test coverage matrix T1-T17
 

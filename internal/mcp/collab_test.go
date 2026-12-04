@@ -166,6 +166,12 @@ type fakeRoles struct{}
 func (fakeRoles) TryNamespacesForPrincipal(string) (gitops.PrincipalMembership, bool, error) {
 	return gitops.PrincipalMembership{}, false, nil
 }
+func (fakeRoles) LoadPrincipalMembership() {}
+
+func (m fakeRoles) LoadedMemberRolesForPrincipal(ns, prn string) ([][]string, error) {
+	return m.MemberRolesForPrincipal(ns, prn)
+}
+
 func (fakeRoles) MemberRolesForPrincipal(ns, prn string) ([][]string, error) {
 	if ns == "ta" {
 		return [][]string{{"owner"}}, nil

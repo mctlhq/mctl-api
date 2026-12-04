@@ -233,6 +233,42 @@ func collabErrorCode(err error, res collabResource, signerCode string) (int, str
 		return http.StatusConflict, "collab_limit_members"
 	case errors.Is(err, collab.ErrOwnerRoleUnavailable):
 		return http.StatusServiceUnavailable, collabCodeRoleUnavail
+	case errors.Is(err, collab.ErrAccessDenied):
+		return http.StatusForbidden, "collab_access_denied"
+	case errors.Is(err, collab.ErrBusy):
+		return http.StatusServiceUnavailable, "collab_busy"
+	case errors.Is(err, collab.ErrSnapshotNotFound):
+		return http.StatusNotFound, "collab_snapshot_not_found"
+	case errors.Is(err, collab.ErrSnapshotSuperseded):
+		return http.StatusConflict, "collab_snapshot_superseded"
+	case errors.Is(err, collab.ErrSnapshotUnavailable):
+		return http.StatusServiceUnavailable, "collab_snapshot_unavailable"
+	case errors.Is(err, collab.ErrDigestMismatch):
+		return http.StatusConflict, "collab_digest_mismatch"
+	case errors.Is(err, collab.ErrUnsafePath):
+		return http.StatusUnprocessableEntity, "collab_unsafe_path"
+	case errors.Is(err, collab.ErrProhibitedContent):
+		return http.StatusUnprocessableEntity, "collab_prohibited_content"
+	case errors.Is(err, collab.ErrContentTooLarge):
+		return http.StatusRequestEntityTooLarge, "collab_content_too_large"
+	case errors.Is(err, collab.ErrLimitSnapshots):
+		return http.StatusConflict, "collab_limit_snapshots"
+	case errors.Is(err, collab.ErrRequestNotFound):
+		return http.StatusNotFound, "collab_request_not_found"
+	case errors.Is(err, collab.ErrRequestClaimed):
+		return http.StatusConflict, "collab_request_claimed"
+	case errors.Is(err, collab.ErrStaleFence):
+		return http.StatusConflict, "collab_stale_fence"
+	case errors.Is(err, collab.ErrRequestClosed):
+		return http.StatusConflict, "collab_request_closed"
+	case errors.Is(err, collab.ErrAuthorityLost):
+		return http.StatusConflict, "collab_authority_lost"
+	case errors.Is(err, collab.ErrCitationInvalid):
+		return http.StatusUnprocessableEntity, "collab_citation_invalid"
+	case errors.Is(err, collab.ErrLimitRequests):
+		return http.StatusTooManyRequests, "collab_limit_requests"
+	case errors.Is(err, collab.ErrHopLimit):
+		return http.StatusConflict, "collab_hop_limit"
 	}
 	return http.StatusServiceUnavailable, collabCodeStoreUnavail
 }

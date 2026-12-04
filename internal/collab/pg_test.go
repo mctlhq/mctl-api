@@ -48,6 +48,12 @@ func (f *fakeRoles) MemberRolesForPrincipal(tenant, principalID string) ([][]str
 	return f.roles, f.err
 }
 
+func (f *fakeRoles) LoadPrincipalMembership() {}
+
+func (f *fakeRoles) LoadedMemberRolesForPrincipal(tenant, principalID string) ([][]string, error) {
+	return f.MemberRolesForPrincipal(tenant, principalID)
+}
+
 func (f *fakeRoles) set(roles [][]string, err error) {
 	f.mu.Lock()
 	f.roles, f.err = roles, err

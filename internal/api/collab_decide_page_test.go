@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/collab"
 )
@@ -375,6 +376,29 @@ func TestCollabPageLimitMembers(t *testing.T) {
 	got := e.confirm(ck, form, "accept")
 	if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "maximum number of members") {
 		t.Fatalf("confirm = %d %s", got.Code, got.Body.String())
+	}
+}
+
+// A pending grant for an operation this store does not allow is refused as
+// such, not reported as a store outage that a retry could fix.
+func TestCollabPageOperationNotAllowed(t *testing.T) {
+	e := newCollabPageEnv(t)
+	log := audit.NewLogger()
+	e.h.opts.AuditLog = log
+	e.store.writeErr = collab.ErrOperationNotAllowed
+	_, ck, form := e.signIn("grant", cpGrantID, "z-owner")
+	got := e.confirm(ck, form, "confirm")
+	if got.Code != http.StatusUnprocessableEntity || !strings.Contains(got.Body.String(), "not available on this server; nothing was decided") ||
+		strings.Contains(got.Body.String(), "Try again later") {
+		t.Fatalf("confirm = %d %s", got.Code, got.Body.String())
+	}
+	entries := log.List(10)
+	if len(entries) == 0 {
+		t.Fatal("no audit entry")
+	}
+	last := entries[0]
+	if last.Operation != "collab.page.grant.confirm" || last.Status != "failed" || last.RefusalCode != "collab_operation_not_allowed" {
+		t.Fatalf("audit = %+v", last)
 	}
 }
 

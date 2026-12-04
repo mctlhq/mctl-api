@@ -155,13 +155,32 @@ func (r *Reader) TryNamespacesForPrincipal(principalID string) (m PrincipalMembe
 // tenant's principal keys, is an error. Like NamespacesForPrincipal it
 // answers from the snapshot and never waits.
 func (r *Reader) MemberRolesForPrincipal(namespace, principalID string) ([][]string, error) {
+	return memberRolesFromView(r.principalView, namespace, principalID)
+}
+
+// LoadPrincipalMembership reads the checkout now if MemberRolesForPrincipal
+// would have to, so that a following LoadedMemberRolesForPrincipal can
+// answer. It reads files, and so must be called where a stalled read holds
+// nothing up. A read that fails is not kept; the following call reports that
+// nothing was observed.
+func (r *Reader) LoadPrincipalMembership() { r.principalView() }
+
+// LoadedMemberRolesForPrincipal is MemberRolesForPrincipal from what is
+// already in memory, for a caller that must do no file I/O, such as one
+// holding a database lock. Where MemberRolesForPrincipal would read the
+// checkout it returns an error: "not observed", never "not a member".
+func (r *Reader) LoadedMemberRolesForPrincipal(namespace, principalID string) ([][]string, error) {
+	return memberRolesFromView(r.loadedPrincipalView, namespace, principalID)
+}
+
+func memberRolesFromView(view func() (*principalSnapshot, bool), namespace, principalID string) ([][]string, error) {
 	if namespace == "" {
 		return nil, errors.New("member roles: namespace is required")
 	}
 	if !ValidPrincipalID(principalID) {
 		return nil, fmt.Errorf("member roles: invalid principal id %q", principalID)
 	}
-	s, ok := r.principalView()
+	s, ok := view()
 	if !ok {
 		return nil, errMembershipNotObserved
 	}
