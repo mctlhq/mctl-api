@@ -98,16 +98,34 @@ func TestPGStalledGateInAnAskLetsLeasesBeRenewed(t *testing.T) {
 // The same of a step on a running request, which shares that lock: a stall
 // under it would hold up the next ask, and every renewal queued behind the ask.
 func TestPGStalledGateInARunningStepHoldsUpNobody(t *testing.T) {
+	for name, step := range runningSteps() {
+		t.Run(name, func(t *testing.T) { stalledGateInARunningStep(t, step) })
+	}
+}
+
+// runningSteps are the steps that keep a running request open.
+func runningSteps() map[string]func(e *inboxEnv, r Request) error {
+	return map[string]func(*inboxEnv, Request) error{
+		"start": func(e *inboxEnv, r Request) error {
+			_, err := e.s.StartRequest(context.Background(), r.ID, r.RecipientPrincipal, r.ClaimFence)
+			return err
+		},
+		"stage reply": func(e *inboxEnv, r Request) error {
+			_, err := e.s.StageReply(context.Background(), e.sentinelReply(r))
+			return err
+		},
+	}
+}
+
+func stalledGateInARunningStep(t *testing.T, step func(e *inboxEnv, r Request) error) {
+	t.Helper()
 	e := newInbox(t)
 	ctx := context.Background()
 	other := e.running()
 	e.stallEachGateCall(func() (Project, func() error) {
 		p, b := e.pair()
 		r := e.start(e.claim(e.ask(p, b)))
-		return p, func() error {
-			_, err := e.s.StartRequest(ctx, r.ID, r.RecipientPrincipal, r.ClaimFence)
-			return err
-		}
+		return p, func() error { return step(e, r) }
 	}, func() {
 		p, b := e.pair()
 		asked := make(chan error, 1)
@@ -286,7 +304,6 @@ func TestPGFailedReadAheadOfAdmissionChangesNothing(t *testing.T) {
 // has to be loaded is loaded, and a snapshot that ends or a lock that comes late
 // leaves it as it is.
 func TestPGRunningStepDecidesAgainAfterAdmission(t *testing.T) {
-	ctx := context.Background()
 	type kit struct {
 		e     *inboxEnv
 		p     Project
@@ -319,39 +336,38 @@ func TestPGRunningStepDecidesAgainAfterAdmission(t *testing.T) {
 			want:   ErrBusy,
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			e := newInbox(t)
-			p := e.shared(e.prn())
-			b := e.member(p)
-			query, _ := e.allow(p, b)
-			r := e.start(e.claim(e.ask(p, b)))
-			k := kit{e, p, query}
-			if c.before != nil {
-				c.before(k)
-			}
-			before := e.dump()
-			call := func() error {
-				_, err := e.s.StartRequest(ctx, r.ID, p.OwnerPrincipal, r.ClaimFence)
-				return err
-			}
-			var err error
-			if name == "snapshot ends within the window" {
-				err = call()
-			} else {
-				err = e.beside(func() {
-					e.advance(time.Second)
-					if c.during != nil {
-						c.during(k)
-					}
-				}, call)
-			}
-			wantErr(t, err, c.want)
-			if c.lost {
-				e.wantLost(r.ID)
-			} else if got := e.dump(); got != before {
-				t.Fatalf("an undecided step changed something:\n%s\n%s", before, got)
-			}
-		})
+		for stepName, step := range runningSteps() {
+			t.Run(name+" / "+stepName, func(t *testing.T) {
+				e := newInbox(t)
+				p := e.shared(e.prn())
+				b := e.member(p)
+				query, _ := e.allow(p, b)
+				r := e.start(e.claim(e.ask(p, b)))
+				k := kit{e, p, query}
+				if c.before != nil {
+					c.before(k)
+				}
+				before := e.dump()
+				call := func() error { return step(e, r) }
+				var err error
+				if name == "snapshot ends within the window" {
+					err = call()
+				} else {
+					err = e.beside(func() {
+						e.advance(time.Second)
+						if c.during != nil {
+							c.during(k)
+						}
+					}, call)
+				}
+				wantErr(t, err, c.want)
+				if c.lost {
+					e.wantLost(r.ID)
+				} else if got := e.dump(); got != before {
+					t.Fatalf("an undecided step changed something:\n%s\n%s", before, got)
+				}
+			})
+		}
 	}
 }
 

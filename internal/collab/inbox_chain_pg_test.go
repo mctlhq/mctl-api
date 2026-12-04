@@ -396,10 +396,17 @@ func TestPGHopsStartAcrossALeaseEnd(t *testing.T) {
 	}
 }
 
-// The other order: a start that read its clock before the lease ended and then
+// The other order: a step that read its clock before the lease ended and then
 // waited for an admission reads it again, and does not revive the request the
 // admission may have taken for over.
 func TestPGRunningStepReadsTheClockAfterAdmission(t *testing.T) {
+	for name, step := range runningSteps() {
+		t.Run(name, func(t *testing.T) { runningStepAcrossAnAdmission(t, step) })
+	}
+}
+
+func runningStepAcrossAnAdmission(t *testing.T, step func(e *inboxEnv, r Request) error) {
+	t.Helper()
 	e := newInbox(t)
 	ctx := context.Background()
 	_, running := e.runningMiddle()
@@ -415,13 +422,10 @@ func TestPGRunningStepReadsTheClockAfterAdmission(t *testing.T) {
 	}
 	before := e.dump()
 	done := make(chan error, 1)
-	go func() {
-		_, err := e.s.StartRequest(ctx, running.ID, running.RecipientPrincipal, running.ClaimFence)
-		done <- err
-	}()
+	go func() { done <- step(e, running) }()
 	for deadline := time.Now().Add(5 * time.Second); e.advisoryWaiters() == 0; {
 		if time.Now().After(deadline) {
-			t.Fatal("the start did not wait for the admission")
+			t.Fatal("the step did not wait for the admission")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

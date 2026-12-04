@@ -95,25 +95,31 @@ func TestPGRequestTransitionTable(t *testing.T) {
 	refused := outcome{state: RequestStateRefused}
 	cancelled := outcome{state: RequestStateCancelled}
 	replay := func(state string) outcome { return outcome{state: state, replayed: true} }
-	calls := []string{"claim new key", "claim same key", "start", "start other fence", "refuse", "cancel"}
-	over := []outcome{closed, closed, closed, closed, closed, closed}
+	calls := []string{"claim new key", "claim same key", "start", "start other fence", "refuse", "cancel",
+		"stage", "stage other fence", "approve", "reject"}
+	over := []outcome{closed, closed, closed, closed, closed, closed, closed, closed, closed, closed}
+	staged := outcome{state: RequestStateAwaitingApproval}
 	want := map[string][]outcome{
-		"pending":                         {newClaim, newClaim, stale, stale, refused, cancelled},
-		"rejected back to pending":        {newClaim, newClaim, stale, stale, refused, cancelled},
-		"unclaimed past deadline":         over,
-		"pending again past deadline":     over,
-		"claimed":                         {{err: ErrRequestClaimed}, replay(RequestStateClaimed), started, stale, refused, cancelled},
-		"claim lease lapsed":              {newClaim, newClaim, stale, stale, refused, cancelled},
-		"claimed past deadline":           over,
-		"running":                         {{err: ErrRequestClaimed}, replay(RequestStateRunning), started, stale, refused, cancelled},
-		"running lease lapsed":            over,
-		"running past deadline":           over,
-		"awaiting approval":               {conflict, conflict, conflict, conflict, refused, cancelled},
+		"pending":                     {newClaim, newClaim, stale, stale, refused, cancelled, stale, stale, conflict, conflict},
+		"rejected back to pending":    {newClaim, newClaim, stale, stale, refused, cancelled, stale, stale, conflict, conflict},
+		"unclaimed past deadline":     over,
+		"pending again past deadline": over,
+		"claimed": {{err: ErrRequestClaimed}, replay(RequestStateClaimed), started, stale, refused, cancelled,
+			conflict, conflict, conflict, conflict},
+		"claim lease lapsed":    {newClaim, newClaim, stale, stale, refused, cancelled, stale, stale, conflict, conflict},
+		"claimed past deadline": over,
+		"running": {{err: ErrRequestClaimed}, replay(RequestStateRunning), started, stale, refused, cancelled,
+			staged, stale, conflict, conflict},
+		"running lease lapsed":  over,
+		"running past deadline": over,
+		"awaiting approval": {conflict, conflict, conflict, conflict, refused, cancelled,
+			replay(RequestStateAwaitingApproval), stale, {state: RequestStateCompleted}, {state: RequestStatePending}},
 		"awaiting approval past deadline": over,
-		"completed":                       over,
-		"refused":                         {closed, closed, closed, closed, replay(RequestStateRefused), closed},
-		"cancelled":                       {closed, closed, closed, closed, closed, replay(RequestStateCancelled)},
-		"authority lost":                  over,
+		"completed": {closed, closed, closed, closed, closed, closed,
+			replay(RequestStateCompleted), closed, replay(RequestStateCompleted), closed},
+		"refused":        {closed, closed, closed, closed, replay(RequestStateRefused), closed, closed, closed, closed, closed},
+		"cancelled":      {closed, closed, closed, closed, closed, replay(RequestStateCancelled), closed, closed, closed, closed},
+		"authority lost": over,
 	}
 
 	for _, sc := range scenarios {
@@ -149,6 +155,23 @@ func TestPGRequestTransitionTable(t *testing.T) {
 				got, err = e.s.RefuseRequest(ctx, r.ID, p.OwnerPrincipal, RefusalOutOfScope)
 			case "cancel":
 				got, err = e.s.CancelRequest(ctx, r.ID, b)
+			case "stage", "stage other fence":
+				view := row.view(e.clock())
+				view.ClaimFence = fence
+				if call == "stage other fence" {
+					view.ClaimFence++
+				}
+				got, err = e.s.StageReply(ctx, e.sentinelReply(view))
+			case "approve", "reject":
+				digest := deref(e.replyDigest(r.ID))
+				if digest == "" {
+					digest = ContentSHA256([]byte("no draft"))
+				}
+				if call == "approve" {
+					got, err = e.s.ApproveReply(ctx, r.ID, p.OwnerPrincipal, digest)
+				} else {
+					got, err = e.s.RejectReply(ctx, r.ID, p.OwnerPrincipal, digest)
+				}
 			}
 			w := want[sc.name][i]
 			if w.err != nil {
@@ -183,6 +206,31 @@ func TestPGRequestTransitionTable(t *testing.T) {
 				if wantReason := map[string]string{RequestStateRefused: RefusalOutOfScope}[w.state]; !w.replayed && got.Reason != wantReason {
 					t.Errorf("%s: reason %q", name, got.Reason)
 				}
+			case RequestStateAwaitingApproval, RequestStateCompleted:
+				if call == "claim same key" {
+					t.Errorf("%s: unexpected", name)
+				}
+				if got.Question != "" || got.Reply != nil || got.ReplyDigest != deref(e.replyDigest(r.ID)) || got.ReplyDigest == "" ||
+					got.Evidence.GrantID != after.askGrantID || !e.hasContent(r.ID) {
+					t.Errorf("%s: released %+v", name, got)
+				}
+				if (after.state == RequestStateCompleted) != (after.endedAt != nil) && !w.replayed {
+					t.Errorf("%s: ended %v", name, after.endedAt)
+				}
+				kind := map[string]string{"stage": "request_reply_staged", "approve": "request_completed"}[call]
+				if !w.replayed && e.events(r.ID, kind) != 1 {
+					t.Errorf("%s: events", name)
+				}
+			case RequestStatePending:
+				if call == "reject" {
+					if got.Question != "" || got.ReplyDigest != "" || e.replyDigest(r.ID) != nil || after.question == nil ||
+						after.claimKey != nil || after.leaseExpiresAt != nil || after.startedAt != nil || after.endedAt != nil ||
+						e.events(r.ID, "request_reply_rejected") != 1 {
+						t.Errorf("%s: left %+v", name, after)
+					}
+					break
+				}
+				t.Errorf("%s: unexpected pending", name)
 			default:
 				if got.Question != in.Question || got.Evidence.GrantID != after.askGrantID {
 					t.Errorf("%s: released %+v", name, got)
@@ -449,13 +497,27 @@ func TestPGRequestStatusParties(t *testing.T) {
 			return e.s.RefuseRequest(ctx, id, c, RefusalDeclined)
 		},
 		"cancel": func(id, c string) (Request, error) { return e.s.CancelRequest(ctx, id, c) },
+		"stage": func(id, c string) (Request, error) {
+			in := e.sentinelReply(r)
+			in.RequestID, in.Recipient, in.ClaimFence = id, c, 1
+			return e.s.StageReply(ctx, in)
+		},
+		"preview": func(id, c string) (Request, error) {
+			got, err := e.s.GetReplyPreviewFor(ctx, id, c)
+			if got.AuthorityLost || got.Cited != nil || got.Project != (ProjectFacts{}) {
+				t.Errorf("preview released %+v", got)
+			}
+			return got.Request, err
+		},
+		"approve": func(id, c string) (Request, error) { return e.s.ApproveReply(ctx, id, c, ContentSHA256(nil)) },
+		"reject":  func(id, c string) (Request, error) { return e.s.RejectReply(ctx, id, c, ContentSHA256(nil)) },
 	}
 	// The project is held by another transaction: nobody unbound reaches it.
 	tx := e.lockRow(p.ID)
 	for name, call := range calls {
 		callers := map[string]string{"third member": third, "stranger": e.prn()}
 		switch name {
-		case "claim", "start", "refuse":
+		case "claim", "start", "refuse", "stage", "preview", "approve", "reject":
 			callers["sender"] = b
 		case "cancel":
 			callers["recipient"] = e.owner
@@ -700,4 +762,14 @@ func TestPGEndedRequestsRunNoR(t *testing.T) {
 	if got := e.dump(); got != before {
 		t.Fatalf("an ended request changed:\n%s\n%s", before, got)
 	}
+}
+
+// replyDigest is the stored reply digest of a request.
+func (e *inboxEnv) replyDigest(id string) *string {
+	e.t.Helper()
+	var digest *string
+	if err := e.s.pool.QueryRow(context.Background(), `SELECT reply_digest FROM collab_requests WHERE id = $1`, id).Scan(&digest); err != nil {
+		e.t.Fatal(err)
+	}
+	return digest
 }
