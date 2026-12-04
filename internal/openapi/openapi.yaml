@@ -3293,7 +3293,9 @@ paths:
       summary: List recent platform operations
       description: |
         Returns the most recent 50 audit log entries — who ran what operation,
-        when, and which workflow was triggered.
+        when, and which workflow was triggered. Collaboration entries
+        (operation collab.*) are returned to platform admins and to the
+        principals the entry names as caller, owner or recipient only.
       tags: [Audit]
       responses:
         '200':
