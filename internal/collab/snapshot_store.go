@@ -175,6 +175,19 @@ func sourcesOf(docs []storedDocument) []Source {
 	return out
 }
 
+// readSources reads the metadata of a snapshot's documents, without content.
+func readSources(ctx context.Context, tx pgx.Tx, snapshotID string) ([]Source, error) {
+	rows, err := tx.Query(ctx, `SELECT `+sourceCols+` FROM collab_snapshot_documents WHERE snapshot_id = $1`+sourceOrder, snapshotID)
+	if err != nil {
+		return nil, fmt.Errorf("collab: read sources: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Source])
+	if err != nil {
+		return nil, fmt.Errorf("collab: read sources: %w", err)
+	}
+	return out, nil
+}
+
 // verify recomputes every digest from the stored rows: each content digest from
 // its bytes, then the manifest digest from the metadata, which covers sizes and
 // line counts. Anything that no longer matches, a missing document included, is
@@ -185,9 +198,16 @@ func (r snapshotRow) verify(docs []storedDocument) error {
 			return ErrDigestMismatch
 		}
 	}
+	return r.verifySources(sourcesOf(docs))
+}
+
+// verifySources is the part of verify that needs no content: the manifest
+// digest recomputed from the document metadata. A release of metadata alone
+// needs no more.
+func (r snapshotRow) verifySources(sources []Source) error {
 	digest, err := ManifestDigest(ManifestInput{
 		ProjectID: r.ProjectID, Salt: r.Salt, BaseVersion: r.BaseVersion, RetainDays: r.RetainDays,
-		Audience: r.principals(), Documents: sourcesOf(docs),
+		Audience: r.principals(), Documents: sources,
 	})
 	// Stored rows that have no faithful manifest do not match the stored one.
 	if err != nil || digest != r.ManifestDigest {

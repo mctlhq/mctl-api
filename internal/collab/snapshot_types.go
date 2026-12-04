@@ -20,7 +20,7 @@ import (
 )
 
 // Types, limits, states and service interfaces of published snapshots
-// (mctl-api#1231). Nothing here is implemented yet.
+// (mctl-api#1231).
 
 // Fixed snapshot limits. They are never per-record fields.
 const (
