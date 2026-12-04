@@ -335,6 +335,11 @@ func isBreakSign(n *html.Node) bool {
 	return n.Type == html.ElementNode && n.Data == "i" && len(n.Attr) == 0 && n.FirstChild == nil
 }
 
+// isIsolate reports whether n is a left-to-right isolate of a stored label.
+func isIsolate(n *html.Node) bool {
+	return n.Type == html.ElementNode && n.Data == "bdi" && len(n.Attr) == 1 && n.Attr[0].Key == "dir" && n.Attr[0].Val == "ltr"
+}
+
 // shownRun reads the text of an element that holds only text, markers and, in a
 // <pre>, line break signs: one before every newline and nowhere else.
 func shownRun(t *testing.T, n *html.Node) (string, int) {
@@ -342,7 +347,24 @@ func shownRun(t *testing.T, n *html.Node) (string, int) {
 	var b strings.Builder
 	count := 0
 	signed := false // the node before is a line break sign
+	var nodes []*html.Node
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		if !isIsolate(c) {
+			nodes = append(nodes, c)
+			continue
+		}
+		// What is isolated reads as what stands there; it holds no newline.
+		if c.FirstChild == nil {
+			t.Fatal("an empty isolate")
+		}
+		for g := c.FirstChild; g != nil; g = g.NextSibling {
+			if g.Type == html.TextNode && strings.Contains(g.Data, "\n") {
+				t.Fatalf("a newline inside an isolate: %q", g.Data)
+			}
+			nodes = append(nodes, g)
+		}
+	}
+	for _, c := range nodes {
 		if signed && (c.Type != html.TextNode || !strings.HasPrefix(c.Data, "\n")) {
 			t.Fatalf("a line break sign before %q", c.Data)
 		}
@@ -664,10 +686,10 @@ func TestCollabPageUnknownKind(t *testing.T) {
 // not.
 func TestCollabPageM1Audit(t *testing.T) {
 	cases := []struct {
-		kind, id, idKey, stranger, recipient, signerCode, notFound string
+		kind, id, idKey, stranger, recipient, notFound string
 	}{
-		{"invitation", cpInvID, "invitation_id", "z-stranger", cpRecipient, "collab_wrong_recipient", "collab_invitation_not_found"},
-		{"grant", cpGrantID, "grant_id", "z-recipient", cpRecipient, "collab_not_owner", "collab_grant_not_found"},
+		{"invitation", cpInvID, "invitation_id", "z-stranger", cpRecipient, "collab_invitation_not_found"},
+		{"grant", cpGrantID, "grant_id", "z-recipient", cpRecipient, "collab_grant_not_found"},
 	}
 	for _, c := range cases {
 		t.Run(c.kind, func(t *testing.T) {
@@ -676,7 +698,7 @@ func TestCollabPageM1Audit(t *testing.T) {
 			e.h.opts.AuditLog = log
 			e.signIn(c.kind, c.id, c.stranger)
 			last := log.List(1)[0]
-			if last.RefusalCode != c.signerCode || last.Parameters[c.idKey] != c.id || last.Parameters["recipient_principal"] != "" {
+			if last.RefusalCode != c.notFound || last.Parameters[c.idKey] != c.id || last.Parameters["recipient_principal"] != "" {
 				t.Fatalf("stranger audit = %+v", last)
 			}
 			e.signIn(c.kind, c.id[:len(c.id)-1]+"W", "z-owner")
@@ -689,7 +711,7 @@ func TestCollabPageM1Audit(t *testing.T) {
 			}{
 				{nil, "succeeded", ""},
 				{collab.ErrNotFound, "denied", c.notFound},
-				{collab.ErrWrongSigner, "denied", "collab_wrong_recipient"},
+				{collab.ErrWrongSigner, "denied", c.notFound},
 			} {
 				e.store.writeErr = w.err
 				_, ck, form := e.signIn(c.kind, c.id, "z-owner")
@@ -938,10 +960,7 @@ func TestCollabPageM1ReadRefusals(t *testing.T) {
 	if unknown.Code != http.StatusNotFound {
 		t.Fatalf("unknown = %d", unknown.Code)
 	}
-	for _, k := range []struct{ kind, id, signerCode string }{
-		{"invitation", cpInvID, "collab_wrong_recipient"},
-		{"grant", cpGrantID, "collab_not_owner"},
-	} {
+	for _, k := range []struct{ kind, id string }{{"invitation", cpInvID}, {"grant", cpGrantID}} {
 		for _, c := range []struct {
 			name        string
 			err         error
@@ -949,8 +968,8 @@ func TestCollabPageM1ReadRefusals(t *testing.T) {
 			audit, code string
 		}{
 			{"not found", collab.ErrNotFound, http.StatusNotFound, "denied", "collab_" + k.kind + "_not_found"},
-			{"wrong signer", collab.ErrWrongSigner, http.StatusNotFound, "denied", k.signerCode},
-			{"not owner", collab.ErrNotOwner, http.StatusNotFound, "denied", "collab_not_owner"},
+			{"wrong signer", collab.ErrWrongSigner, http.StatusNotFound, "denied", "collab_" + k.kind + "_not_found"},
+			{"not owner", collab.ErrNotOwner, http.StatusNotFound, "denied", "collab_" + k.kind + "_not_found"},
 			{"unread", context.DeadlineExceeded, http.StatusServiceUnavailable, "error", "collab_store_unavailable"},
 		} {
 			t.Run(k.kind+"/"+c.name, func(t *testing.T) {
@@ -994,8 +1013,8 @@ func TestCollabPageM1DecisionRefusals(t *testing.T) {
 			audit, code string
 		}{
 			{collab.ErrNotFound, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_" + k.kind + "_not_found"},
-			{collab.ErrWrongSigner, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_wrong_recipient"},
-			{collab.ErrNotOwner, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_not_owner"},
+			{collab.ErrWrongSigner, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_" + k.kind + "_not_found"},
+			{collab.ErrNotOwner, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_" + k.kind + "_not_found"},
 			{collab.ErrStateConflict, http.StatusConflict, decided, "failed", "collab_state_conflict"},
 			{collab.ErrExpired, http.StatusConflict, decided, "failed", "collab_expired"},
 			{collab.ErrLimitMembers, http.StatusConflict, "The project already has the maximum number of members; nothing was decided.", "failed", "collab_limit_members"},

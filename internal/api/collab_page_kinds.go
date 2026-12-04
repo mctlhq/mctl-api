@@ -28,6 +28,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/bidi"
 )
 
 // collabPageKind is one sort of record the decide pages show and decide.
@@ -44,6 +46,9 @@ type collabPageKind struct {
 	// Identify names the record in an audit entry, which is written even when
 	// the record was never read.
 	Identify func(f *collabAuditFields, id string)
+	// Large marks a kind whose record holds whole documents in memory. The
+	// work on such a page is admitted per process, see admit.
+	Large bool
 }
 
 // collabPageRecord is one record as read for one signer.
@@ -72,6 +77,11 @@ type collabPageRecord struct {
 	// page answers it as a store failure.
 	Failure func(err error) (collabPageFailure, bool)
 
+	// Apart is a part of one line that holds stored free text and is drawn
+	// isolated, so that its direction cannot move the rest of the line. It is
+	// display only.
+	Apart collabApart
+
 	// viewDigestOnly is set for invitations and grants, whose shown digest
 	// predates Lines and Blocks and stays that of the View.
 	viewDigestOnly bool
@@ -95,6 +105,8 @@ type collabRefusal struct {
 }
 
 // collabReadNotFound answers a record that is unknown or not the signer's.
+// A caller can read the audit rows that name them, so a kind passes one code
+// for both: its own not-found code, never one that says the record exists.
 func collabReadNotFound(audit string) *collabRefusal {
 	return &collabRefusal{status: http.StatusNotFound, notFound: true, audit: audit}
 }
@@ -144,6 +156,99 @@ func (rec collabPageRecord) shownDigest() (string, error) {
 type collabPageBlock struct {
 	Heading  string
 	Segments []collabSegment
+
+	// heading and text say how Heading and the text of Segments are drawn:
+	// which parts are isolated from what stands beside them. Nil draws one
+	// run. They are not part of the shown digest, which holds the same text.
+	heading, text []collabPart
+}
+
+// collabPart is a part of the text of a block. An isolated one is a stored
+// label standing next to other text.
+type collabPart struct {
+	s        string
+	isolated bool
+}
+
+func collabPlain(s string) []collabPart { return []collabPart{{s: s}} }
+
+// collabLabel is a stored label, drawn so that its letters cannot move the
+// text beside it.
+func collabLabel(s string) []collabPart {
+	if s == "" {
+		return nil
+	}
+	return []collabPart{{s: s, isolated: true}}
+}
+
+// collabPath is a stored path with every component isolated, so that the
+// components and the separators between them are drawn in the order they are
+// stored in: two right-to-left names beside each other would otherwise change
+// places.
+func collabPath(path string) []collabPart {
+	var out []collabPart
+	for i, component := range strings.Split(path, "/") {
+		if i > 0 {
+			out = append(out, collabPart{s: "/"})
+		}
+		out = append(out, collabLabel(component)...)
+	}
+	return out
+}
+
+func collabJoin(parts []collabPart) string {
+	var b strings.Builder
+	for _, p := range parts {
+		b.WriteString(p.s)
+	}
+	return b.String()
+}
+
+// newCollabHeadedBlock is newCollabPageBlock for a heading that holds a stored
+// label.
+func newCollabHeadedBlock(heading []collabPart, text string) collabPageBlock {
+	b := newCollabPageBlock(collabJoin(heading), text)
+	b.heading = heading
+	return b
+}
+
+// newCollabPartsBlock is newCollabHeadedBlock for a text that holds stored
+// labels too.
+func newCollabPartsBlock(heading, text []collabPart) collabPageBlock {
+	b := newCollabHeadedBlock(heading, collabJoin(text))
+	b.text = text
+	return b
+}
+
+// collabPiece is a part of a block as it is drawn.
+type collabPiece struct {
+	Isolated bool
+	Segments []collabSegment
+}
+
+func collabPieces(parts []collabPart) []collabPiece {
+	out := make([]collabPiece, 0, len(parts))
+	for _, p := range parts {
+		out = append(out, collabPiece{Isolated: p.isolated, Segments: collabSegments(p.s)})
+	}
+	return out
+}
+
+// HeadingPieces is the heading as it is drawn. A heading may carry stored
+// data, such as the path of a document, so it hides nothing either.
+func (b collabPageBlock) HeadingPieces() []collabPiece {
+	if b.heading == nil {
+		return []collabPiece{{Segments: collabSegments(b.Heading)}}
+	}
+	return collabPieces(b.heading)
+}
+
+// TextPieces is the text of the block as it is drawn.
+func (b collabPageBlock) TextPieces() []collabPiece {
+	if b.text == nil {
+		return []collabPiece{{Segments: b.Segments}}
+	}
+	return collabPieces(b.text)
 }
 
 // collabSegment is a run of text as it is, or the marker of one character
@@ -222,15 +327,11 @@ func collabSegments(text string) []collabSegment {
 // are newlines. The page draws a sign before each of them.
 func (s collabSegment) Lines() []string { return strings.Split(s.Text, "\n") }
 
-// HeadingSegments is the heading as it is drawn. A heading may carry stored
-// data, such as the path of a document, so it hides nothing either.
-func (b collabPageBlock) HeadingSegments() []collabSegment { return collabSegments(b.Heading) }
-
 // CountLine says how many characters of the block, its heading included, are
 // shown as markers.
 func (b collabPageBlock) CountLine() string {
 	n := 0
-	for _, segments := range [][]collabSegment{b.HeadingSegments(), b.Segments} {
+	for _, segments := range [][]collabSegment{collabSegments(b.Heading), b.Segments} {
 		for _, s := range segments {
 			if s.Marker {
 				n++
@@ -238,4 +339,39 @@ func (b collabPageBlock) CountLine() string {
 		}
 	}
 	return "Characters shown as markers in this block: " + strconv.Itoa(n) + "."
+}
+
+// collabRightToLeft reports whether r makes a browser draw text out of the
+// order it is stored in: a right-to-left letter or an Arabic number. The
+// controls that do the same are all marked.
+func collabRightToLeft(r rune) bool {
+	p, _ := bidi.LookupRune(r)
+	switch p.Class() {
+	case bidi.R, bidi.AL, bidi.AN:
+		return true
+	}
+	return false
+}
+
+// DirectionLine warns that the block, its heading included, holds right-to-left
+// text, which is drawn as such: reordering it would make it unreadable. Empty
+// when the block holds none.
+func (b collabPageBlock) DirectionLine() string {
+	n := 0
+	for _, segments := range [][]collabSegment{collabSegments(b.Heading), b.Segments} {
+		for _, s := range segments {
+			if s.Marker {
+				continue
+			}
+			for _, r := range s.Text {
+				if collabRightToLeft(r) {
+					n++
+				}
+			}
+		}
+	}
+	if n == 0 {
+		return ""
+	}
+	return "Right-to-left characters in this block: " + strconv.Itoa(n) + ". They, and the digits, spaces and punctuation among them, are drawn from right to left, so what stands side by side on screen may be stored in another order."
 }

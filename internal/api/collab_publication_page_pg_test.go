@@ -231,9 +231,9 @@ func TestCollabPGPublicationOthersSeeNothing(t *testing.T) {
 	want := notFoundPage(t)
 	unknown := "csn_00000000000000000000000000"
 	for _, c := range []struct{ subject, id, code string }{
-		{"z-recipient", snap.ID, "collab_not_owner"},
-		{"z-stranger", snap.ID, "collab_not_owner"},
-		{"z-admin", snap.ID, "collab_not_owner"},
+		{"z-recipient", snap.ID, "collab_snapshot_not_found"},
+		{"z-stranger", snap.ID, "collab_snapshot_not_found"},
+		{"z-admin", snap.ID, "collab_snapshot_not_found"},
 		{"z-owner", unknown, "collab_snapshot_not_found"},
 		{"z-stranger", unknown, "collab_snapshot_not_found"},
 	} {

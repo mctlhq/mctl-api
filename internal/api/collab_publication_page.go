@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -188,7 +189,9 @@ func (v collabPublicationView) lines() []string {
 	if v.Version != 0 {
 		out = append(out, "Version: "+strconv.FormatInt(v.Version, 10))
 	}
-	if v.State == collab.SnapshotStateStaged {
+	if v.State == collab.SnapshotStateStaged && v.Archived {
+		out = append(out, "This stage belongs to an archived project: it can no longer be published, only discarded.")
+	} else if v.State == collab.SnapshotStateStaged {
 		if v.ReplacesVersion != 0 {
 			out = append(out, "Replaces: published version "+strconv.FormatInt(v.ReplacesVersion, 10)+". Publishing deletes its documents.")
 		} else {
@@ -233,24 +236,27 @@ func (v collabPublicationView) blocks(contents []string) []collabPageBlock {
 	for i := range v.Documents {
 		d := &v.Documents[i]
 		name := fmt.Sprintf("Document %d of %d", i+1, len(v.Documents))
-		meta := fmt.Sprintf("source_id: %s\npath: %s\nsection: %s\nrevision: %s\nkind: %s\nclassification: %s\nsize: %d bytes\nlines: %d\ncontent_sha256: %s",
-			d.SourceID, d.Path, d.Section, d.Revision, d.Kind, d.Classification, d.Size, d.Lines, d.ContentSHA256)
+		tail := fmt.Sprintf("\nkind: %s\nclassification: %s\nsize: %d bytes\nlines: %d\ncontent_sha256: %s",
+			d.Kind, d.Classification, d.Size, d.Lines, d.ContentSHA256)
 		if d.Kind == collab.SourceKindSummary {
-			meta += "\nnote: a summary is generated text, not authored evidence"
+			tail += "\nnote: a summary is generated text, not authored evidence"
 		}
-		out = append(out, newCollabPageBlock(name+": metadata", meta),
-			newCollabPageBlock(name+": content of "+d.Path, contents[i]))
+		meta := slices.Concat(collabPlain("source_id: "+d.SourceID+"\npath: "), collabPath(d.Path),
+			collabPlain("\nsection: "), collabLabel(d.Section), collabPlain("\nrevision: "), collabLabel(d.Revision), collabPlain(tail))
+		out = append(out, newCollabPartsBlock(collabPlain(name+": metadata"), meta),
+			newCollabHeadedBlock(slices.Concat(collabPlain(name+": content of "), collabPath(d.Path)), contents[i]))
 	}
 	return out
 }
 
-// allowed lists the decisions on the snapshot. An expired stage can no longer
-// be published, but can still be discarded.
+// allowed lists the decisions on the snapshot. An expired stage, and the stage
+// of an archived project, can no longer be published, but can still be
+// discarded: discarding only takes content away (contract C14).
 func (v collabPublicationView) allowed() []string {
 	switch {
-	case v.Archived || v.State != collab.SnapshotStateStaged:
+	case v.State != collab.SnapshotStateStaged:
 		return nil
-	case v.EffectiveState == collab.SnapshotStateStaged:
+	case !v.Archived && v.EffectiveState == collab.SnapshotStateStaged:
 		return []string{collabDecisionPublish, collabDecisionDiscard}
 	}
 	return []string{collabDecisionDiscard}
@@ -261,6 +267,7 @@ func (v collabPublicationView) allowed() []string {
 func publicationPageKinds(_ *collabDecider, svc collab.PublicationService) []collabPageKind {
 	return []collabPageKind{{
 		Kind: collabKindPublication, PathPrefix: collabPublicationPagePrefix, ValidID: collabSnapshotIDRe.MatchString,
+		Large:    true,
 		Identify: func(f *collabAuditFields, id string) { f.Extra["snapshot_id"] = id },
 		Read: func(ctx context.Context, id, signer string) (collabPageRecord, *collabRefusal) {
 			preview, err := svc.GetSnapshotPreviewFor(ctx, id, signer)
@@ -281,9 +288,15 @@ func publicationPageKinds(_ *collabDecider, svc collab.PublicationService) []col
 func collabPublicationRecord(svc collab.PublicationService, signer string, v collabPublicationView, contents []string) collabPageRecord {
 	// The audit entry of an applied decision states what the store answered.
 	state, version := v.EffectiveState, v.Version
+	allowed, title := v.allowed(), "Publish or discard this snapshot"
+	if v.Archived {
+		title = "Discard this snapshot"
+	}
 	return collabPageRecord{
-		View: v, Title: "Publish or discard this snapshot", Lines: v.lines(), Blocks: v.blocks(contents), Wide: true,
-		Archived: v.Archived, Allowed: v.allowed(), Buttons: collabPublicationButtons,
+		View: v, Title: title, Lines: v.lines(), Blocks: v.blocks(contents), Wide: true,
+		// The framework refuses the page of an archived project, which would
+		// also withhold the one decision such a page still has.
+		Archived: v.Archived && len(allowed) == 0, Allowed: allowed, Buttons: collabPublicationButtons,
 		// Ids, versions, states and counts only: never content, a path or
 		// another label, the title or the salt (contract C15).
 		Audit: func(f *collabAuditFields) {
@@ -327,10 +340,8 @@ func collabPublicationRecord(svc collab.PublicationService, signer string, v col
 // and a signer who does not own it read the same.
 func collabPublicationReadRefusal(id string, err error) *collabRefusal {
 	switch {
-	case errors.Is(err, collab.ErrNotFound):
+	case errors.Is(err, collab.ErrNotFound), errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
 		return collabReadNotFound(collabCodeSnapshotNotFound)
-	case errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
-		return collabReadNotFound(collabCodeNotOwner)
 	case errors.Is(err, collab.ErrBusy):
 		return &collabRefusal{status: http.StatusServiceUnavailable, msg: collabPublicationBusy, audit: collabCodeBusy}
 	case errors.Is(err, collab.ErrDigestMismatch):
@@ -346,10 +357,8 @@ func collabPublicationFailure(err error) (collabPageFailure, bool) {
 	status, code := collabErrorCode(err, collabResProject, collabCodeNotOwner)
 	f := collabPageFailure{Status: status, Code: code}
 	switch {
-	case errors.Is(err, collab.ErrNotFound):
+	case errors.Is(err, collab.ErrNotFound), errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
 		f.Code, f.NotFound = collabCodeSnapshotNotFound, true
-	case errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
-		f.Code, f.NotFound = collabCodeNotOwner, true
 	case errors.Is(err, collab.ErrStateConflict):
 		f.Message = collabPublicationConflict
 	case errors.Is(err, collab.ErrExpired):

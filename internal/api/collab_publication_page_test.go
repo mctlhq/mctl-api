@@ -82,6 +82,7 @@ func cpDefaultPreview(t *testing.T) collab.SnapshotPreview {
 // its owner as the store does and records what was decided.
 type fakePublications struct {
 	mu       sync.Mutex
+	reads    int
 	preview  collab.SnapshotPreview
 	readErr  error
 	applyErr error
@@ -91,6 +92,7 @@ type fakePublications struct {
 func (f *fakePublications) GetSnapshotPreviewFor(_ context.Context, id, signer string) (collab.SnapshotPreview, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reads++
 	switch {
 	case f.readErr != nil:
 		return collab.SnapshotPreview{}, f.readErr
@@ -118,6 +120,18 @@ func (f *fakePublications) PublishSnapshot(_ context.Context, id, signer, digest
 
 func (f *fakePublications) DiscardSnapshot(_ context.Context, id, signer string) (collab.Snapshot, error) {
 	return f.decide("discard "+id+" "+signer, collab.SnapshotStateDiscarded, 0)
+}
+
+func (f *fakePublications) read() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
+func (f *fakePublications) setReadErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readErr = err
 }
 
 func (f *fakePublications) decided() []string {
@@ -471,7 +485,9 @@ func TestCollabPublicationPageOffers(t *testing.T) {
 		{"superseded", "superseded", "superseded", false, 200, nil, false},
 		{"unshared", "unshared", "unshared", false, 200, nil, false},
 		{"discarded", "discarded", "discarded", false, 200, nil, false},
-		{"archived project", "staged", "staged", true, 409, nil, false},
+		{"stage of an archived project", "staged", "staged", true, 200, []string{"discard"}, false},
+		{"expired stage of an archived project", "staged", "expired", true, 200, []string{"discard"}, false},
+		{"publication of an archived project", "published", "published", true, 409, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			// The fake hands over documents whatever the state: the page shows
@@ -491,8 +507,14 @@ func TestCollabPublicationPageOffers(t *testing.T) {
 				t.Fatalf("statement about documents = %v", got)
 			}
 			expired := slices.Contains(pageLines(t, body), "This stage has expired: it can no longer be published, only discarded.")
-			if expired != (c.name == "expired stage") {
+			if expired != (c.name == "expired stage") && !c.archived {
 				t.Fatalf("expired stage statement = %v", expired)
+			}
+			if got := slices.Contains(pageLines(t, body), "This stage belongs to an archived project: it can no longer be published, only discarded."); got != (c.archived && c.state == "staged") {
+				t.Fatalf("archived stage statement = %v", got)
+			}
+			if c.archived && strings.Contains(body, "Publishing deletes") {
+				t.Fatal("an archived project speaks of publishing")
 			}
 			state := c.effective
 			if c.state != c.effective {
@@ -513,6 +535,11 @@ func TestCollabPublicationPageOffers(t *testing.T) {
 			} else if !slices.Contains(c.offered, "publish") {
 				if got := e.confirm(ck, form, "publish"); got.Code != http.StatusBadRequest || len(e.svc.decided()) != 0 {
 					t.Fatalf("publish of %s = %d %v", c.name, got.Code, e.svc.decided())
+				}
+				_, ck, form = e.open()
+				if got := e.confirm(ck, form, "discard"); got.Code != http.StatusOK ||
+					!slices.Equal(e.svc.decided(), []string{"discard " + cpSnapID + " " + cpOwner}) {
+					t.Fatalf("discard of %s = %d %v", c.name, got.Code, e.svc.decided())
 				}
 			}
 		})
@@ -552,7 +579,7 @@ func TestCollabPublicationPageNotYours(t *testing.T) {
 	for _, subject := range []string{"z-recipient", "z-stranger", "z-admin"} {
 		e := newPublicationEnv(t, cpDefaultPreview(t))
 		rec, _, _ := e.signIn(collabKindPublication, cpSnapID, subject)
-		same(subject, e, rec, "collab_not_owner", false)
+		same(subject, e, rec, "collab_snapshot_not_found", false)
 	}
 	e := newPublicationEnv(t, cpDefaultPreview(t))
 	rec, _, _ := e.signIn(collabKindPublication, "csn_01ARZ3NDEKTSV4RRFFQ69G5FAW", "z-owner")
@@ -563,8 +590,8 @@ func TestCollabPublicationPageNotYours(t *testing.T) {
 		code string
 	}{
 		{collab.ErrNotFound, "collab_snapshot_not_found"},
-		{collab.ErrWrongSigner, "collab_not_owner"},
-		{collab.ErrNotOwner, "collab_not_owner"},
+		{collab.ErrWrongSigner, "collab_snapshot_not_found"},
+		{collab.ErrNotOwner, "collab_snapshot_not_found"},
 	} {
 		e := newPublicationEnv(t, cpDefaultPreview(t))
 		e.svc.readErr = fmt.Errorf("wrapped: %w", c.err)
