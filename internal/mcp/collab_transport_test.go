@@ -185,6 +185,70 @@ func TestConnectSlowLoopbackReportsTransportTimeout(t *testing.T) {
 	}
 }
 
+// The WriteTimeout runs from the end of the request headers, so time spent
+// before the loopback call, in authentication or on a slow upload, shortens the
+// call: the answer still arrives. The numbers are about a tenth of the real ones.
+func TestConnectSlowRequestStillAnswersBeforeWriteTimeout(t *testing.T) {
+	const writeTimeout, budget, call, spent = 3 * time.Second, 2 * time.Second, 2 * time.Second, 1500 * time.Millisecond
+	for name, c := range map[string]struct{ auth, upload time.Duration }{
+		"slow upload":         {upload: spent},
+		"slow authentication": {auth: spent},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newCollabEnv(t, envOpts{writeTimeout: writeTimeout, answerBudget: budget, authDelay: c.auth, streamMCP: true})
+			e.srv.SetConnectTimeout(call)
+			e.rewire = func(w http.ResponseWriter, r *http.Request) bool {
+				slowBackend(r, 5*time.Second)
+				w.WriteHeader(http.StatusCreated)
+				return true
+			}
+			pr, pw := io.Pipe()
+			go func() {
+				time.Sleep(c.upload)
+				_, err := pw.Write(createCall("t"))
+				pw.CloseWithError(err)
+			}()
+			req, err := http.NewRequest(http.MethodPost, e.ts.URL+"/mcp", pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Host = auth.ConnectHost
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set("Authorization", "Bearer "+e.token(cPrnA))
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("the connection was dropped: %v", err)
+			}
+			defer resp.Body.Close() //nolint:errcheck
+			b, err := io.ReadAll(resp.Body)
+			if err != nil || !strings.Contains(string(b), "collab_transport_timeout:") {
+				t.Fatalf("= %d %s %v, want collab_transport_timeout", resp.StatusCode, b, err)
+			}
+		})
+	}
+}
+
+// The answer-by time only ever shortens a loopback call.
+func TestConnectLoopbackAnswerBy(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		slowBackend(r, 4*time.Second)
+	}))
+	defer ts.Close()
+	s := mctlmcp.NewServer(ts.URL, "")
+	for name, c := range map[string]struct{ call, by time.Duration }{
+		"answer-by first":    {call: 10 * time.Second, by: 200 * time.Millisecond},
+		"call timeout first": {call: 200 * time.Millisecond, by: 10 * time.Second},
+	} {
+		s.SetConnectTimeout(c.call)
+		start := time.Now()
+		_, err := s.ConnectCall(mctlmcp.WithConnectAnswerBy(connectCtx(), start.Add(c.by)), http.MethodGet, "/x", nil)
+		if took := time.Since(start); err == nil || !strings.HasPrefix(err.Error(), "collab_transport_timeout:") || took > 2*time.Second {
+			t.Errorf("%s: %v after %s", name, err, took)
+		}
+	}
+}
+
 func TestConnectLoopbackTimeoutVersusOtherFailures(t *testing.T) {
 	var mode string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

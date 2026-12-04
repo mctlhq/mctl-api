@@ -50,6 +50,7 @@ const (
 	collabCodeWrongRecip    = "collab_wrong_recipient"
 	collabCodeInvalid       = "collab_invalid"
 	collabCodeRateLimited   = "collab_rate_limited"
+	collabCodeBusy          = "collab_busy"
 	collabCodeRoleForbidden = "tenant_role_forbidden"
 )
 
@@ -236,7 +237,7 @@ func collabErrorCode(err error, res collabResource, signerCode string) (int, str
 	case errors.Is(err, collab.ErrAccessDenied):
 		return http.StatusForbidden, "collab_access_denied"
 	case errors.Is(err, collab.ErrBusy):
-		return http.StatusServiceUnavailable, "collab_busy"
+		return http.StatusServiceUnavailable, collabCodeBusy
 	case errors.Is(err, collab.ErrSnapshotNotFound):
 		return http.StatusNotFound, "collab_snapshot_not_found"
 	case errors.Is(err, collab.ErrSnapshotSuperseded):

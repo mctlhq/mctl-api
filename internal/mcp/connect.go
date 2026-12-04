@@ -30,11 +30,27 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth"
 )
 
-// ConnectCallTimeout is the deadline of one Connect loopback call. It stays
-// below the Connect request timeout and the server WriteTimeout, so a slow call
-// ends with an answer that says the outcome is unknown instead of a dropped
-// connection.
+// ConnectCallTimeout is the longest one Connect loopback call may take. It
+// stays below the Connect request timeout and the server WriteTimeout. The
+// WriteTimeout also covers what happened before the call, so a call ends
+// earlier when the request's answer-by time (WithConnectAnswerBy) comes first.
+// Either way a slow call ends with an answer that says the outcome is unknown
+// instead of a dropped connection.
 const ConnectCallTimeout = 20 * time.Second
+
+type connectAnswerByKey struct{}
+
+// WithConnectAnswerBy records the time by which the Connect loopback calls made
+// for a request must have ended, so that its answer can still be written.
+func WithConnectAnswerBy(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, connectAnswerByKey{}, t)
+}
+
+// ConnectAnswerBy is the time recorded by WithConnectAnswerBy.
+func ConnectAnswerBy(ctx context.Context) (time.Time, bool) {
+	t, ok := ctx.Value(connectAnswerByKey{}).(time.Time)
+	return t, ok
+}
 
 // connectResponseLimit is the largest loopback response a Connect tool relays.
 const connectResponseLimit = 4 << 20
@@ -166,7 +182,11 @@ func (s *Server) connectCall(ctx context.Context, method, path string, body any)
 	if tok == "" {
 		return nil, errConnectNoToken
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.connectTimeout)
+	deadline := time.Now().Add(s.connectTimeout)
+	if by, ok := ConnectAnswerBy(ctx); ok && by.Before(deadline) {
+		deadline = by
+	}
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	var reader io.Reader
 	if body != nil {

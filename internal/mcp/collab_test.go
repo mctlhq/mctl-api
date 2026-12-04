@@ -203,6 +203,12 @@ type envOpts struct {
 	noStore  bool
 	// writeTimeout is the WriteTimeout of the server under test.
 	writeTimeout time.Duration
+	// answerBudget replaces the Connect router's answer budget.
+	answerBudget time.Duration
+	// authDelay is spent in the authentication of POST /mcp.
+	authDelay time.Duration
+	// streamMCP hands the /mcp body to the router as it arrives, unrecorded.
+	streamMCP bool
 }
 
 func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
@@ -215,6 +221,9 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 	pa := &auth.PrincipalAuthz{Members: noAdmins{}, Admins: map[string]bool{}}
 	mw := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/mcp" {
+				time.Sleep(eo.authDelay)
+			}
 			tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 			u, err := e.o.ValidateJWT(tok)
 			if err != nil {
@@ -227,6 +236,10 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 	}
 	var router http.Handler
 	e.ts = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if eo.streamMCP && r.URL.Path == "/mcp" {
+			router.ServeHTTP(w, r)
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(strings.NewReader(string(b)))
 		e.mu.Lock()
@@ -244,7 +257,8 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 	e.srv = mctlmcp.NewServer(e.ts.URL, eo.apiToken)
 	opts := api.Options{OAuthServer: e.o, AuthMiddleware: mw, AuditLog: audit.NewLogger(),
 		TenantAuthzMode: api.TenantAuthzPrincipal, PrincipalMembership: fakeRoles{},
-		Connect: &api.ConnectRoutes{Ready: !eo.notReady, MCP: e.srv.NewConnectStreamableHTTPHandler()}}
+		Connect: &api.ConnectRoutes{Ready: !eo.notReady, MCP: e.srv.NewConnectStreamableHTTPHandler(),
+			AnswerBudget: eo.answerBudget}}
 	if !eo.noStore {
 		opts.CollabStore = e.store
 	}
