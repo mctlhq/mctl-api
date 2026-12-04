@@ -82,7 +82,7 @@ func TestPostgresLogger_ListSupport(t *testing.T) {
 
 // ListFeed leaves the collaboration rows a reader may not see out before the
 // limit, and keeps the ones that name the reader in any of the three roles.
-func TestPostgresLogger_ListFeed(t *testing.T) {
+func TestPostgresLogger_ListFeedCollabRows(t *testing.T) {
 	connStr := os.Getenv("TEST_DATABASE_URL")
 	if connStr == "" {
 		t.Skip("TEST_DATABASE_URL not set; skipping Postgres-backed audit test")

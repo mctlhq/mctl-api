@@ -240,7 +240,7 @@ func (failingFeedLog) ListFeed(context.Context, int, audit.CollabReader) ([]audi
 }
 
 // A feed that could not be read is not an empty feed.
-func TestAuditFeedReadFailureIsNotAnEmptyFeed(t *testing.T) {
+func TestCollabAuditFeedReadFailureIsNotAnEmptyFeed(t *testing.T) {
 	router, _ := auditRouter(failingFeedLog{audit.NewLogger()})
 	for _, path := range []string{"/api/v1/audit", "/api/v1/workflows", "/api/v1/agent-runs"} {
 		w := getAs(t, router, path, adminUser)
