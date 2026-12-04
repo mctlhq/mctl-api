@@ -445,6 +445,7 @@ func TestPGRequestKeyShapes(t *testing.T) {
 	before := e.dump()
 	for name, bad := range map[string]string{
 		"empty": "", "too long": strings.Repeat("k", 201), "not UTF-8": "k\xff", "NUL": "k\x00",
+		"newline": "k\n",
 	} {
 		in := askInput(p, b)
 		in.IdempotencyKey = bad

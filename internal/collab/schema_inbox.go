@@ -61,6 +61,8 @@ CREATE INDEX IF NOT EXISTS collab_requests_open_project ON collab_requests (proj
   WHERE state IN ('pending','claimed','running','awaiting_approval');
 CREATE INDEX IF NOT EXISTS collab_requests_open_recipient ON collab_requests (recipient_principal)
   WHERE state IN ('pending','claimed','running','awaiting_approval');
+CREATE INDEX IF NOT EXISTS collab_requests_open_sender ON collab_requests (sender_principal)
+  WHERE state IN ('pending','claimed','running','awaiting_approval');
 CREATE INDEX IF NOT EXISTS collab_requests_pinned ON collab_requests (project_id, snapshot_id)
   WHERE state IN ('pending','claimed','running','awaiting_approval','completed');
 CREATE INDEX IF NOT EXISTS collab_requests_content ON collab_requests (project_id, id)

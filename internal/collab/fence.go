@@ -42,8 +42,22 @@ import (
 //
 // Rules for fn: do no network or file I/O, take no other project lock and never acquire
 // a second pool connection (that includes calling Access or another Store
-// method that opens its own transaction). Lock order is the ask principal
-// advisory locks (sorted), the project row, then child rows.
+// method that opens its own transaction).
+//
+// Lock order:
+//  1. the ask principal advisory locks, in sorted order (asks only);
+//  2. the one project row;
+//  3. the ask admission advisory lock, one for all asks (asks only, and only
+//     one that passed its quotas);
+//  4. child rows of the locked project, and the new rows of it.
+//
+// An ask may write child rows of its project before it takes 3. No deadlock can
+// pass through 3: its holder waits for no lock another ask can hold. It has 1
+// and 2 already, takes no further project or principal lock, only reads the
+// other projects, without row locks, and writes only rows of its own project,
+// whose row lock it holds; a unique (sender, key) cannot be contended, because
+// asks of one sender are serialized by 1. Everything else (revocations, claims,
+// snapshot ends, purges) never takes 1 or 3.
 
 const (
 	// fenceSlotWait bounds the total wait for both slots of a bounded fence.
@@ -86,8 +100,9 @@ func (s *Store) withFence(ctx context.Context, projectID string, class fenceClas
 }
 
 // withAskFence is a bounded fence that first takes the advisory locks of the
-// sender and of the project owner, in sorted order, so that mutual and chained
-// asks across projects serialize without deadlocking.
+// sender and of the project owner, in sorted order, so that asks that share a
+// principal serialize across projects without deadlocking. Asks that share none
+// meet at the ask admission lock.
 func (s *Store) withAskFence(ctx context.Context, projectID, sender string, fn func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error) error {
 	if !validPrincipal(sender) {
 		return ErrInvalid
@@ -95,6 +110,20 @@ func (s *Store) withAskFence(ctx context.Context, projectID, sender string, fn f
 	return s.fenced(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx) (string, error) {
 		return s.lockAskPrincipals(ctx, tx, projectID, sender)
 	}, fn)
+}
+
+// lockAskAdmissionSQL is the one lock every ask admission takes, whoever asks
+// whom.
+const lockAskAdmissionSQL = `SELECT pg_advisory_xact_lock(hashtextextended('collab_ask_admission', 0))`
+
+// lockAskAdmission serializes the admission of all asks until tx ends. Only a
+// fence of withAskFence may call it, after the project row lock; see the lock
+// order above. The wait is bounded by the lock timeout of that fence.
+func lockAskAdmission(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, lockAskAdmissionSQL); err != nil {
+		return fmt.Errorf("collab: ask admission lock: %w", err)
+	}
+	return nil
 }
 
 // lockAskPrincipals takes both principal locks and returns the owner it locked.

@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -46,10 +48,11 @@ func askDigest(in AskInput) (string, error) {
 	return ContentSHA256(canon), nil
 }
 
-// validRequestKey is a usable idempotency key of a request. A zero byte is
-// valid UTF-8 but no text of the database, so it is refused here.
+// validRequestKey is a usable idempotency key of a request: the rule of a
+// stage key. A zero byte is valid UTF-8 but no text of the database, so
+// control characters are refused here.
 func validRequestKey(k string) bool {
-	return validKey(k) && utf8.ValidString(k) && !strings.ContainsRune(k, 0)
+	return validKey(k) && utf8.ValidString(k) && !strings.ContainsFunc(k, unicode.IsControl)
 }
 
 // askShape checks what needs no database and applies the default deadline.
@@ -195,8 +198,8 @@ func (s *Store) replayAsk(ctx context.Context, tx pgx.Tx, p *Project, r *request
 	return out, nil, nil
 }
 
-// admitAsk applies the quotas and the hop limit to a new ask of sender and
-// returns its hop.
+// admitAsk applies the quotas and the hop limit to a new ask of sender to the
+// owner of p and returns its hop.
 func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender string, now time.Time) (int, error) {
 	own, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND sender_principal = $2 AND state = ANY($3) ORDER BY id`,
 		p.ID, sender, openRequestStates)
@@ -229,31 +232,101 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 	if today >= MaxAsksPerSenderPerDay {
 		return 0, ErrLimitRequests
 	}
-	hop, err := askHop(ctx, tx, sender, now)
-	if err != nil {
-		return 0, err
-	}
-	if hop > MaxRequestHop {
-		return 0, ErrHopLimit
-	}
-	return hop, nil
+	// Last: what it takes is held to the end of the transaction.
+	return admitHop(ctx, tx, sender, p.OwnerPrincipal, now)
 }
 
-// askHop is one more than the deepest open request, in any project, whose
-// recipient is the new sender, and one if there is none. The other projects are
-// read without their locks: the ask locks of the principals serialize every
-// ask that could deepen a chain through sender.
-func askHop(ctx context.Context, tx pgx.Tx, sender string, now time.Time) (int, error) {
-	incoming, err := queryRequests(ctx, tx, `WHERE recipient_principal = $1 AND state = ANY($2)
-		AND authority_revision = (SELECT authority_revision FROM collab_projects p WHERE p.id = collab_requests.project_id)`,
-		sender, openRequestStates)
+// admitHop applies the hop limit to a new ask from sender to recipient and
+// returns the hop to store: two if an open request is addressed to sender, else
+// one.
+//
+// The ask is refused with ErrHopLimit if it would complete a chain of three
+// distinct open requests, in any projects, each one's recipient being the next
+// one's sender, wherever in the chain it would sit. A mutual pair is a chain of
+// two; a third request between the same two principals, in either direction,
+// completes a chain of three with it.
+//
+// It first takes the admission lock, which the fence holds until the ask has
+// committed, so that no other ask is admitted beside this one: two asks that
+// share no principal and no project can still be the two ends of one chain.
+// The other projects are read without their locks. What commits there beside
+// this read keeps a request open or ends it, and no call reopens one that is
+// over, with one exception of clocks: a step on a running request decided just
+// before its lease ended can commit after this read took the lease for lapsed.
+func admitHop(ctx context.Context, tx pgx.Tx, sender, recipient string, now time.Time) (int, error) {
+	if err := lockAskAdmission(ctx, tx); err != nil {
+		return 0, err
+	}
+	incoming, err := chainRequests(ctx, tx, chainByRecipient, []string{sender}, now)
 	if err != nil {
 		return 0, err
 	}
-	deepest := 0
-	open := openRows(incoming, now)
-	for i := range open {
-		deepest = max(deepest, open[i].hop)
+	outgoing, err := chainRequests(ctx, tx, chainBySender, []string{recipient}, now)
+	if err != nil {
+		return 0, err
 	}
-	return deepest + 1, nil
+	// The new request in the middle. One open request from recipient to sender
+	// is both neighbours of it and makes no third.
+	for i := range incoming {
+		for j := range outgoing {
+			if incoming[i].id != outgoing[j].id {
+				return 0, ErrHopLimit
+			}
+		}
+	}
+	// The new request last: something leads to what leads to sender.
+	if len(incoming) > 0 {
+		before, err := chainRequests(ctx, tx, chainByRecipient, principalsOf(incoming, func(r *requestRow) string { return r.sender }), now)
+		if err != nil {
+			return 0, err
+		}
+		if len(before) > 0 {
+			return 0, ErrHopLimit
+		}
+	}
+	// The new request first: something follows what follows recipient.
+	if len(outgoing) > 0 {
+		after, err := chainRequests(ctx, tx, chainBySender, principalsOf(outgoing, func(r *requestRow) string { return r.recipient }), now)
+		if err != nil {
+			return 0, err
+		}
+		if len(after) > 0 {
+			return 0, ErrHopLimit
+		}
+	}
+	if len(incoming) > 0 {
+		return MaxRequestHop, nil
+	}
+	return 1, nil
+}
+
+// Which end of a request chainRequests matches.
+const (
+	chainByRecipient = `recipient_principal = ANY($1)`
+	chainBySender    = `sender_principal = ANY($1)`
+)
+
+// chainRequests reads the requests, in any project, that count in a chain and
+// have one of principals at the end named by by: effectively open, and recorded
+// under the authority revision their project has now.
+func chainRequests(ctx context.Context, tx pgx.Tx, by string, principals []string, now time.Time) ([]requestRow, error) {
+	// No request past its deadline is effectively open; leaving those out in
+	// the statement keeps the read short while the admission lock is held.
+	rows, err := queryRequests(ctx, tx, `WHERE `+by+` AND state = ANY($2) AND deadline > $3
+		AND authority_revision = (SELECT authority_revision FROM collab_projects p WHERE p.id = collab_requests.project_id)`,
+		principals, openRequestStates, now)
+	if err != nil {
+		return nil, err
+	}
+	return openRows(rows, now), nil
+}
+
+// principalsOf lists the distinct principals end names on rows.
+func principalsOf(rows []requestRow, end func(*requestRow) string) []string {
+	out := make([]string, len(rows))
+	for i := range rows {
+		out[i] = end(&rows[i])
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -335,10 +334,9 @@ func TestPGHops(t *testing.T) {
 	}
 }
 
-// Two principals asking each other at once serialize on the principal locks.
+// Two principals asking each other at once serialize.
 func TestPGConcurrentMutualAsks(t *testing.T) {
 	e := newInbox(t)
-	ctx := context.Background()
 	other := e.replica(true)
 	for i := range 2 {
 		a, b := e.prn(), e.prn()
@@ -351,60 +349,13 @@ func TestPGConcurrentMutualAsks(t *testing.T) {
 		if i == 1 {
 			slices.Reverse(inputs)
 		}
-		atCommit, proceed := make(chan struct{}), make(chan struct{})
-		var once sync.Once
-		e.s.fenceHook = func(point string) {
-			if point == fencePointBeforeCommit {
-				once.Do(func() { close(atCommit); <-proceed })
-			}
-		}
-		var first, second Request
-		firstDone, secondDone := make(chan error, 1), make(chan error, 1)
-		go func() {
-			var err error
-			first, err = e.s.Ask(ctx, inputs[0])
-			firstDone <- err
-		}()
-		<-atCommit
-		go func() {
-			var err error
-			second, err = other.Ask(ctx, inputs[1])
-			secondDone <- err
-		}()
-		// The second waits for a principal lock; without them it would finish
-		// here, having seen no incoming request.
-		var early bool
-		var secondErr error
-		for deadline := time.Now().Add(5 * time.Second); ; {
-			var waiting int
-			if err := e.s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks
-				WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())`).Scan(&waiting); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case secondErr = <-secondDone:
-				early = true
-			default:
-			}
-			if waiting > 0 || early || time.Now().After(deadline) {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		close(proceed)
-		if err := recv(t, firstDone); err != nil {
-			t.Fatalf("first: %v", err)
-		}
-		if !early {
-			secondErr = recv(t, secondDone)
-		}
-		if secondErr != nil {
-			t.Fatalf("second: %v", secondErr)
+		first, second, firstErr, secondErr := e.raceAsks(other, inputs[0], inputs[1])
+		if firstErr != nil || secondErr != nil {
+			t.Fatalf("order %d: %v, %v", i, firstErr, secondErr)
 		}
 		if first.Hop != 1 || second.Hop != 2 {
 			t.Fatalf("order %d: hops %d %d", i, first.Hop, second.Hop)
 		}
-		e.s.fenceHook = nil
 	}
 }
 
