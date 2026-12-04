@@ -87,9 +87,9 @@ type CollabPageStore interface {
 	AcceptInvitation(ctx context.Context, id, signer string) (collab.Invitation, error)
 	DeclineInvitation(ctx context.Context, id, signer string) (collab.Invitation, error)
 	ConfirmGrant(ctx context.Context, id, signer string) (collab.Grant, error)
-	// Access is how the grant page learns that the store does not allow a
-	// grant's operation, so that it does not offer to confirm it.
-	Access(ctx context.Context, projectID, callerPrincipal, operation string, now time.Time) (collab.Decision, error)
+	// OperationAllowed is how the grant page learns that the store does not
+	// allow a grant's operation, so that it does not offer to confirm it.
+	OperationAllowed(operation string) bool
 }
 
 var _ CollabPageStore = (*collab.Store)(nil)
@@ -520,18 +520,11 @@ func (d *collabDecider) grantKind() collabPageKind {
 				Grantee: det.GranteePrincipal, Operation: det.Operation}
 			collabFacts(&v, det.Project)
 			rec := d.record(v)
-			// Only a decision that would be offered needs the store's answer.
-			// A refusal for any other reason says nothing about the operation:
-			// ConfirmGrant decides it.
-			if len(rec.Allowed) > 0 {
-				dec, err := d.opts.Store.Access(ctx, v.ProjectID, v.Grantee, v.Operation, d.now())
-				if err != nil {
-					return collabPageRecord{}, collabReadUnavailable(collabKindGrant, err)
-				}
-				if dec.Reason == collab.ReasonOperationNotAllowed {
-					rec.Allowed = nil
-					rec.Lines = append(rec.Lines, collabOperationUnavailable)
-				}
+			// ConfirmGrant remains the authority; this only avoids offering
+			// what it would refuse.
+			if len(rec.Allowed) > 0 && !d.opts.Store.OperationAllowed(v.Operation) {
+				rec.Allowed = nil
+				rec.Lines = append(rec.Lines, collabOperationUnavailable)
 			}
 			rec.Audit = func(f *collabAuditFields) {
 				f.ProjectID, f.OwnerPrincipal, f.RecipientPrincipal = v.ProjectID, v.OwnerPrincipal, v.Grantee

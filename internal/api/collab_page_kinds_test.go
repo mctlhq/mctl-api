@@ -26,11 +26,9 @@ import (
 	"github.com/mctlhq/mctl-api/internal/collab"
 )
 
-// Access answers that the operation is allowed as far as the page asks; the
-// operation tests wrap pageStore to answer otherwise.
-func (s *pageStore) Access(context.Context, string, string, string, time.Time) (collab.Decision, error) {
-	return collab.Decision{Reason: collab.ReasonNoGrant}, nil
-}
+// OperationAllowed allows every operation; the operation tests wrap pageStore
+// to answer otherwise.
+func (s *pageStore) OperationAllowed(string) bool { return true }
 
 func (e *collabPageEnv) shownDigest() string {
 	e.t.Helper()
@@ -200,10 +198,10 @@ func preBlocks(t *testing.T, body string) (texts []string, markers []int) {
 				}
 				hexa, ok := strings.CutPrefix(label, "U+")
 				v, err := strconv.ParseUint(hexa, 16, 32)
-				if !ok || err != nil || len(hexa) < 4 {
+				if !ok || err != nil || len(hexa) < 4 || v > utf8.MaxRune {
 					t.Fatalf("marker %q", label)
 				}
-				b.WriteRune(rune(v))
+				b.WriteRune(rune(v)) //nolint:gosec // G115: bounded by utf8.MaxRune above
 			default:
 				t.Fatalf("unexpected node in <pre>: %q", c.Data)
 			}
@@ -544,17 +542,16 @@ func TestCollabPageM1Audit(t *testing.T) {
 	}
 }
 
-// accessStore is pageStore with an answer to the grant page's question.
-type accessStore struct {
+// operationStore is pageStore with an answer to the grant page's question.
+type operationStore struct {
 	*pageStore
-	decision collab.Decision
-	err      error
-	asked    []string
+	allowed bool
+	asked   []string
 }
 
-func (s *accessStore) Access(_ context.Context, project, caller, operation string, _ time.Time) (collab.Decision, error) {
-	s.asked = append(s.asked, project+" "+caller+" "+operation)
-	return s.decision, s.err
+func (s *operationStore) OperationAllowed(operation string) bool {
+	s.asked = append(s.asked, operation)
+	return s.allowed
 }
 
 func TestCollabPageGrantSentence(t *testing.T) {
@@ -574,38 +571,36 @@ func TestCollabPageGrantSentence(t *testing.T) {
 }
 
 func TestCollabPageGrantOperationOffer(t *testing.T) {
-	env := func(s *accessStore) *collabPageEnv {
+	env := func(s *operationStore) *collabPageEnv {
 		e := newCollabPageEnv(t)
 		e.store.grant.Operation = collab.OperationAsk
 		s.pageStore = e.store
 		e.opts.Store = s
 		return e
 	}
-	s := &accessStore{decision: collab.Decision{Reason: collab.ReasonOperationNotAllowed}}
+	s := &operationStore{}
 	e := env(s)
 	rec, _, form := e.signIn("grant", cpGrantID, "z-owner")
 	if rec.Code != http.StatusOK || form.Get("challenge") != "" || strings.Contains(rec.Body.String(), `value="confirm"`) ||
 		!strings.Contains(rec.Body.String(), "not available on this server, so the grant cannot be confirmed here") {
 		t.Fatalf("not allowed: %d %s", rec.Code, rec.Body.String())
 	}
-	if want := e.store.grant.Project.ID + " " + cpRecipient + " " + collab.OperationAsk; !slices.Equal(s.asked, []string{want}) {
+	if !slices.Equal(s.asked, []string{collab.OperationAsk}) {
 		t.Fatalf("asked %q", s.asked)
 	}
 
-	// An answer that could not be read is not an allowed operation.
-	s = &accessStore{err: context.DeadlineExceeded}
-	e = env(s)
-	rec, _, form = e.signIn("grant", cpGrantID, "z-owner")
-	if rec.Code != http.StatusServiceUnavailable || form.Get("challenge") != "" {
-		t.Fatalf("unread: %d %s", rec.Code, rec.Body.String())
+	s = &operationStore{allowed: true}
+	rec, _, form = env(s).signIn("grant", cpGrantID, "z-owner")
+	if rec.Code != http.StatusOK || form.Get("challenge") == "" {
+		t.Fatalf("allowed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// A grant with nothing to offer does not depend on the question.
-	s = &accessStore{err: context.DeadlineExceeded}
+	// A grant with nothing to offer does not ask.
+	s = &operationStore{}
 	e = env(s)
 	e.store.grant.State, e.store.grant.EffectiveState = collab.StateActive, collab.StateActive
 	rec, _, _ = e.signIn("grant", cpGrantID, "z-owner")
-	if rec.Code != http.StatusOK || len(s.asked) != 0 {
+	if rec.Code != http.StatusOK || len(s.asked) != 0 || strings.Contains(rec.Body.String(), "not available on this server") {
 		t.Fatalf("active: %d %q", rec.Code, s.asked)
 	}
 }
