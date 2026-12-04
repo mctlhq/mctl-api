@@ -8383,7 +8383,7 @@ paths:
         '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '403': {description: 'collab_audience_refused, collab_caller_refused, collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '404': {description: 'collab_project_not_found, collab_snapshot_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '409': {description: 'collab_project_archived, collab_snapshot_superseded, collab_idempotency_conflict, collab_hop_limit', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '409': {description: 'collab_project_archived, collab_snapshot_superseded, collab_idempotency_conflict, collab_hop_limit, collab_authority_lost', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '413': {description: 'collab_content_too_large', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '422': {description: 'collab_operation_not_allowed, collab_prohibited_content', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '429': {description: 'collab_rate_limited, collab_limit_requests', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
@@ -8396,7 +8396,7 @@ paths:
       responses:
         '200': {description: 'ok', content: {application/json: {schema: {$ref: '#/components/schemas/CollabInboxPage'}}}}
         '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '403': {description: 'collab_audience_refused, collab_caller_refused', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused, collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '503': {description: 'connect_unavailable, collab_principal_unavailable, collab_store_unavailable, collab_role_unavailable, collab_busy, collab_snapshot_unavailable', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
   /api/v1/collab/requests/{id}:
@@ -8409,7 +8409,7 @@ paths:
       responses:
         '200': {description: 'ok', content: {application/json: {schema: {oneOf: [{$ref: '#/components/schemas/CollabInboxRequest'}, {$ref: '#/components/schemas/CollabInboxLostRequest'}]}}}}
         '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '403': {description: 'collab_audience_refused, collab_caller_refused', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused, collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '404': {description: 'collab_request_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '409': {description: 'collab_authority_lost, collab_digest_mismatch', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '429': {description: 'collab_rate_limited', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
@@ -8459,7 +8459,7 @@ paths:
         '200': {description: 'ok', content: {application/json: {schema: {oneOf: [{$ref: '#/components/schemas/CollabInboxRequest'}, {$ref: '#/components/schemas/CollabInboxLostRequest'}]}}}}
         '400': {description: 'collab_invalid', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '403': {description: 'collab_audience_refused, collab_caller_refused', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused, collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '404': {description: 'collab_request_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '409': {description: 'collab_project_archived, collab_stale_fence, collab_request_closed, collab_state_conflict, collab_authority_lost', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '413': {description: 'collab_content_too_large', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
@@ -8479,7 +8479,7 @@ paths:
         '200': {description: 'replay of the same reply', content: {application/json: {schema: {oneOf: [{$ref: '#/components/schemas/CollabInboxRequest'}, {$ref: '#/components/schemas/CollabInboxLostRequest'}]}}}}
         '400': {description: 'collab_invalid', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '401': {description: 'unauthenticated', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
-        '403': {description: 'collab_audience_refused, collab_caller_refused', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
+        '403': {description: 'collab_audience_refused, collab_caller_refused, collab_access_denied', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '404': {description: 'collab_request_not_found', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '409': {description: 'collab_project_archived, collab_stale_fence, collab_request_closed, collab_state_conflict, collab_authority_lost, collab_idempotency_conflict', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}
         '413': {description: 'collab_content_too_large', content: {application/json: {schema: {$ref: '#/components/schemas/CollabError'}}}}

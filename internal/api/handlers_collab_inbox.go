@@ -15,12 +15,15 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -201,10 +204,11 @@ func replyView(q collab.Request, caller string) *collabReplyView {
 
 // helpers
 
-// inboxBody reads one request body. The raw bytes are checked before the
-// decoder sees them (contract C4): encoding/json replaces invalid UTF-8 and
-// lone surrogates with U+FFFD and takes the last of two equal keys, so what was
-// sent would not be what is stored.
+// inboxBody reads one request body into dst, a pointer to a struct. The raw
+// bytes are checked before the decoder sees them (contract C4): encoding/json
+// replaces invalid UTF-8 and lone surrogates with U+FFFD, takes the last of two
+// equal keys and matches a key to a field whatever its case, so what was sent
+// would not be what is stored.
 func (in *collabInboxAPI) inboxBody(w http.ResponseWriter, r *http.Request, user *auth.User, op string, limit int64, dst any, f collabAuditFields) bool {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	var tooLarge *http.MaxBytesError
@@ -223,11 +227,64 @@ func (in *collabInboxAPI) inboxBody(w http.ResponseWriter, r *http.Request, user
 		in.invalid(w, r, user, op, "the request body is not strict JSON: "+err.Error(), f)
 		return false
 	}
+	const badShape = "the request body does not have the expected shape"
+	var tree any
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&tree) != nil {
+		in.invalid(w, r, user, op, badShape, f)
+		return false
+	}
+	// The name is one of dst's own, never the caller's spelling of it.
+	if name := inboxMisspelledField(tree, reflect.TypeOf(dst)); name != "" {
+		in.invalid(w, r, user, op, "the field "+name+" must be spelled exactly so", f)
+		return false
+	}
 	if json.Unmarshal(raw, dst) != nil {
-		in.invalid(w, r, user, op, "the request body does not have the expected shape", f)
+		in.invalid(w, r, user, op, badShape, f)
 		return false
 	}
 	return true
+}
+
+// inboxMisspelledField returns the name of a field of t that a member of v, at
+// any depth t describes, would be decoded into without being spelled as that
+// name; "" if there is none. encoding/json folds case as strings.EqualFold
+// does, so such a member could stand beside the exact one and replace its
+// value. A member that matches no field is ignored by the decoder and here.
+func inboxMisspelledField(v any, t reflect.Type) string {
+	switch t.Kind() {
+	case reflect.Pointer:
+		return inboxMisspelledField(v, t.Elem())
+	case reflect.Slice:
+		items, _ := v.([]any)
+		for _, item := range items {
+			if name := inboxMisspelledField(item, t.Elem()); name != "" {
+				return name
+			}
+		}
+	case reflect.Struct:
+		members, _ := v.(map[string]any)
+		for i := range t.NumField() {
+			field := t.Field(i)
+			name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+			if name == "" {
+				name = field.Name
+			}
+			for key, member := range members {
+				if key != name {
+					if strings.EqualFold(key, name) {
+						return name
+					}
+					continue
+				}
+				if nested := inboxMisspelledField(member, field.Type); nested != "" {
+					return nested
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // inboxFail answers a service refusal. The two refusals about a record are
@@ -262,9 +319,20 @@ func inboxShapedID(re *regexp.Regexp, id string) string {
 	return ""
 }
 
+// inboxAuditFence is the claim fence of q as an audit row states it, "" for
+// none. The view of a lost authority need not carry the fence, and the zero left
+// there was never read: written down, it would say the request was never
+// claimed.
+func inboxAuditFence(q collab.Request) string {
+	if q.ClaimFence == 0 && inboxAuthorityLost(q) {
+		return ""
+	}
+	return strconv.FormatInt(q.ClaimFence, 10)
+}
+
 func inboxRecordFields(q collab.Request) collabAuditFields {
 	f := inboxFields(q.ProjectID, "request_id", q.ID, "sender_principal", q.SenderPrincipal,
-		"snapshot_id", q.Snapshot.SnapshotID, "state", inboxState(q), "claim_fence", strconv.FormatInt(q.ClaimFence, 10))
+		"snapshot_id", q.Snapshot.SnapshotID, "state", inboxState(q), "claim_fence", inboxAuditFence(q))
 	f.RecipientPrincipal, f.GrantID = q.RecipientPrincipal, q.Evidence.GrantID
 	return f
 }
@@ -367,7 +435,9 @@ func (in *collabInboxAPI) list(w http.ResponseWriter, r *http.Request) {
 		n := "_" + strconv.Itoa(i+1)
 		f.Extra["request_id"+n] = q.ID
 		f.Extra["state"+n] = inboxState(q)
-		f.Extra["claim_fence"+n] = strconv.FormatInt(q.ClaimFence, 10)
+		if fence := inboxAuditFence(q); fence != "" {
+			f.Extra["claim_fence"+n] = fence
+		}
 	}
 	in.h.auditCollab(r, user, op, "succeeded", f)
 	writeJSON(w, http.StatusOK, map[string]any{"requests": items, "truncated": page.Truncated})

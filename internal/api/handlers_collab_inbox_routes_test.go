@@ -36,9 +36,12 @@ import (
 	"testing/iotest"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/collab"
+	"github.com/mctlhq/mctl-api/internal/openapi"
 )
 
 // collabInboxRouteCount is the number of REST routes mountInbox
@@ -345,8 +348,39 @@ func TestCollabInboxRawBytesRefused(t *testing.T) {
 			t.Errorf("%s surrogate = %d %s", c.route, rec.Code, rec.Body.String())
 		}
 	}
+	// A known field in another spelling, alone or beside the exact one:
+	// encoding/json folds case, Unicode included, and keeps the last, so an
+	// exact-key reader of the body would see something else than is stored.
+	for name, c := range map[string]struct{ route, body string }{
+		"second text":            {"reply", `{"claim_fence":2,"outcome":"insufficient_evidence","text":"first","TEXT":"second"}`},
+		"second question":        {"ask", `{"question":"first","Question":"second","idempotency_key":"k"}`},
+		"only spelling":          {"ask", `{"Question":"q","idempotency_key":"k"}`},
+		"second fence":           {"start", `{"claim_fence":2,"CLAIM_FENCE":7}`},
+		"escaped spelling":       {"start", `{"claim_fence":2,"\u0043laim_fence":7}`},
+		"long s":                 {"refuse", "{\"reason\":\"declined\",\"rea\u017fon\":\"unavailable\"}"},
+		"kelvin sign":            {"claim", "{\"idempotency_key\":\"a\",\"idempotency_\u212aey\":\"b\"}"},
+		"citations":              {"reply", `{"claim_fence":2,"outcome":"answered","text":"t","Citations":[]}`},
+		"inside a citation":      {"reply", `{"claim_fence":2,"outcome":"answered","text":"t","citations":[{"source_id":"a","Source_ID":"b"}]}`},
+		"inside a later one":     {"reply", `{"claim_fence":2,"outcome":"answered","text":"t","citations":[{},{"END_LINE":2}]}`},
+		"beside a mistyped twin": {"start", `{"Claim_Fence":"x","claim_fence":2}`},
+	} {
+		rt := inboxRouteNamed(c.route)
+		rec := h.do(rt.caller, rt.method, rt.path, c.body)
+		if rec.Code != 400 || collabCode(rec) != "collab_invalid" || !strings.Contains(rec.Body.String(), "must be spelled") {
+			t.Errorf("%s = %d %s", name, rec.Code, rec.Body.String())
+		}
+		if e := h.lastAudit(); e.Operation != "collab."+rt.op || e.RefusalCode != "collab_invalid" {
+			t.Errorf("%s audit = %+v", name, e)
+		}
+	}
 	if len(svc.calls) != 0 {
 		t.Fatalf("service called: %v", svc.calls)
+	}
+	// Members that are no field stay ignored, whatever they hold.
+	rt := inboxRouteNamed("reply")
+	body := `{"extra":{"TEXT":"x","Citations":[]},"Sender":"x","n":123456789012,"citations":[{"source_id":"a","Note":{"Source_ID":"b"}}],` + rt.body[1:]
+	if rec := h.do(rt.caller, rt.method, rt.path, body); rec.Code != rt.ok {
+		t.Errorf("unknown members = %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -640,12 +674,48 @@ func TestCollabInboxAuthorityLostViewHasNoDetail(t *testing.T) {
 	}
 }
 
-func TestCollabInboxErrors(t *testing.T) {
-	type refusal struct {
-		err    error
-		status int
-		code   string
+// A store that lost the authority may hand back no claim fence. The audit row
+// then states none: "0" would read as a request that was never claimed.
+func TestCollabInboxAuditOfBareLostRecord(t *testing.T) {
+	bare := collab.Request{ID: inboxRequest, ProjectID: inboxProject, SenderPrincipal: collabA, RecipientPrincipal: collabB,
+		State: collab.RequestStateAuthorityLost, EffectiveState: collab.RequestStateAuthorityLost}
+	fenced := bare
+	fenced.ClaimFence = 2
+	unclaimed := inboxSample(collab.RequestStatePending)
+	unclaimed.ClaimFence = 0
+	for name, c := range map[string]struct {
+		q     collab.Request
+		fence string // "" for no claim fence in the row
+	}{
+		"bare lost":       {bare, ""},
+		"lost with fence": {fenced, "2"},
+		"never claimed":   {unclaimed, "0"},
+	} {
+		for _, rt := range inboxRoutes(inboxRequest) {
+			h := newInboxHarness(t, &fakeCollabInbox{out: c.q, page: collab.RequestList{Items: []collab.Request{c.q}}})
+			inboxCallOK(t, h, rt)
+			key := "claim_fence"
+			if rt.name == "inbox" {
+				key = "claim_fence_1"
+			}
+			p := h.lastAudit().Parameters
+			if got, ok := p[key]; ok != (c.fence != "") || got != c.fence {
+				t.Errorf("%s %s: %s = %q (present %v), want %q", name, rt.name, key, got, ok, c.fence)
+			}
+		}
 	}
+}
+
+type inboxRefusal struct {
+	err    error
+	status int
+	code   string
+}
+
+// inboxRefusals lists, for each route, the refusals the service can answer it
+// with.
+func inboxRefusals() map[string][]inboxRefusal {
+	type refusal = inboxRefusal
 	var (
 		invalid     = refusal{collab.ErrInvalid, 400, "collab_invalid"}
 		noProject   = refusal{collab.ErrNotFound, 404, "collab_project_not_found"}
@@ -672,19 +742,56 @@ func TestCollabInboxErrors(t *testing.T) {
 		mismatch    = refusal{collab.ErrDigestMismatch, 409, "collab_digest_mismatch"}
 		broken      = refusal{errors.New("dial tcp: password hunter2"), 503, "collab_store_unavailable"}
 	)
-	byRoute := map[string][]refusal{
+	// A replayed ask releases the question again, so it can find the
+	// authority lost. A store that does not allow asking cannot decide R and
+	// answers every call that would run it with a denial.
+	return map[string][]refusal{
 		"ask": {invalid, noProject, archived, denied, notAllowed, noSnapshot, superseded, unavailable, role, busy,
-			prohibited, tooLarge, idem, quota, hop, broken},
-		"status": {noRequest, lost, role, busy, unavailable, mismatch, broken},
-		"inbox":  {role, busy, unavailable, broken},
+			lost, prohibited, tooLarge, idem, quota, hop, broken},
+		"status": {noRequest, denied, lost, role, busy, unavailable, mismatch, broken},
+		"inbox":  {denied, role, busy, unavailable, broken},
 		"claim": {invalid, noRequest, archived, denied, notAllowed, unavailable, role, busy, claimed, closed, conflict,
 			lost, quota, broken},
-		"start": {noRequest, archived, notAllowed, unavailable, role, busy, stale, closed, conflict, lost, broken},
-		"reply": {invalid, noRequest, archived, notAllowed, unavailable, role, busy, stale, closed, conflict, lost,
+		"start": {invalid, noRequest, archived, denied, notAllowed, unavailable, role, busy, stale, closed, conflict, lost,
+			broken},
+		"reply": {invalid, noRequest, archived, denied, notAllowed, unavailable, role, busy, stale, closed, conflict, lost,
 			citation, prohibited, tooLarge, idem, broken},
 		"refuse": {noRequest, closed, conflict, busy, broken},
 		"cancel": {noRequest, closed, conflict, busy, broken},
 	}
+}
+
+// The description of every route names each code the route can refuse with,
+// under its status.
+func TestCollabInboxOpenAPIRefusals(t *testing.T) {
+	var doc struct {
+		Paths map[string]map[string]struct {
+			Responses map[string]struct {
+				Description string `yaml:"description"`
+			} `yaml:"responses"`
+		} `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(openapi.Spec, &doc); err != nil {
+		t.Fatal(err)
+	}
+	byRoute := inboxRefusals()
+	for _, rt := range inboxRoutes("{id}") {
+		path := "/api/v1/collab" + strings.Replace(rt.path, inboxProject, "{id}", 1)
+		responses := doc.Paths[path][strings.ToLower(rt.method)].Responses
+		if len(responses) == 0 || len(byRoute[rt.name]) == 0 {
+			t.Fatalf("%s: %d responses, %d refusals", rt.name, len(responses), len(byRoute[rt.name]))
+		}
+		for _, c := range byRoute[rt.name] {
+			status := strconv.Itoa(c.status)
+			if !slices.Contains(strings.Split(responses[status].Description, ", "), c.code) {
+				t.Errorf("%s: %s %s is not described: %q", rt.name, status, c.code, responses[status].Description)
+			}
+		}
+	}
+}
+
+func TestCollabInboxErrors(t *testing.T) {
+	byRoute := inboxRefusals()
 	for _, rt := range inboxRoutes(inboxRequest) {
 		cases := byRoute[rt.name]
 		if len(cases) == 0 {
