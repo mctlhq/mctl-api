@@ -620,6 +620,10 @@ func TestPGAskUniqueViolationIsIdempotencyConflict(t *testing.T) {
 // Looking a request up, like discovering projects, takes a pool connection
 // before there is a fence. Stalled lookups of a bounded call leave the reserved
 // connections to a revocation all the same.
+//
+// This is not a race against the machine: the revocation starts once every call
+// either has given up or holds a connection, and stalled calls keep theirs far
+// longer than it is allowed to take, so one that waits for them fails.
 func TestPGStalledLookupsLeaveRoomForRevoke(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()
@@ -643,6 +647,7 @@ func TestPGStalledLookupsLeaveRoomForRevoke(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := e.store(params, WithInbox(), WithSnapshotGate(e.gate))
 			s.EnableAskOperation()
+			s.timeout = time.Minute // how long a stalled lookup keeps its connection
 			tx, err := e.s.pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -658,14 +663,31 @@ func TestPGStalledLookupsLeaveRoomForRevoke(t *testing.T) {
 				go func() { done <- call(s) }()
 			}
 			e.waitForLockWaiter()
-			time.Sleep(300 * time.Millisecond)
-			if n := s.pool.Stat().AcquiredConns(); n > 2 {
-				t.Errorf("connections held by stalled lookups = %d, want at most 2", n)
+			// Settled: each call has returned or holds a connection, or there is
+			// no connection left to hold.
+			var held int
+			for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				returned := len(done)
+				held = int(s.pool.Stat().AcquiredConns())
+				if returned+held >= calls || held == int(s.pool.Config().MaxConns) {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("calls did not settle: %d returned, %d connections held", returned, held)
+				}
 			}
-			rctx, cancel := context.WithTimeout(ctx, time.Second)
+			if held > 2 {
+				t.Errorf("connections held by stalled lookups = %d, want at most 2", held)
+			}
+			// Far beyond what a loaded machine needs, far below what a stalled
+			// lookup holds on for.
+			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			if _, _, err := s.RevokeGrant(rctx, grant.ID, elsewhere.OwnerPrincipal, false); err != nil {
 				t.Errorf("revoke beside stalled lookups: %v", err)
+			}
+			if len(done) == calls {
+				t.Error("no lookup was still stalled beside the revocation")
 			}
 			if err := tx.Rollback(ctx); err != nil {
 				t.Fatal(err)
