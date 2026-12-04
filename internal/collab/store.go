@@ -247,11 +247,11 @@ func uniqueViolationOn(err error, frag string) bool {
 
 func validPrincipal(p string) bool { return prnRe.MatchString(p) }
 
-func validKey(k string) bool { return k != "" && len(k) <= 200 }
+func validKey(k string) bool { return k != "" && len(k) <= MaxIdempotencyKeyBytes }
 
 func validTitle(t string) bool {
 	n := utf8.RuneCountInString(t)
-	return n >= 1 && n <= 200
+	return n >= 1 && n <= MaxProjectTitleRunes
 }
 
 func effective(state string, expiresAt, now time.Time, pending ...string) string {

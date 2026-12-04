@@ -248,6 +248,11 @@ The tools are the single source `collabToolRoutes` in `internal/mcp/collab.go`.
 No tool confirms an invitation or activates a grant; those happen only on the decide
 pages after a fresh interactive sign-in.
 
+The `operation` argument of `mctl_check_collab_access` and
+`mctl_request_collab_grant` lists the operations that can be granted:
+`agent.context.query`, and `agent.question.ask` only where the question inbox is
+mounted. The list informs the client; the REST route decides.
+
 ## Connect transport limits
 
 A `POST /mcp` body on the Connect host is read and checked before mcp-go decodes
@@ -289,6 +294,23 @@ not run in this slice.
 
 - Claude Code: `claude mcp add --transport http mctl-connect https://connect.mctl.ai/mcp`
 - Codex: add a remote MCP server entry with the URL `https://connect.mctl.ai/mcp`.
+
+Observed on 2026-12-04 in a local rehearsal with synthetic data. The server was
+a local stack and the clients got test bearer tokens, so neither
+`connect.mctl.ai` nor sign-in was exercised:
+
+- `codex exec` (codex-cli 0.172.0) with approval policy `never` refused
+  non-read-only MCP tools with `MCP tool call requires approval, but approval
+  policy is never`. The refused call did not reach the server. The tool ran once
+  the user had allowed it by name, with the per-run override
+  `-c mcp_servers.<server>.tools.<tool>.approval_mode="approve"`. Allow only the
+  tools the run needs. Note that `mctl_list_collab_inbox` is not read-only: it
+  records that the requests were listed. The same setting in `config.toml` was
+  not tried.
+- Interactive Codex was not tried.
+
+There is no supported way yet to put a Connect access token into a file for
+operator scripts.
 
 ## Onboarding steps
 
@@ -782,8 +804,10 @@ explicitly shareable data only.
 
 1. Each person adds the remote MCP server and signs in. Claude Code:
    `claude mcp add --transport http mctl-connect https://connect.mctl.ai/mcp`.
-   Codex: a remote MCP server entry with the same URL. `tools/list` shows 17
-   tools. Each reads their principal id with `mctl_get_collab_identity`.
+   Codex: a remote MCP server entry with the same URL; what `codex exec` was
+   seen to refuse is under [Connecting a client](#connecting-a-client).
+   `tools/list` shows 17 tools. Each reads their principal id with
+   `mctl_get_collab_identity`.
 2. The publishing colleague, who must hold the tenant `owner` role, creates a
    project with `mctl_create_collab_project`.
 3. They request an invitation (`mctl_request_collab_invitation`) and confirm it

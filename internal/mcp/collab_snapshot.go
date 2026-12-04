@@ -285,18 +285,24 @@ func (s *Server) collabSnapshotTools() []server.ServerTool {
 				"additionalProperties": false,
 				"required":             []string{"path", "kind", "classification", "content"},
 				"properties": map[string]any{
-					"path":     map[string]any{"type": "string", "description": "Relative path used as the label of the document; the server opens nothing."},
-					"section":  map[string]any{"type": "string", "description": "Optional section label within the path."},
-					"revision": map[string]any{"type": "string", "description": "Optional revision label, for example a commit id."},
-					"kind":     map[string]any{"type": "string", "enum": []string{collab.SourceKindOriginal, collab.SourceKindExcerpt, collab.SourceKindSummary}},
+					"path": map[string]any{"type": "string", "description": fmt.Sprintf(
+						`Relative "/"-separated path used as the label of the document, at most %d bytes; the server opens nothing `+
+							"and refuses names of secret files.", collab.MaxSourcePathBytes)},
+					"section": map[string]any{"type": "string", "description": fmt.Sprintf(
+						"Optional section label within the path, at most %d bytes; path and section together are unique.",
+						collab.MaxSourceSectionBytes)},
+					"revision": map[string]any{"type": "string", "description": fmt.Sprintf(
+						"Optional revision label, for example a commit id, at most %d bytes.", collab.MaxSourceRevisionBytes)},
+					"kind": map[string]any{"type": "string", "enum": []string{collab.SourceKindOriginal, collab.SourceKindExcerpt, collab.SourceKindSummary}},
 					"classification": map[string]any{"type": "string",
 						"enum": []string{collab.ClassificationPublic, collab.ClassificationInternal}},
-					"content": map[string]any{"type": "string", "description": "The exact text."},
+					"content": map[string]any{"type": "string", "description": "The exact text, not empty."},
 				},
 			})),
-		mcplib.WithNumber("retain_days", mcplib.Description(fmt.Sprintf("Days the published snapshot stays readable, %d to %d (default %d).",
-			collab.MinSnapshotRetainDays, collab.MaxSnapshotRetainDays, collab.MaxSnapshotRetainDays))),
-		collabKeyArg,
+		mcplib.WithInteger("retain_days", mcplib.Min(collab.MinSnapshotRetainDays), mcplib.Max(collab.MaxSnapshotRetainDays),
+			mcplib.Description(fmt.Sprintf("Days the published snapshot stays readable, %d to %d (default %d).",
+				collab.MinSnapshotRetainDays, collab.MaxSnapshotRetainDays, collab.MaxSnapshotRetainDays))),
+		collabPrintableKeyArg,
 	), func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		id, errRes := collabShapedArg(req, "project_id", collabProjectIDRe)
 		if errRes != nil {
@@ -391,8 +397,10 @@ func (s *Server) collabSnapshotTools() []server.ServerTool {
 		collabProjectIDArg,
 		collabSnapshotIDArg,
 		mcplib.WithString("source_id", mcplib.Required(), mcplib.Description(`Source id ("src_...").`)),
-		mcplib.WithNumber("start_line", mcplib.Description("First line, from 1; give it with end_line. Omit both for the whole source.")),
-		mcplib.WithNumber("end_line", mcplib.Description("Last line, inclusive; give it with start_line.")),
+		mcplib.WithInteger("start_line", mcplib.Min(0), mcplib.Max(collabMaxLineArg),
+			mcplib.Description("First line, from 1; give it with end_line. For the whole source omit both, or give 0 for both.")),
+		mcplib.WithInteger("end_line", mcplib.Min(0), mcplib.Max(collabMaxLineArg),
+			mcplib.Description("Last line, inclusive, not before start_line; give it with start_line.")),
 	), func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		id, errRes := collabShapedArg(req, "project_id", collabProjectIDRe)
 		if errRes != nil {

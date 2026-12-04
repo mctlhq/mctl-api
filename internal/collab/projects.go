@@ -30,7 +30,7 @@ func scanProject(row pgx.Row) (Project, error) {
 	if err := row.Scan(&p.ID, &p.OwnerPrincipal, &p.OwnerTenant, &p.Title, &p.AuthorityRevision, &p.CreatedAt, &p.ArchivedAt); err != nil {
 		return Project{}, err
 	}
-	p.CreatedAt = p.CreatedAt.UTC()
+	p.CreatedAt, p.ArchivedAt = p.CreatedAt.UTC(), utcTime(p.ArchivedAt)
 	return p, nil
 }
 

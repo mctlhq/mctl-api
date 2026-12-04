@@ -223,7 +223,7 @@ func (s *Server) collabInboxTools() []server.ServerTool {
 				"and identical arguments, which returns the original request instead of creating a second one."),
 		collabProjectIDArg,
 		mcplib.WithString("question", mcplib.Required(), mcplib.Description("The question, at most 4096 bytes.")),
-		collabKeyArg,
+		collabPrintableKeyArg,
 		mcplib.WithString("snapshot_id", mcplib.Description(`Optional snapshot id ("csn_...") to pin; it must be the current one. Omit for the current one.`)),
 		mcplib.WithInteger("deadline_seconds",
 			mcplib.Min(collab.MinRequestDeadline.Seconds()), mcplib.Max(collab.MaxRequestDeadline.Seconds()),
@@ -295,7 +295,7 @@ func (s *Server) collabInboxTools() []server.ServerTool {
 			"Call mctl_start_collab_request before drafting.",
 			collabInboxUntrusted, collabInboxHandling, collabInboxTimeout,
 			"The same idempotency_key returns the same claim only while its lease lasts."),
-		collabRequestIDArg, collabKeyArg,
+		collabRequestIDArg, collabPrintableKeyArg,
 	), func(req mcplib.CallToolRequest) (any, *mcplib.CallToolResult) {
 		key, errRes := collabStringArg(req, "idempotency_key")
 		return map[string]any{"idempotency_key": key}, errRes

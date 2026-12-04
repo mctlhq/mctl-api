@@ -125,7 +125,7 @@ func (s *Server) NewConnectMCPServer() *server.MCPServer {
 		server.WithToolHandlerMiddleware(s.tracingMiddleware),
 		server.WithToolHandlerMiddleware(recoverToolPanic),
 	)
-	srv.AddTools(s.collabTools()...)
+	srv.AddTools(s.collabTools(inbox)...)
 	if snapshots {
 		srv.AddTools(s.collabSnapshotTools()...)
 	}
