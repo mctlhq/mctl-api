@@ -291,7 +291,7 @@ func (v collabReplyPageView) blocks(c collabReplyContent) []collabPageBlock {
 // allowed lists the decisions on the request: both on a draft that waits for
 // them within the deadline, none otherwise.
 func (v collabReplyPageView) allowed() []string {
-	if v.Archived || v.EffectiveState != collab.RequestStateAwaitingApproval {
+	if v.EffectiveState != collab.RequestStateAwaitingApproval {
 		return nil
 	}
 	return []string{collabDecisionApprove, collabDecisionReject}

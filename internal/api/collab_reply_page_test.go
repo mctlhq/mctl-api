@@ -583,6 +583,12 @@ func TestCollabReplyPageArchived(t *testing.T) {
 	if texts, _ := preBlocks(t, body); len(texts) != 0 || strings.Contains(body, "shown below") {
 		t.Fatalf("blocks = %q: %s", texts, body)
 	}
+	// Content that an archived project no longer holds does not make the
+	// page a failed read.
+	p.Request.Question, p.Request.Reply, p.Request.ReplyDigest, p.Cited = "", nil, "", nil
+	if rec, _, _ := newReplyEnv(t, p).open(); rec.Code != http.StatusConflict {
+		t.Fatalf("emptied = %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // Only a draft awaiting approval within its deadline is offered for a decision.
