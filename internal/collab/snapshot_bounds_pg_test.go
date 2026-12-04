@@ -19,6 +19,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -94,6 +95,206 @@ func TestPGSnapshotReadDeadlinePassedBeforeCommit(t *testing.T) {
 				if gotAnything(got) {
 					t.Fatalf("released: %+v", got)
 				}
+			}
+		})
+	}
+}
+
+// A list collects over many fences: what ends while later ones run is not in the
+// answer.
+func TestPGSnapshotListDropsWhatEndedWhileItRan(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	older, m, oldSnap := e.shared()
+	e.advance(time.Second)
+	newer := e.project(e.owner)
+	e.join(newer, m)
+	e.grantFor(newer, m, OperationQuery, MaxGrantTTL)
+	newSnap := e.publish(e.stage(newer, m))
+	start := e.now.Load()
+	// list runs one list with the clock moved by an hour while the second, older,
+	// candidate is decided: the newer one has been collected by then.
+	list := func(caller string) (SnapshotList, error) {
+		s := e.peer()
+		var fences int
+		s.fenceHook = func(point string) {
+			if point == fencePointBeforeCommit {
+				if fences++; fences == 2 {
+					e.advance(time.Hour)
+				}
+			}
+		}
+		defer e.now.Store(start)
+		return s.ListSnapshots(ctx, caller)
+	}
+	onlyOld := func(what, caller string) {
+		t.Helper()
+		got, err := list(caller)
+		if err != nil || got.Truncated || len(got.Items) != 1 || got.Items[0].Snapshot.ID != oldSnap.ID {
+			t.Fatalf("%s: %+v %v", what, got, err)
+		}
+	}
+	// Exactly at its end a grant, like a retention, is over.
+	e.grantEnds(newer, m, time.Hour)
+	onlyOld("grant", m)
+	e.grantEnds(newer, m, MaxGrantTTL)
+	e.exec(`UPDATE collab_snapshots SET retain_until = $2 WHERE id = $1`, newSnap.ID, e.clock().Add(time.Hour))
+	onlyOld("retention", m)
+	onlyOld("retention, owner", e.owner)
+	// Nothing left is the empty list.
+	e.exec(`UPDATE collab_snapshots SET retain_until = $2 WHERE project_id = $1`, older.ID, e.clock().Add(time.Hour))
+	if got, err := list(m); err != nil || gotAnything(got) {
+		t.Fatalf("nothing left: %+v %v", got, err)
+	}
+}
+
+// Where a list stops early, it is truncated only if one more than it holds still
+// stands once the last of them was decided.
+func TestPGSnapshotListTruncatedByWhatStillStands(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	me := e.prn()
+	var owner string
+	var published []Snapshot
+	var projects []Project
+	for i := range MaxSharedSnapshotsListed + 2 {
+		if i%MaxProjectsPerOwner == 0 {
+			owner = e.prn()
+		}
+		p := e.project(owner)
+		e.join(p, me)
+		e.grantFor(p, me, OperationQuery, MaxGrantTTL)
+		e.advance(time.Second)
+		projects = append(projects, p)
+		published = append(published, e.publish(e.stage(p, me)))
+	}
+	newest := len(published) - 1
+	e.grantEnds(projects[newest], me, time.Hour)
+	start := e.now.Load()
+	// list moves the clock past the end of the newest grant while the candidate
+	// that is one more than a list holds is decided.
+	list := func() SnapshotList {
+		t.Helper()
+		s := e.peer()
+		var fences int
+		s.fenceHook = func(point string) {
+			if point == fencePointBeforeCommit {
+				if fences++; fences == MaxSharedSnapshotsListed+1 {
+					e.advance(time.Hour)
+				}
+			}
+		}
+		defer e.now.Store(start)
+		got, err := s.ListSnapshots(ctx, me)
+		if err != nil || slices.ContainsFunc(got.Items, func(r SnapshotRead) bool { return r.Snapshot.ID == published[newest].ID }) {
+			t.Fatalf("list: %d items, %v", len(got.Items), err)
+		}
+		return got
+	}
+	// One more candidate remains: it is decided and shows the list truncated.
+	got := list()
+	if len(got.Items) != MaxSharedSnapshotsListed || !got.Truncated || got.Items[0].Snapshot.ID != published[newest-1].ID {
+		t.Fatalf("with one more: %d %v", len(got.Items), got.Truncated)
+	}
+	// Without it the list is full and complete.
+	e.exec(`UPDATE collab_snapshots SET ended_at = $2 WHERE id = $1`, published[0].ID, e.clock())
+	got = list()
+	if len(got.Items) != MaxSharedSnapshotsListed || got.Truncated {
+		t.Fatalf("without one more: %d %v", len(got.Items), got.Truncated)
+	}
+}
+
+// A stage that expires while the fence of the owner read is still reading is not
+// among the live stages of the answer.
+func TestPGSnapshotOwnerGetDropsStagesOverAtTheCommit(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m, snap := e.shared()
+	e.stage(p, m)
+	e.advance(time.Hour)
+	later := e.stage(p, m)
+	start := e.now.Load()
+	get := func(d time.Duration) SnapshotRead {
+		t.Helper()
+		s := e.peer()
+		var once sync.Once
+		s.fenceHook = func(point string) {
+			if point == fencePointBeforeCommit {
+				once.Do(func() { e.advance(d) })
+			}
+		}
+		defer e.now.Store(start)
+		got, err := s.GetSnapshot(ctx, p.ID, e.owner)
+		if err != nil || got.Snapshot.ID != snap.ID {
+			t.Fatalf("get: %+v %v", got, err)
+		}
+		return got
+	}
+	// Exactly at its end a stage is over.
+	if got := get(SnapshotStageTTL - time.Hour); len(got.Stages) != 1 || got.Stages[0].ID != later.ID {
+		t.Fatalf("one over: %+v", got.Stages)
+	}
+	if got := get(SnapshotStageTTL); got.Stages != nil {
+		t.Fatalf("both over: %+v", got.Stages)
+	}
+}
+
+// The relation lookup ahead of a fence and the fence are one call with one
+// budget: time spent in the first is gone for the second.
+func TestPGSnapshotLookupAndFenceShareOneBudget(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m, snap := e.shared()
+	staged := e.stage(p, m)
+	const budget, stall = 3 * time.Second, 2 * time.Second
+	// In this order: the later calls change what the earlier ones read.
+	for _, name := range []string{"get", "search", "read", "preview", "stage", "publish", "discard", "unshare"} {
+		t.Run(name, func(t *testing.T) {
+			s := e.peer()
+			s.timeout = budget
+			var fenced atomic.Bool
+			s.fenceHook = func(point string) {
+				if point == fencePointLocked {
+					fenced.Store(true)
+					time.Sleep(stall)
+				}
+			}
+			caller := m
+			if name == "stage" || name == "unshare" {
+				caller = e.owner
+			}
+			calls := projectCalls(s, snap, p.ID, caller)
+			calls["preview"] = func() error { _, err := s.GetSnapshotPreviewFor(ctx, staged.ID, e.owner); return err }
+			calls["publish"] = func() error {
+				_, err := s.PublishSnapshot(ctx, snap.ID, e.owner, snap.ManifestDigest)
+				return err
+			}
+			calls["discard"] = func() error { _, err := s.DiscardSnapshot(ctx, staged.ID, e.owner); return err }
+			// The lookups of the calls on a project read the memberships, those of
+			// the calls on a snapshot the snapshots.
+			table := "collab_memberships"
+			if name == "preview" || name == "publish" || name == "discard" {
+				table = "collab_snapshots"
+			}
+			tx, err := e.s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			if _, err := tx.Exec(ctx, `LOCK TABLE `+table+` IN ACCESS EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			call := calls[name]
+			go func() { done <- call() }()
+			e.waitForLockWaiter()
+			time.Sleep(stall)
+			if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			err = <-done
+			if !fenced.Load() || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("fenced %t, %v: the lookup and the fence each had a budget", fenced.Load(), err)
 			}
 		})
 	}

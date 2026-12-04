@@ -124,7 +124,10 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 	slices.SortFunc(docs, func(a, b storedDocument) int { return compareSources(a.Source, b.Source) })
 
 	// Only the owner stages, and the owner never changes: anyone else is
-	// answered before the call waits for the project.
+	// answered before the call waits for the project. The lookup and the fence
+	// share the budget of the call.
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	wait := fenceSlotWait
 	if err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
 		return projectRelation(ctx, s.pool, in.ProjectID, in.Actor)
@@ -598,10 +601,11 @@ func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (Un
 	}
 	// The fence of a de-escalation waits for the row as long as the call lasts,
 	// so only the owner, who never changes, gets that far. The lookup takes no
-	// slot either: releases cannot keep an unshare out.
-	lookup, cancel := context.WithTimeout(ctx, s.timeout)
+	// slot either: releases cannot keep an unshare out. It and the fence share
+	// the budget of the call.
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	if err := projectRelation(lookup, s.pool, projectID, actor); err != nil {
+	if err := projectRelation(ctx, s.pool, projectID, actor); err != nil {
 		return UnshareResult{}, err
 	}
 	var out UnshareResult

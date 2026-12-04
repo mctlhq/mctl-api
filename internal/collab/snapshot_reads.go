@@ -154,8 +154,8 @@ func grantHeld(ev AccessEvidence, now time.Time) error {
 // wait is what is left of the slot wait of the call.
 //
 // A release linearizes at the commit of its fence, and the deadlines it was
-// decided under, the end of the grant and of the retention, are compared again
-// with the clock once that has returned. What the project lock protects cannot
+// decided under, the end of the grant, of the retention and of each stage, are
+// compared again with the clock once that has returned. What the project lock protects cannot
 // have changed meanwhile; the owner role is outside the database and stands as
 // decided (contract C8).
 func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, wait time.Duration, stages bool) (SnapshotRead, error) {
@@ -219,6 +219,9 @@ func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, w
 		}
 	}
 	for i := range staged {
+		if staged[i].row.effectiveState(committed) != SnapshotStateStaged {
+			continue
+		}
 		stage, err := staged[i].verified()
 		if err != nil {
 			return SnapshotRead{}, err
@@ -257,6 +260,8 @@ func (s *Store) GetSnapshot(ctx context.Context, projectID, caller string) (Snap
 	if !projectRe.MatchString(projectID) || !validPrincipal(caller) {
 		return SnapshotRead{}, ErrInvalid
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	wait := fenceSlotWait
 	if err := s.requireRelation(ctx, &wait, projectID, caller); err != nil {
 		return SnapshotRead{}, err
@@ -272,6 +277,10 @@ func (s *Store) GetSnapshot(ctx context.Context, projectID, caller string) (Snap
 // that fence established that the caller cannot read it. A failed read, an
 // unreadable owner role, a busy project or a digest mismatch fails the whole
 // call: a shorter list would claim an absence nobody observed.
+//
+// A list collects over many fences, so the time bounds of what it holds, the end
+// of each grant and retention, are compared with the clock once more before it
+// is returned. An item past either is left out: that absence is established.
 //
 // The whole list, discovery and every fence, has the budget of one call, and
 // decides at most maxListCandidates projects. When either runs out before the
@@ -292,7 +301,7 @@ func (s *Store) ListSnapshots(ctx context.Context, caller string) (SnapshotList,
 	if undecided {
 		candidates = candidates[:bound]
 	}
-	var out SnapshotList
+	var items []SnapshotRead
 	for _, projectID := range candidates {
 		read, err := s.releaseMetadata(ctx, projectID, caller, fenceSlotWait, false)
 		switch {
@@ -300,16 +309,34 @@ func (s *Store) ListSnapshots(ctx context.Context, caller string) (SnapshotList,
 			continue
 		case err != nil:
 			return SnapshotList{}, err
-		case len(out.Items) == MaxSharedSnapshotsListed:
-			out.Truncated = true
-			return out, nil
 		}
-		out.Items = append(out.Items, read)
+		items = append(items, read)
+		if len(items) <= MaxSharedSnapshotsListed {
+			continue
+		}
+		// One more than a list holds shows that it is truncated, if all of them
+		// still stand.
+		if items = s.stillReleasable(items); len(items) > MaxSharedSnapshotsListed {
+			return SnapshotList{Items: items[:MaxSharedSnapshotsListed], Truncated: true}, nil
+		}
 	}
 	if undecided {
 		return SnapshotList{}, fmt.Errorf("%w: list not decided within %d projects", ErrSnapshotUnavailable, bound)
 	}
-	return out, nil
+	return SnapshotList{Items: s.stillReleasable(items)}, nil
+}
+
+// stillReleasable drops the reads whose grant or retention has ended by now. It
+// returns nil if none is left.
+func (s *Store) stillReleasable(items []SnapshotRead) []SnapshotRead {
+	now := s.now()
+	items = slices.DeleteFunc(items, func(r SnapshotRead) bool {
+		return grantHeld(r.Evidence, now) != nil || !r.Snapshot.RetainUntil.After(now)
+	})
+	if len(items) == 0 {
+		return nil
+	}
+	return items
 }
 
 // maxListCandidates is the most projects one list of shared snapshots decides.
@@ -397,6 +424,8 @@ func (c contentRead) ref() SnapshotRef {
 // only for a caller who may read the current one. The digests are recomputed
 // after the commit, and nothing is returned unless both succeed.
 func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin string) (contentRead, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	wait := fenceSlotWait
 	if err := s.requireRelation(ctx, &wait, projectID, caller); err != nil {
 		return contentRead{}, err
