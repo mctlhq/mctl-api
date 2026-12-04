@@ -53,7 +53,17 @@ type snapshotTenant struct {
 // caller could not build one (a refresh holds the checkout, or it asked for
 // what is already loaded), so nothing was read. It is "not observed",
 // never "not a member".
-var errMembershipNotObserved = errors.New("gitops membership not observed: no usable snapshot is loaded")
+var errMembershipNotObserved error = notObservedError{}
+
+type notObservedError struct{}
+
+func (notObservedError) Error() string {
+	return "gitops membership not observed: no usable snapshot is loaded"
+}
+
+// NotLoaded tells a caller that must not read files that a load may answer,
+// unlike a read that already failed.
+func (notObservedError) NotLoaded() bool { return true }
 
 // snapshotPrincipalsLocked reads every tenant into a new snapshot. The
 // caller holds r.mu (read or write).

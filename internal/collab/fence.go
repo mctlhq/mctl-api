@@ -135,7 +135,7 @@ func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, 
 	ended, err := s.boundedFence(ctx, projectID, &wait, before, fn)
 	// A transaction that is not known to have ended may still hold the project
 	// lock on the server, so nothing is read or run again after it.
-	if !ended || !errors.Is(err, ErrOwnerRoleUnavailable) || s.roles == nil || ctx.Err() != nil {
+	if !ended || !roleNotLoaded(err) || ctx.Err() != nil {
 		return err
 	}
 	// The owner role is decided under the lock, from memory, and none was
@@ -143,11 +143,7 @@ func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, 
 	// no slot, connection or lock, and decide everything again, once. A fence
 	// that needs no role, or finds one loaded, reads no file.
 	s.roles.LoadPrincipalMembership()
-	if _, again := s.boundedFence(ctx, projectID, &wait, before, fn); !errors.Is(again, ErrBusy) {
-		return again
-	}
-	// No turn for the second run: what the call knows is that the role was not
-	// readable, which a persistent fault also reports as such.
+	_, err = s.boundedFence(ctx, projectID, &wait, before, fn)
 	return err
 }
 
@@ -177,9 +173,12 @@ func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, bef
 		return true, err
 	}
 	defer cancel()
+	// After a commit, confirmed or not, the rollback finds the transaction
+	// closed, which says nothing about the server.
 	defer func() {
-		rerr := tryRollback(ctx, tx)
-		ended = rerr == nil || errors.Is(rerr, pgx.ErrTxClosed)
+		if !ended {
+			ended = tryRollback(ctx, tx) == nil
+		}
 	}()
 	if bounded {
 		if _, err := tx.Exec(ctx, fenceLockTimeoutSQL); err != nil {
@@ -207,7 +206,7 @@ func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, bef
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("collab: commit: %w", err)
 	}
-	return false, nil
+	return true, nil
 }
 
 func (s *Store) hook(point string) {
@@ -278,7 +277,7 @@ func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() 
 	deadline := f.clock().Add(budget)
 	// Armed once, before either wait: a caller paused in between does not get
 	// the time again.
-	wait := time.NewTimer(budget)
+	wait := time.NewTimer(time.Until(deadline))
 	defer wait.Stop()
 	p, global := f.ref(projectID, size)
 	if err := f.takeSlot(ctx, p.ch, deadline, wait.C); err != nil {

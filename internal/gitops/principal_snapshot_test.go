@@ -348,6 +348,9 @@ func TestLoadPrincipalMembershipRetriesAnIOError(t *testing.T) {
 	if _, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob); !errors.Is(err, errMembershipNotObserved) {
 		t.Fatalf("after a failed load: %v, want not observed", err)
 	}
+	if miss, ok := errMembershipNotObserved.(interface{ NotLoaded() bool }); !ok || !miss.NotLoaded() {
+		t.Fatal("a snapshot that is not loaded does not say that a load may answer")
+	}
 	writeTenantYAML(t, dir, "acme", keyedAcmeYAML) // same sync
 	r.LoadPrincipalMembership()
 	if roles, err := r.LoadedMemberRolesForPrincipal("acme-web", prnBob); err != nil || !reflect.DeepEqual(roles, [][]string{{"developer"}}) {

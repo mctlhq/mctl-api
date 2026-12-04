@@ -36,7 +36,9 @@ type OwnerRoleReader interface {
 	LoadPrincipalMembership()
 	// LoadedMemberRolesForPrincipal answers as MemberRolesForPrincipal does
 	// but from memory only: no I/O and no waiting. What it would have to read
-	// for is an error. Fences use it, under the project lock.
+	// for is an error with a NotLoaded() method that reports true, which makes
+	// a bounded fence load and decide again. Fences use it, under the project
+	// lock.
 	LoadedMemberRolesForPrincipal(tenant, principalID string) ([][]string, error)
 }
 
@@ -160,6 +162,16 @@ func (s *Store) applyOwnerRole(p *Project, allowed Decision, read roleRead) (Dec
 	return allowed, nil
 }
 
+// roleNotLoaded reports a role that was unavailable only because nothing was
+// in memory. A read that failed is not that: loading again would not change it.
+func roleNotLoaded(err error) bool {
+	var miss interface {
+		error
+		NotLoaded() bool
+	}
+	return errors.Is(err, ErrOwnerRoleUnavailable) && errors.As(err, &miss) && miss.NotLoaded()
+}
+
 // ownerHasRole reports whether owner currently holds the tenant owner role. An
 // unreadable role is ErrOwnerRoleUnavailable, never false.
 func (s *Store) ownerHasRole(tenant, owner string, read roleRead) (bool, error) {
@@ -168,7 +180,7 @@ func (s *Store) ownerHasRole(tenant, owner string, read roleRead) (bool, error) 
 	}
 	scopes, err := read(s.roles, tenant, owner)
 	if err != nil {
-		return false, fmt.Errorf("%w: %v", ErrOwnerRoleUnavailable, err)
+		return false, fmt.Errorf("%w: %w", ErrOwnerRoleUnavailable, err)
 	}
 	role, ok := operations.EffectiveTenantRole(scopes)
 	return ok && role.Satisfies(operations.RoleOwner), nil
