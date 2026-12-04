@@ -122,8 +122,8 @@ type manifest struct {
 
 // ManifestDigest is the digest of the canonical manifest. It refuses an input
 // that has no single faithful manifest: a malformed salt, a string that is not
-// UTF-8, a base version outside the exact integer range, or a repeated
-// audience principal or source id.
+// UTF-8, an integer outside the exact range, or a repeated audience principal
+// or source id.
 func ManifestDigest(in ManifestInput) (string, error) {
 	canon, err := canonicalManifest(in)
 	if err != nil {
@@ -140,6 +140,9 @@ func canonicalManifest(in ManifestInput) ([]byte, error) {
 	if !exactInteger(in.BaseVersion) {
 		return nil, digestRefusal("base_version")
 	}
+	if !exactInteger(int64(in.RetainDays)) {
+		return nil, digestRefusal("retain_days")
+	}
 	audience := append([]string{}, in.Audience...)
 	slices.Sort(audience)
 	if len(slices.Compact(slices.Clone(audience))) != len(audience) {
@@ -153,6 +156,12 @@ func canonicalManifest(in ManifestInput) ([]byte, error) {
 	texts := append([]string{in.ProjectID}, audience...)
 	for i := range in.Documents {
 		d := in.Documents[i]
+		if !exactInteger(int64(d.Size)) {
+			return nil, digestRefusal("size")
+		}
+		if !exactInteger(int64(d.Lines)) {
+			return nil, digestRefusal("lines")
+		}
 		texts = append(texts, d.SourceID, d.Path, d.Section, d.Revision, d.Kind, d.Classification, d.ContentSHA256)
 		m.Documents = append(m.Documents, manifestDocument(d))
 	}
@@ -205,7 +214,7 @@ type replyManifest struct {
 }
 
 // ReplyDigest is the digest a recipient approves. It refuses a string that is
-// not UTF-8 and a version or fence outside the exact integer range.
+// not UTF-8 and an integer outside the exact range.
 func ReplyDigest(in ReplyDigestInput) (string, error) {
 	canon, err := canonicalReply(in)
 	if err != nil {
@@ -232,6 +241,12 @@ func canonicalReply(in ReplyDigestInput) ([]byte, error) {
 	texts := []string{in.RequestID, in.ProjectID, in.Sender, in.Recipient,
 		in.Snapshot.SnapshotID, in.Snapshot.ManifestDigest, in.Outcome, in.Text}
 	for _, c := range in.Citations {
+		if !exactInteger(int64(c.StartLine)) {
+			return nil, digestRefusal("start_line")
+		}
+		if !exactInteger(int64(c.EndLine)) {
+			return nil, digestRefusal("end_line")
+		}
 		texts = append(texts, c.SourceID, c.ContentSHA256)
 		m.Citations = append(m.Citations, replyCitation(c))
 	}

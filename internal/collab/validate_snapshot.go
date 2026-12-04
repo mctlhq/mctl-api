@@ -16,6 +16,8 @@ package collab
 
 import (
 	"fmt"
+	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -44,7 +46,10 @@ func validateStageShape(in StageInput) error {
 		return stageRefusal("project_id")
 	case !validPrincipal(in.Actor):
 		return stageRefusal("actor")
-	case !validKey(in.IdempotencyKey) || !utf8.ValidString(in.IdempotencyKey):
+	// A key is stored as TEXT, which cannot hold NUL; refuse it here rather
+	// than let the database fail.
+	case !validKey(in.IdempotencyKey) || !utf8.ValidString(in.IdempotencyKey) ||
+		strings.ContainsFunc(in.IdempotencyKey, unicode.IsControl):
 		return stageRefusal("idempotency_key")
 	case in.RetainDays < MinSnapshotRetainDays || in.RetainDays > MaxSnapshotRetainDays:
 		return stageRefusal("retain_days")

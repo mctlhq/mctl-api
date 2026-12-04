@@ -38,6 +38,16 @@ const (
 	RulePrivateKeyHeading = "private-key-header"
 )
 
+// A URL with "user:password@". The user may itself hold "@" (an e-mail or a
+// "user@server" login). Both parts may hold an apostrophe, but not one that
+// closes a quoted string, that is one before , ; : ) ] or }: otherwise the list
+// ['http://host:80','a@example.com'] would read as a credential.
+const (
+	urlUser        = `(?:[^\s/?#:"'<>]|'+[^\s/?#:"'<>,;)\]}])*`
+	urlPassword    = `(?:[^\s/?#@"'<>]|'+[^\s/?#@"'<>,;:)\]}])+'*` //nolint:gosec // a pattern, not a credential
+	urlCredentials = `[A-Za-z][A-Za-z0-9+.-]*://` + urlUser + `:` + urlPassword + `@`
+)
+
 var collabPatterns = []struct {
 	rule string
 	re   *regexp.Regexp
@@ -48,7 +58,7 @@ var collabPatterns = []struct {
 	{RuleVaultToken, regexp.MustCompile(`hvs\.[A-Za-z0-9_-]{20,}`)},
 	{RuleGoogleAPIKey, regexp.MustCompile(`AIza[0-9A-Za-z_-]{35}`)},
 	{RuleJSONClientSecret, regexp.MustCompile(`(?i)"client_secret"\s*:\s*"[^"\r\n]+"`)},
-	{RuleURLCredentials, regexp.MustCompile(`[A-Za-z][A-Za-z0-9+.-]*://[^\s/?#@:"'<>]*:[^\s/?#@"'<>]+@`)},
+	{RuleURLCredentials, regexp.MustCompile(urlCredentials)},
 	{RuleQuotedCredential, regexp.MustCompile(`(?i)(password|secret|token)\s*:?=\s*("[^"\r\n]+"|'[^'\r\n]+')`)},
 }
 

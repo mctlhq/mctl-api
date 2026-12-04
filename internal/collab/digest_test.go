@@ -67,6 +67,51 @@ func TestGoldenManifestVector(t *testing.T) {
 	}
 }
 
+// A second vector with several principals and documents, whose path order
+// (a, b, c) differs from their source id order (b, c, a). The expected bytes
+// and digests were computed outside this package, with Python's json (sorted
+// keys, no spaces) and hashlib.
+func TestManifestOrderVector(t *testing.T) {
+	const (
+		w = goldenPrincipal
+		y = "prn_01ARZ3NDEKTSV4RRFFQ69G5FAY"
+		z = "prn_01ARZ3NDEKTSV4RRFFQ69G5FAZ"
+
+		idA = "src_b7fd85540728b927ddd2df9e3fda9ac6"
+		idB = "src_52e6ccf01649a8f9858dd72d46f037f7"
+		idC = "src_59850de9f5c297aef823293c9f341ce1"
+
+		shaA = "sha256:b6a98d9ce9a2d9149288fa3df42d377c3e42737afdcdaf714e33c0a100b51060"
+		shaB = "sha256:5b65a8162f2d2f6962a81f9e798cb1ec0d6d4744755e51b96551389a02aa0bcf"
+		shaC = "sha256:673953e0ad7fc53247f4feadc2c2d4506396840d1f8796526f48d47333ac7652"
+
+		want = `{"audience":["` + w + `","` + y + `","` + z + `"],"base_version":7,"documents":[` +
+			`{"classification":"public","content_sha256":"` + shaB + `","kind":"summary","lines":2,"path":"docs/b.md","revision":"","section":"intro","size":10,"source_id":"` + idB + `"},` +
+			`{"classification":"internal","content_sha256":"` + shaC + `","kind":"excerpt","lines":1,"path":"docs/c.md","revision":"r3","section":"","size":6,"source_id":"` + idC + `"},` +
+			`{"classification":"internal","content_sha256":"` + shaA + `","kind":"original","lines":1,"path":"docs/a.md","revision":"abc123","section":"","size":6,"source_id":"` + idA + `"}` +
+			`],"project_id":"` + goldenProject + `","retain_days":14,"salt":"f0e0d0c0b0a090807060504030201000","schema":"mctl.collab.snapshot.v1"}`
+	)
+	in := ManifestInput{
+		ProjectID: goldenProject, Salt: "f0e0d0c0b0a090807060504030201000", BaseVersion: 7, RetainDays: 14,
+		Audience: []string{y, w, z},
+		Documents: []Source{
+			{SourceID: SourceID(goldenProject, "docs/a.md", ""), Path: "docs/a.md", Revision: "abc123",
+				Kind: SourceKindOriginal, Classification: ClassificationInternal, Size: 6, Lines: 1, ContentSHA256: shaA},
+			{SourceID: SourceID(goldenProject, "docs/b.md", "intro"), Path: "docs/b.md", Section: "intro",
+				Kind: SourceKindSummary, Classification: ClassificationPublic, Size: 10, Lines: 2, ContentSHA256: shaB},
+			{SourceID: SourceID(goldenProject, "docs/c.md", ""), Path: "docs/c.md", Revision: "r3",
+				Kind: SourceKindExcerpt, Classification: ClassificationInternal, Size: 6, Lines: 1, ContentSHA256: shaC},
+		},
+	}
+	canon, err := canonicalManifest(in)
+	if err != nil || string(canon) != want {
+		t.Fatalf("canonical\n got %s\nwant %s\n%v", canon, want, err)
+	}
+	if got := mustManifestDigest(t, in); got != "sha256:1004c085b1879001258a79d3597d3a0fc1b99d8cab41389d7d9cb6308231df01" {
+		t.Fatalf("manifest digest = %q", got)
+	}
+}
+
 func threeDocumentInput() ManifestInput {
 	in := goldenInput()
 	in.Audience = []string{"prn_01ARZ3NDEKTSV4RRFFQ69G5FAZ", goldenPrincipal, "prn_01ARZ3NDEKTSV4RRFFQ69G5FAY"}
@@ -167,14 +212,27 @@ func refusedDigest(t *testing.T, name, got string, err error) {
 func TestManifestDigestRefusesUnfaithfulInput(t *testing.T) {
 	const bad = sentinel + "\xff"
 	changes := map[string]func(*ManifestInput){
-		"empty salt":          func(in *ManifestInput) { in.Salt = "" },
-		"short salt":          func(in *ManifestInput) { in.Salt = goldenSalt[:31] },
-		"long salt":           func(in *ManifestInput) { in.Salt = goldenSalt + "0" },
-		"uppercase salt":      func(in *ManifestInput) { in.Salt = strings.ToUpper(goldenSalt) },
-		"negative version":    func(in *ManifestInput) { in.BaseVersion = -1 },
-		"inexact version":     func(in *ManifestInput) { in.BaseVersion = 1 << 53 },
-		"repeated audience":   func(in *ManifestInput) { in.Audience = []string{goldenPrincipal, goldenPrincipal} },
-		"repeated source":     func(in *ManifestInput) { in.Documents = append(in.Documents, in.Documents[0]) },
+		"empty salt":        func(in *ManifestInput) { in.Salt = "" },
+		"short salt":        func(in *ManifestInput) { in.Salt = goldenSalt[:31] },
+		"long salt":         func(in *ManifestInput) { in.Salt = goldenSalt + "0" },
+		"uppercase salt":    func(in *ManifestInput) { in.Salt = strings.ToUpper(goldenSalt) },
+		"negative version":  func(in *ManifestInput) { in.BaseVersion = -1 },
+		"inexact version":   func(in *ManifestInput) { in.BaseVersion = 1 << 53 },
+		"repeated audience": func(in *ManifestInput) { in.Audience = []string{goldenPrincipal, goldenPrincipal} },
+		"repeated source":   func(in *ManifestInput) { in.Documents = append(in.Documents, in.Documents[0]) },
+		// The repeated id is found by id, whatever the paths in between.
+		"repeated source id, other path": func(in *ManifestInput) {
+			between, again := in.Documents[0], in.Documents[0]
+			between.Path, between.SourceID = "m.md", SourceID(goldenProject, "m.md", "")
+			again.Path = "z.md"
+			in.Documents = append(in.Documents, between, again)
+		},
+		"negative retain":     func(in *ManifestInput) { in.RetainDays = -1 },
+		"inexact retain":      func(in *ManifestInput) { in.RetainDays = 1 << 53 },
+		"negative size":       func(in *ManifestInput) { in.Documents[0].Size = -1 },
+		"inexact size":        func(in *ManifestInput) { in.Documents[0].Size = 1 << 53 },
+		"negative lines":      func(in *ManifestInput) { in.Documents[0].Lines = -1 },
+		"inexact lines":       func(in *ManifestInput) { in.Documents[0].Lines = 1 << 53 },
 		"utf8 project":        func(in *ManifestInput) { in.ProjectID = bad },
 		"utf8 audience":       func(in *ManifestInput) { in.Audience = []string{bad} },
 		"utf8 source_id":      func(in *ManifestInput) { in.Documents[0].SourceID = bad },
@@ -192,7 +250,8 @@ func TestManifestDigestRefusesUnfaithfulInput(t *testing.T) {
 		refusedDigest(t, name, got, err)
 	}
 	in := goldenInput()
-	in.BaseVersion = 1<<53 - 1
+	in.BaseVersion, in.RetainDays = 1<<53-1, 1<<53-1
+	in.Documents[0].Size, in.Documents[0].Lines = 1<<53-1, 1<<53-1
 	mustManifestDigest(t, in)
 }
 
@@ -342,6 +401,10 @@ func TestReplyDigestRefusesUnfaithfulInput(t *testing.T) {
 		"inexact version":      func(in *ReplyDigestInput) { in.Snapshot.Version = 1 << 53 },
 		"negative fence":       func(in *ReplyDigestInput) { in.ClaimFence = -1 },
 		"inexact fence":        func(in *ReplyDigestInput) { in.ClaimFence = 1 << 53 },
+		"negative start":       func(in *ReplyDigestInput) { in.Citations[1].StartLine = -1 },
+		"inexact start":        func(in *ReplyDigestInput) { in.Citations[1].StartLine = 1 << 53 },
+		"negative end":         func(in *ReplyDigestInput) { in.Citations[1].EndLine = -1 },
+		"inexact end":          func(in *ReplyDigestInput) { in.Citations[1].EndLine = 1 << 53 },
 		"utf8 request":         func(in *ReplyDigestInput) { in.RequestID = bad },
 		"utf8 project":         func(in *ReplyDigestInput) { in.ProjectID = bad },
 		"utf8 sender":          func(in *ReplyDigestInput) { in.Sender = bad },
@@ -358,5 +421,11 @@ func TestReplyDigestRefusesUnfaithfulInput(t *testing.T) {
 		change(&in)
 		got, err := ReplyDigest(in)
 		refusedDigest(t, name, got, err)
+	}
+	in := goldenReply()
+	in.Snapshot.Version, in.ClaimFence = 1<<53-1, 1<<53-1
+	in.Citations[0].StartLine, in.Citations[0].EndLine = 1<<53-1, 1<<53-1
+	if _, err := ReplyDigest(in); err != nil {
+		t.Fatalf("largest exact integers: %v", err)
 	}
 }

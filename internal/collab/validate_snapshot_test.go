@@ -56,6 +56,10 @@ func TestValidateStageInputAccepts(t *testing.T) {
 			in.Documents[1].Path = in.Documents[0].Path
 		},
 		"same section, other path": func(in *StageInput) { in.Documents[0].Section = "s" },
+		"equal path+section, other pair": func(in *StageInput) {
+			in.Documents[0].Path, in.Documents[0].Section = "ab", ""
+			in.Documents[1].Path, in.Documents[1].Section = "a", "b"
+		},
 		"crlf and nul-free binary-ish": func(in *StageInput) {
 			in.Documents[0].Content = "a\r\n\x01\u202e\u2028"
 		},
@@ -104,6 +108,9 @@ func TestValidateStageInputRefusesShapes(t *testing.T) {
 		"empty key":      {func(in *StageInput) { in.IdempotencyKey = "" }, ErrInvalid, "stage, rule idempotency_key"},
 		"long key":       {func(in *StageInput) { in.IdempotencyKey = sentinel + strings.Repeat("k", 193) }, ErrInvalid, "stage, rule idempotency_key"},
 		"utf8 key":       {func(in *StageInput) { in.IdempotencyKey = bad }, ErrInvalid, "stage, rule idempotency_key"},
+		"nul key":        {func(in *StageInput) { in.IdempotencyKey = sentinel + "\x00b" }, ErrInvalid, "stage, rule idempotency_key"},
+		"newline key":    {func(in *StageInput) { in.IdempotencyKey = sentinel + "\n" }, ErrInvalid, "stage, rule idempotency_key"},
+		"c1 control key": {func(in *StageInput) { in.IdempotencyKey = sentinel + "\u0085" }, ErrInvalid, "stage, rule idempotency_key"},
 		"retain zero":    {func(in *StageInput) { in.RetainDays = 0 }, ErrInvalid, "stage, rule retain_days"},
 		"retain 31":      {func(in *StageInput) { in.RetainDays = 31 }, ErrInvalid, "stage, rule retain_days"},
 		"no audience":    {func(in *StageInput) { in.Audience = nil }, ErrInvalid, "stage, rule audience_count"},
