@@ -34,6 +34,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/mctlhq/mctl-api/internal/api"
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
@@ -49,7 +51,7 @@ import (
 //
 // Every piece of the fixture that must stay out of audit rows, events and logs
 // (title, paths, sections, revisions, contents, queries) holds the word
-// "heron".
+// "heron". A query without it fails the test that sends it.
 
 const (
 	e2eTitle = "Heron fixture project"
@@ -59,7 +61,9 @@ const (
 	// e2eWithheld is the fact of the document the owner did not select.
 	e2eWithheld      = "The heron key rotation window is on Thursdays."
 	e2eWithheldQuery = "heron key rotation window"
-	e2ePageNotYours  = "There is nothing with this reference waiting for you."
+	// e2eStoreQuery matches the first version of the decision record only.
+	e2eStoreQuery   = "heron keeps its state in postgresql"
+	e2ePageNotYours = "There is nothing with this reference waiting for you."
 )
 
 // The two documents of the synthetic fixture (docs/collaboration.md). The
@@ -223,6 +227,11 @@ func e2eToolCall(t *testing.T, tool string, args map[string]any) string {
 // error. A call that got no tool result at all fails the test.
 func (e *collabE2E) tool(t *testing.T, who, tool string, args map[string]any) (string, bool) {
 	t.Helper()
+	// redacted looks for the marker only, so a query without it could leak
+	// unseen.
+	if q, ok := args["query"].(string); ok && !strings.Contains(strings.ToLower(q), e2eMarker) {
+		t.Fatalf("query %q lacks the marker %q", q, e2eMarker)
+	}
 	status, body := e.rpc(t, who, e2eToolCall(t, tool, args))
 	data := body
 	if i := strings.Index(data, "data:"); i >= 0 && !strings.HasPrefix(data, "{") {
@@ -520,7 +529,7 @@ func (e *collabE2E) readWhole(t *testing.T, who string, s e2eSnapshot, d collab.
 func (e *collabE2E) deniedReads(t *testing.T, who, code string, s e2eSnapshot, d collab.SourceInput) {
 	t.Helper()
 	e.refused(t, who, "mctl_get_collab_snapshot", map[string]any{"project_id": s.ProjectID}, code)
-	e.refused(t, who, "mctl_search_collab_snapshot", map[string]any{"project_id": s.ProjectID, "query": "PostgreSQL"}, code)
+	e.refused(t, who, "mctl_search_collab_snapshot", map[string]any{"project_id": s.ProjectID, "query": e2eStoreQuery}, code)
 	e.refused(t, who, "mctl_read_collab_source", e2eReadArgs(s.ProjectID, s.SnapshotID, e2eSourceID(s.ProjectID, d)), code)
 	e.listsNothing(t, who)
 }
@@ -713,8 +722,8 @@ func TestCollabE2ESharedSnapshot(t *testing.T) {
 			doc            collab.SourceInput
 			line           int
 		}{
-			{"in postgresql", "Project Heron keeps its state in PostgreSQL.", e2eDecision, 2},
-			{"SECOND RING", "Summary: the heron rollout moves to the second ring.", e2eSummary, 1},
+			{e2eStoreQuery, "Project Heron keeps its state in PostgreSQL.", e2eDecision, 2},
+			{"HERON ROLLOUT moves to the SECOND RING", "Summary: the heron rollout moves to the second ring.", e2eSummary, 1},
 		} {
 			var res e2eSearch
 			seen.WriteString(e.ok(t, e2eTeammate, "mctl_search_collab_snapshot", map[string]any{"project_id": projectID, "query": c.query}, &res))
@@ -792,9 +801,9 @@ func TestCollabE2ESharedSnapshot(t *testing.T) {
 		e.refused(t, e2eTeammate, "mctl_read_collab_source",
 			e2eReadArgs(projectID, first.SnapshotID, e2eSourceID(projectID, e2eDecision)), "collab_snapshot_superseded")
 		e.refused(t, e2eTeammate, "mctl_search_collab_snapshot",
-			map[string]any{"project_id": projectID, "query": "PostgreSQL", "snapshot_id": first.SnapshotID}, "collab_snapshot_superseded")
+			map[string]any{"project_id": projectID, "query": e2eStoreQuery, "snapshot_id": first.SnapshotID}, "collab_snapshot_superseded")
 		var res e2eSearch
-		e.ok(t, e2eTeammate, "mctl_search_collab_snapshot", map[string]any{"project_id": projectID, "query": "PostgreSQL"}, &res)
+		e.ok(t, e2eTeammate, "mctl_search_collab_snapshot", map[string]any{"project_id": projectID, "query": e2eStoreQuery}, &res)
 		if !res.InsufficientEvidence || len(res.Matches) != 0 || res.SnapshotID != second.SnapshotID {
 			t.Errorf("search for text of the old version = %+v", res)
 		}
@@ -851,11 +860,39 @@ func TestCollabE2EDenials(t *testing.T) {
 	sourceID := e2eSourceID(projectID, e2eDecision)
 
 	t.Run("wrong project", func(t *testing.T) {
+		// The other project has a publication of its own, for the same reader,
+		// so that a read that is not bound to its project has something to
+		// confuse.
 		other := e.project(t, e2eTeammate)
 		e.grant(t, other, e2eTeammate)
+		note := collab.SourceInput{Path: "notes/heron-other.md", Section: "", Revision: "heron-other-1",
+			Kind: collab.SourceKindOriginal, Classification: collab.ClassificationInternal,
+			Content: "The other heron project holds this note only.\n"}
+		own := e.stage(t, other, note)
+		e.decide(t, e2eOwner, own.DecideURL, "publish")
+		own.Version = 1
+		for _, who := range []string{e2eTeammate, e2eOwner} {
+			for _, want := range []e2eSnapshot{own, published} {
+				var got e2eGet
+				text := e.ok(t, who, "mctl_get_collab_snapshot", map[string]any{"project_id": want.ProjectID}, &got)
+				if got.Snapshot == nil || got.Snapshot.SnapshotID != want.SnapshotID || got.Snapshot.ProjectID != want.ProjectID ||
+					got.Snapshot.ManifestDigest != want.ManifestDigest {
+					t.Errorf("get of %s as %s = %s, want its own snapshot %s", want.ProjectID, who, text, want.SnapshotID)
+				}
+			}
+			e.refused(t, who, "mctl_read_collab_source", e2eReadArgs(other, published.SnapshotID, sourceID), "collab_snapshot_superseded")
+			e.refused(t, who, "mctl_search_collab_snapshot",
+				map[string]any{"project_id": other, "query": e2eStoreQuery, "snapshot_id": published.SnapshotID}, "collab_snapshot_superseded")
+			var res e2eSearch
+			text := e.ok(t, who, "mctl_search_collab_snapshot", map[string]any{"project_id": other, "query": e2eStoreQuery}, &res)
+			if res.SnapshotID != own.SnapshotID || !res.InsufficientEvidence || len(res.Matches) != 0 {
+				t.Errorf("search of the other project as %s = %s", who, text)
+			}
+			e.readWhole(t, who, own, note)
+		}
+		// The cases below count what the teammate can list.
+		e.ok(t, e2eOwner, "mctl_unshare_collab_snapshot", map[string]any{"project_id": other}, nil)
 		e.refused(t, e2eTeammate, "mctl_read_collab_source", e2eReadArgs(other, published.SnapshotID, sourceID), "collab_snapshot_not_found")
-		e.refused(t, e2eTeammate, "mctl_search_collab_snapshot",
-			map[string]any{"project_id": other, "query": "PostgreSQL", "snapshot_id": published.SnapshotID}, "collab_snapshot_not_found")
 		e.refused(t, e2eTeammate, "mctl_get_collab_snapshot", map[string]any{"project_id": other}, "collab_snapshot_not_found")
 	})
 
@@ -922,7 +959,7 @@ func TestCollabE2EDenials(t *testing.T) {
 		if n := e.count(t, `SELECT count(*) FROM $S.collab_snapshots WHERE state = 'published' AND id = $1`, published.SnapshotID); n != 1 {
 			t.Errorf("the first publication was replaced")
 		}
-		if n := e.count(t, `SELECT count(*) FROM $S.collab_snapshots WHERE version IS NOT NULL`); n != 1 {
+		if n := e.count(t, `SELECT count(*) FROM $S.collab_snapshots WHERE version IS NOT NULL AND project_id = $1`, projectID); n != 1 {
 			t.Errorf("versions = %d, want 1", n)
 		}
 		e.readWhole(t, e2eTeammate, published, e2eDecision)
@@ -960,9 +997,9 @@ func TestCollabE2EStageRefusesLoneSurrogate(t *testing.T) {
 			}
 		}
 	}
-	// The same call with a whole pair is staged, so what was refused is the
-	// lone half.
-	status, body := e.rpc(t, e2eOwner, strings.Replace(call, hole, `𝄞`, 1))
+	// The same call with a whole pair, escaped in the same way, is staged, so
+	// what was refused is the lone half.
+	status, body := e.rpc(t, e2eOwner, strings.Replace(call, hole, `\ud834\udd1e`, 1))
 	if status != http.StatusOK || strings.Contains(body, `"isError":true`) {
 		t.Fatalf("surrogate pair = %d %s", status, body)
 	}
@@ -973,19 +1010,26 @@ func TestCollabE2EStageRefusesLoneSurrogate(t *testing.T) {
 }
 
 // The fixture written down in docs/collaboration.md is the one these tests
-// publish.
+// publish: every row of its table and every content, exactly.
 func TestCollabE2EFixtureIsDocumented(t *testing.T) {
-	raw, err := os.ReadFile("../../docs/collaboration.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(raw)
-	for _, d := range []collab.SourceInput{e2eDecision, e2eSummary, e2eDecisionV2} {
+	text := e2eDocs(t)
+	for _, f := range []struct {
+		version int
+		doc     collab.SourceInput
+	}{{1, e2eDecision}, {1, e2eSummary}, {2, e2eDecisionV2}} {
+		d := f.doc
+		section := "empty"
+		if d.Section != "" {
+			section = "`" + d.Section + "`"
+		}
+		row := fmt.Sprintf("\n| %d | `%s` | %s | `%s` | %s | %d | `%s` |\n",
+			f.version, d.Path, section, d.Revision, d.Kind, len(d.Content), e2eSHA256(d.Content))
 		quoted, err := json.Marshal(d.Content)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, want := range []string{d.Path, d.Revision, string(quoted), e2eSHA256(d.Content)} {
+		content := fmt.Sprintf("\n%s (%s):\n%s\n", d.Path, d.Revision, quoted)
+		for _, want := range []string{row, content} {
 			if !strings.Contains(text, want) {
 				t.Errorf("docs/collaboration.md lacks %q of the fixture", want)
 			}
@@ -996,4 +1040,68 @@ func TestCollabE2EFixtureIsDocumented(t *testing.T) {
 			t.Errorf("docs/collaboration.md lacks %q of the fixture", want)
 		}
 	}
+}
+
+func e2eDocs(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../docs/collaboration.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// The manual deletion documented under "Rollback and purge", run as written,
+// leaves a database the snapshot reads still work on.
+func TestCollabE2EManualDeletionAsDocumented(t *testing.T) {
+	_, after, ok := strings.Cut(e2eDocs(t), "\n### Rollback and purge\n")
+	after, _, _ = strings.Cut(after, "\n### ")
+	_, after, found := strings.Cut(after, "```sql\n")
+	script, _, closed := strings.Cut(after, "```")
+	if !ok || !found || !closed {
+		t.Fatal("no SQL block under Rollback and purge in docs/collaboration.md")
+	}
+	e := newCollabE2E(t)
+	projectID := e.project(t, e2eTeammate)
+	e.grant(t, projectID, e2eTeammate)
+	published := e.stage(t, projectID, e2eDecision)
+	e.decide(t, e2eOwner, published.DecideURL, "publish")
+	e.stage(t, projectID, e2eDecisionV2)
+
+	conn, err := pgx.Connect(context.Background(), e.db.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background()) //nolint:errcheck
+	// The indented block of a list item is still valid SQL.
+	if _, err := conn.Exec(context.Background(), script); err != nil {
+		t.Fatalf("documented SQL: %v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM $S.collab_snapshot_documents`); n != 0 {
+		t.Fatalf("documents after the manual deletion = %d, want 0", n)
+	}
+
+	second := e.project(t, e2eTeammate)
+	e.grant(t, second, e2eTeammate)
+	later := e.stage(t, second, e2eSummary)
+	e.decide(t, e2eOwner, later.DecideURL, "publish")
+	for _, who := range []string{e2eTeammate, e2eOwner} {
+		var list e2eList
+		text := e.ok(t, who, "mctl_list_collab_snapshots", map[string]any{}, &list)
+		if len(list.Snapshots) != 1 || list.Snapshots[0].SnapshotID != later.SnapshotID {
+			t.Errorf("list of %s = %s, want only %s", who, text, later.SnapshotID)
+		}
+	}
+	e.refused(t, e2eTeammate, "mctl_get_collab_snapshot", map[string]any{"project_id": projectID}, "collab_snapshot_not_found")
+	e.refused(t, e2eTeammate, "mctl_search_collab_snapshot",
+		map[string]any{"project_id": projectID, "query": e2eStoreQuery}, "collab_snapshot_not_found")
+	var owner e2eGet
+	if text := e.ok(t, e2eOwner, "mctl_get_collab_snapshot", map[string]any{"project_id": projectID}, &owner); owner.Snapshot != nil || len(owner.Stages) != 0 {
+		t.Errorf("owner view after the manual deletion = %s, want nothing", text)
+	}
+	// The emptied project can publish again.
+	again := e.stage(t, projectID, e2eDecision)
+	e.decide(t, e2eOwner, again.DecideURL, "publish")
+	again.Version = 2
+	e.readWhole(t, e2eTeammate, again, e2eDecision)
 }

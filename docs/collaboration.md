@@ -435,8 +435,12 @@ fields and digest and the exact content of every document, and offers
 A member reads only while all of this holds: a live `agent.context.query`
 grant, a current publication within its retention, their principal in its
 audience under the same membership they were named in (a rejoined member reads
-nothing until a new publication names them), and a project that is not
-archived. The owner reads their own project without a grant. Only the current
+nothing until a new publication names them), a project that is not archived,
+and a project owner who holds the tenant `owner` role now. If the owner lost
+the role, a member's read is `collab_access_denied` and a list leaves the
+project out; if the role cannot be read, both fail with
+`collab_role_unavailable`. The owner reads their own project without a grant
+and without the role. Only the current
 version is readable: publishing a new one deletes the documents of the old one,
 and a read pinned to it is `collab_snapshot_superseded`.
 
@@ -509,14 +513,35 @@ backups are outside the purge, and their retention has not been verified here.
   change, so that every replica restarts. The snapshot tools, routes and page
   then vanish and the content is unreadable; stored rows stay and the purge
   keeps running.
-- Unshare is not mounted while the flag is off. An owner who needs the content
-  deleted meanwhile archives the project (`PATCH
-  /api/v1/collab/projects/{id}` with `{"archived": true}` on the Connect host;
-  there is no tool and no way to unarchive). The next purge run deletes it.
+- Unshare is not mounted while the flag is off. The only other way to have the
+  content deleted early is to archive the project, which cannot be undone; the
+  next purge run then deletes it. No tool archives, and no supported client path
+  for it exists yet: the call is `PATCH /api/v1/collab/projects/{id}` with
+  `{"archived": true}` on the Connect host, as the owner, with a Connect access
+  token of theirs, and how a person obtains such a token outside their MCP
+  client is not defined. This is an open item for the rollback runbook (M2-G);
+  it has not been rehearsed.
 - With `COLLAB_ENABLED` not `"true"`, or an image without this feature, nothing
   purges. Before retention ends, restore a configuration that purges, or delete
-  the rows of `collab_snapshot_documents` (they hold the content and the
-  labels) by hand after an explicit owner approval.
+  the content (the rows of `collab_snapshot_documents`, which also hold the
+  labels) by hand after an explicit owner approval. Never delete those rows
+  alone: a snapshot row left live without its documents answers
+  `collab_digest_mismatch`, and one such row fails the whole snapshot list of
+  its owner and of its readers. Run this as one transaction, with the schema of
+  the collaboration tables on the search path:
+
+  ```sql
+  BEGIN;
+  LOCK TABLE collab_snapshots IN EXCLUSIVE MODE;
+  UPDATE collab_snapshots SET ended_at = now()
+    WHERE state IN ('staged', 'published') AND ended_at IS NULL;
+  DELETE FROM collab_snapshot_documents;
+  COMMIT;
+  ```
+
+  It empties every project. The ended rows count as expired: nothing is
+  readable from them, and an owner can stage and publish again. A test runs
+  this block against a test database; it has not been run against any other.
 
 ### Connecting two clients for the pilot (M4-B)
 
