@@ -100,30 +100,37 @@ func (s *Store) purgeCandidates(ctx context.Context) ([]string, error) {
 // that runs out of the call budget is tried again at a tenth of its size, down
 // to one snapshot, so that a slow database still lets the backlog shrink. The
 // count covers the batches known to be committed, also when a later one fails.
+// A batch that ran out of time at its commit may have committed all the same,
+// so the retries go on but the call reports that its count may be short.
 func (s *Store) purgeProject(ctx context.Context, projectID string) (int64, error) {
 	var total int64
+	var unconfirmed error
 	limit := purgeBatch
 	for {
-		n, err := s.purgeProjectBatch(ctx, projectID, limit)
+		n, committing, err := s.purgeProjectBatch(ctx, projectID, limit)
 		total += n
 		switch {
 		case err == nil && n < int64(limit):
-			return total, nil
+			return total, unconfirmed
 		// An ended row is no longer due, so every full batch makes progress.
 		case err == nil:
 		case limit > 1 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
+			if committing {
+				unconfirmed = errors.Join(unconfirmed, fmt.Errorf("collab: purge: a batch may have committed uncounted: %w", err))
+			}
 			limit = max(1, limit/10)
 		default:
-			return total, err
+			return total, errors.Join(unconfirmed, err)
 		}
 	}
 }
 
 // purgeProjectBatch ends up to limit due snapshots of a project in one fence.
-func (s *Store) purgeProjectBatch(ctx context.Context, projectID string, limit int) (int64, error) {
-	var n int64
-	err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		n = 0
+// committing reports that all statements succeeded, so that an error is one of
+// the commit, whose outcome may be unknown.
+func (s *Store) purgeProjectBatch(ctx context.Context, projectID string, limit int) (n int64, committing bool, err error) {
+	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		n, committing = 0, false
 		archived := p.ArchivedAt != nil
 		refs, err := collectStateRefs(tx.Query(ctx, `SELECT s.id, s.state FROM collab_snapshots s
 			WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 ORDER BY s.id LIMIT $4`, now, p.ID, archived, limit))
@@ -147,10 +154,14 @@ func (s *Store) purgeProjectBatch(ctx context.Context, projectID string, limit i
 			return err
 		}
 		n = int64(len(refs))
-		return s.appendSnapshotEvents(ctx, tx, p, purgeActor, events)
+		if err := s.appendSnapshotEvents(ctx, tx, p, purgeActor, events); err != nil {
+			return err
+		}
+		committing = true
+		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, committing, err
 	}
-	return n, nil
+	return n, committing, nil
 }

@@ -2042,6 +2042,31 @@ func TestPGSnapshotPurgeShrinksTimedOutBatches(t *testing.T) {
 	}
 }
 
+// A batch that times out at its commit is tried again, but the purge does not
+// then claim to know how much it removed.
+func TestPGSnapshotPurgeReportsAnUnconfirmedCommit(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	first := e.stage(p, m)
+	e.backlog(first.ID, 11)
+	e.advance(SnapshotStageTTL)
+	s := e.store(e.params, WithSnapshots(), WithTimeout(time.Second))
+	var commits atomic.Int32
+	s.fenceHook = func(point string) {
+		if point == fencePointBeforeCommit && commits.Add(1) == 1 {
+			time.Sleep(1500 * time.Millisecond)
+		}
+	}
+	n, err := s.PurgeSnapshotContent(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "may have committed uncounted") {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	if n != 12 || e.allDocuments(p.ID) != "0" {
+		t.Fatalf("the retries did not finish: %d, documents %s", n, e.allDocuments(p.ID))
+	}
+}
+
 // A database too slow even for one snapshot is a failure of the purge, which
 // gives up on the project.
 func TestPGSnapshotPurgeGivesUpOnATimeout(t *testing.T) {
