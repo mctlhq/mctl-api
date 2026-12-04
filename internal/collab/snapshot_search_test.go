@@ -41,6 +41,7 @@ func TestSearchDocuments(t *testing.T) {
 	docs := []storedDocument{
 		searchDoc("a.md", "We use PostgreSQL.\r\nnothing\npostgresql and POSTGRESQL twice\n"),
 		searchDoc("b.md", "Решение: ПОСТГРЕС\nпостгрес\n\u212a-\u212a elvin kilo\nlast line POSTGRESQL"),
+		searchDoc("d.md", "\u212a\u212a\u212a\u212a\nzulu one\n\u212a\u212a\u212a\u212a\u212a\u212a zulu two"),
 		searchDoc("c.md", "a.b( literal\naXb( other\nfoo\nbar\nfoo\nbar"),
 	}
 	for _, c := range []struct {
@@ -54,6 +55,9 @@ func TestSearchDocuments(t *testing.T) {
 		// offsets of the original text are still right.
 		{"k-k elvin", []string{"b.md:3-3:\u212a-\u212a elvin kilo"}},
 		{"kilo", []string{"b.md:3-3:\u212a-\u212a elvin kilo"}},
+		// Longer letters ahead of the occurrence move neither its line nor
+		// its snippet.
+		{"zulu", []string{"d.md:2-2:zulu one", "d.md:3-3:\u212a\u212a\u212a\u212a\u212a\u212a zulu two"}},
 		// One literal piece of text: no pattern syntax, no word splitting.
 		{"a.b(", []string{"c.md:1-1:a.b( literal"}},
 		{"we PostgreSQL", []string{}},
