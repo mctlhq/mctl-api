@@ -77,6 +77,7 @@ func (s *Store) GetInvitationFor(ctx context.Context, id, signer string) (Invita
 		return InvitationDetail{}, ErrWrongSigner
 	}
 	d.ExpiresAt, d.CreatedAt = exp.UTC(), created.UTC()
+	d.DecidedAt, d.AcceptedAt = utcTime(d.DecidedAt), utcTime(d.AcceptedAt)
 	d.EffectiveState = effective(d.State, d.ExpiresAt, now, StatePendingOwner, StatePendingRecipient)
 	return d, nil
 }
@@ -109,6 +110,7 @@ func (s *Store) GetGrantFor(ctx context.Context, id, signer string) (GrantDetail
 		return GrantDetail{}, ErrWrongSigner
 	}
 	d.ExpiresAt, d.CreatedAt = exp.UTC(), created.UTC()
+	d.ActivatedAt, d.RevokedAt = utcTime(d.ActivatedAt), utcTime(d.RevokedAt)
 	d.EffectiveState = effective(d.State, d.ExpiresAt, now, StatePendingOwner, StateActive)
 	return d, nil
 }

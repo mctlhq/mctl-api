@@ -32,6 +32,7 @@ func (s *Store) scanGrant(row pgx.Row, now time.Time) (Grant, error) {
 		return Grant{}, err
 	}
 	g.ExpiresAt, g.CreatedAt = g.ExpiresAt.UTC(), g.CreatedAt.UTC()
+	g.ActivatedAt, g.RevokedAt = utcTime(g.ActivatedAt), utcTime(g.RevokedAt)
 	g.EffectiveState = effective(g.State, g.ExpiresAt, now, StatePendingOwner, StateActive)
 	return g, nil
 }
