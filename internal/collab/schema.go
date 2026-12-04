@@ -17,6 +17,7 @@ package collab
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -93,6 +94,35 @@ const (
 // ... ADD COLUMN IF NOT EXISTS or CREATE INDEX IF NOT EXISTS statements, safe
 // beside a replica running the previous image.
 type featureDDL struct{ name, ddl string }
+
+// createSchema applies the schema of a store. The base tables and those of the
+// features are one transaction, except the inbox: it rests on the others and
+// nothing of them rests on it, so it is applied afterwards in a transaction of
+// its own, and its failure is returned as inbox, beside a store that serves
+// everything else. It gets half of what is left of the budget of ctx, so that a
+// step that hangs, on a lock of its table for one, does not take the whole of it.
+func createSchema(ctx context.Context, pool *pgxpool.Pool, features []featureDDL) (inbox, err error) {
+	var core, optional []featureDDL
+	for _, f := range features {
+		if f.name == featureInbox {
+			optional = append(optional, f)
+			continue
+		}
+		core = append(core, f)
+	}
+	if err := ensureSchema(ctx, pool, core...); err != nil {
+		return nil, err
+	}
+	if len(optional) == 0 {
+		return nil, nil
+	}
+	if end, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Until(end)/2)
+		defer cancel()
+	}
+	return ensureSchema(ctx, pool, optional...), nil
+}
 
 // ensureSchema creates the base tables and the tables of the selected features
 // in one transaction under a schema advisory lock so replicas starting

@@ -46,6 +46,7 @@ type Store struct {
 	timeout     time.Duration
 
 	features     []featureDDL // set by options, applied by NewStore
+	inboxSchema  error        // why the inbox schema step failed, if it did
 	askEnabled   atomic.Bool
 	snapshotGate SnapshotGate
 	slots        *fenceSlots        // shared by the stores of one pool
@@ -74,7 +75,8 @@ func WithSnapshots() Option {
 }
 
 // WithInbox creates the inbox tables (mctl-api#1232). It does not allow
-// OperationAsk; see EnableAskOperation.
+// OperationAsk; see EnableAskOperation. Unlike the other schema steps a failure
+// of this one does not fail NewStore: see InboxSchemaError.
 func WithInbox() Option {
 	return func(s *Store) { s.features = append(s.features, featureDDL{featureInbox, schemaInbox}) }
 }
@@ -90,14 +92,21 @@ func NewStore(ctx context.Context, connStr string, opts ...Option) (*Store, erro
 	if err != nil {
 		return nil, fmt.Errorf("collab: connect: %w", err)
 	}
-	if err := ensureSchema(ctx, pool, s.features...); err != nil {
+	inbox, err := createSchema(ctx, pool, s.features)
+	if err != nil {
 		pgshared.Release(pool)
 		return nil, err
 	}
-	s.pool = pool
+	s.pool, s.inboxSchema = pool, inbox
 	s.slots = fenceSlotsFor(pool)
 	return s, nil
 }
+
+// InboxSchemaError is why the inbox schema step of NewStore failed, nil if it
+// did not or was not asked for. Such a store must not mount the inbox. What it
+// does with an inbox table that already exists is unchanged: ending a published
+// snapshot still voids what is pinned to it, and fails if that cannot be done.
+func (s *Store) InboxSchemaError() error { return s.inboxSchema }
 
 // Close releases the pool.
 func (s *Store) Close() {

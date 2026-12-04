@@ -79,7 +79,8 @@ func (c *collabSurface) Close() { c.close() }
 // and only then the handler.
 //
 // The question inbox rests on published snapshots: it is mounted only if they
-// are. Only then does the store read snapshots for it and allow the operation
+// are, and only if its own schema step succeeded; Connect and the snapshots do
+// not depend on that step. Only then does the store read snapshots for it and allow the operation
 // of asking.
 //
 // The purge of snapshot and request content runs on ctx whenever the store was
@@ -106,6 +107,9 @@ func wireCollab(ctx context.Context, d collabDeps) (*collabSurface, error) {
 		if storeErr != nil {
 			slog.Error("collaboration store init failed; connect not ready", "error", storeErr)
 			store = nil
+		}
+		if store != nil && store.InboxSchemaError() != nil {
+			slog.Error("collab inbox schema failed", "error", store.InboxSchemaError())
 		}
 	}
 
@@ -149,6 +153,8 @@ func wireCollab(ctx context.Context, d collabDeps) (*collabSurface, error) {
 			logInboxNotMounted("COLLAB_SNAPSHOTS_ENABLED not true")
 		case unmountable != "":
 			logInboxNotMounted(unmountable)
+		case store.InboxSchemaError() != nil:
+			logInboxNotMounted("the inbox schema step failed; see \"collab inbox schema failed\"")
 		default:
 			store.SetSnapshotGate(collab.PublishedSnapshotGate())
 			store.EnableAskOperation()
