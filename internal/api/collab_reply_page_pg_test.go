@@ -310,3 +310,93 @@ func TestCollabPGReplyMalformedCitationIsNotLogged(t *testing.T) {
 		}
 	}
 }
+
+// replacedDraft stands for a replica that replaces the draft between the page's
+// own reading of it and the decision the page then takes.
+type replacedDraft struct {
+	collab.ReplyApprovalService
+	replace func(digest string)
+}
+
+func (s replacedDraft) ApproveReply(ctx context.Context, requestID, signer, digest string) (collab.Request, error) {
+	s.replace(digest)
+	return s.ReplyApprovalService.ApproveReply(ctx, requestID, signer, digest)
+}
+
+func (s replacedDraft) RejectReply(ctx context.Context, requestID, signer, digest string) (collab.Request, error) {
+	s.replace(digest)
+	return s.ReplyApprovalService.RejectReply(ctx, requestID, signer, digest)
+}
+
+// The store answers a decision on a replaced draft as a digest mismatch. The
+// page says what that can mean here, not that stored data is damaged, and
+// neither draft is decided.
+func TestCollabPGReplyPageDraftReplacedAtDecision(t *testing.T) {
+	for _, decision := range []string{"approve", "reject"} {
+		t.Run(decision, func(t *testing.T) {
+			e := newRealReplies(t)
+			ctx := context.Background()
+			var next collab.Request
+			e.opts.Replies = replacedDraft{ReplyApprovalService: e.store, replace: func(digest string) {
+				if _, err := e.store.RejectReply(ctx, e.request.ID, e.owner, digest); err != nil {
+					t.Fatalf("reject: %v", err)
+				}
+				next = e.draft("second", "reply-sentinel: second draft")
+			}}
+			e.page = e.h.collabPageRoutes()
+			e.draft("first", "reply-sentinel: first draft")
+			ck, form, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+			got := e.confirm(ck, form, decision)
+			body := got.Body.String()
+			if got.Code != http.StatusConflict || !strings.Contains(body, collabReplyDecisionRefused) || strings.Contains(body, collabReplyMismatch) {
+				t.Fatalf("%s = %d %s", decision, got.Code, body)
+			}
+			replyNoSentinel(t, "the refusal", body)
+			var state, digest string
+			if err := e.db.QueryRow(ctx, `SELECT state, reply_digest FROM collab_requests WHERE id = $1`, e.request.ID).Scan(&state, &digest); err != nil {
+				t.Fatal(err)
+			}
+			if state != collab.RequestStateAwaitingApproval || next.ReplyDigest == "" || digest != next.ReplyDigest {
+				t.Fatalf("after: %s %s, want the second draft %s undecided", state, digest, next.ReplyDigest)
+			}
+		})
+	}
+}
+
+// Contract C14 lets a recipient reject a draft in an archived project, and the
+// store does. The page never has one to offer: archiving raises the authority
+// revision, so reading the draft for the page voids the request and deletes it.
+func TestCollabPGReplyPageOfAnArchivedProject(t *testing.T) {
+	for _, when := range []string{"before the link is opened", "after the draft was shown"} {
+		t.Run(when, func(t *testing.T) {
+			e := newRealReplies(t)
+			ctx := context.Background()
+			e.draft("first", "reply-sentinel: draft")
+			var ck *http.Cookie
+			var form url.Values
+			if when == "after the draft was shown" {
+				ck, form, _ = e.shown(http.StatusOK, []string{"approve", "reject"}, "reply-sentinel: draft")
+			}
+			if _, err := e.store.ArchiveProject(ctx, e.request.ProjectID, e.owner); err != nil {
+				t.Fatal(err)
+			}
+			if form != nil {
+				got := e.confirm(ck, form, "reject")
+				if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "What you were shown changed") {
+					t.Fatalf("reject = %d %s", got.Code, got.Body.String())
+				}
+			}
+			_, _, body := e.shown(http.StatusOK, nil, collabReplyLost, "State: "+collab.RequestStateAuthorityLost)
+			replyNoSentinel(t, "the page", body)
+			var state string
+			var content int
+			if err := e.db.QueryRow(ctx, `SELECT state, num_nonnulls(question, reply_outcome, reply_text, reply_citations, reply_digest)
+				FROM collab_requests WHERE id = $1`, e.request.ID).Scan(&state, &content); err != nil {
+				t.Fatal(err)
+			}
+			if state != collab.RequestStateAuthorityLost || content != 0 {
+				t.Errorf("stored: %s with %d content columns", state, content)
+			}
+		})
+	}
+}

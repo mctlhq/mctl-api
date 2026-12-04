@@ -984,7 +984,7 @@ func TestCollabReplyPageDecisionRefusals(t *testing.T) {
 		{collab.ErrStateConflict, 409, collabReplyStale, "failed", "collab_state_conflict"},
 		{collab.ErrStaleFence, 409, collabReplyStale, "failed", "collab_stale_fence"},
 		{collab.ErrIdempotencyConflict, 409, collabReplyStale, "failed", "collab_idempotency_conflict"},
-		{collab.ErrDigestMismatch, 409, collabReplyMismatch, "failed", "collab_digest_mismatch"},
+		{collab.ErrDigestMismatch, 409, collabReplyDecisionRefused, "failed", "collab_digest_mismatch"},
 		{collab.ErrCitationInvalid, 422, collabReplyCitation, "failed", "collab_citation_invalid"},
 		{&collab.ContentError{Rule: "token"}, 422, collabReplyProhibited, "failed", "collab_prohibited_content"},
 		{collab.ErrArchived, 409, collabReplyProjectArchived, "failed", "collab_project_archived"},

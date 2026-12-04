@@ -56,7 +56,8 @@ const (
 	collabReplyExpired         = "This request has expired; nothing was decided."
 	collabReplyClosed          = "This request is already closed: it expired, was refused or cancelled, or lost its authority; nothing was decided."
 	collabReplyStale           = "This draft is no longer the one waiting for your decision; nothing was decided. Open the link again."
-	collabReplyMismatch        = "The stored reply does not match its digest; nothing was decided."
+	collabReplyMismatch        = "What is stored for this reply, the reply itself or the snapshot it cites, does not match its digest; nothing was decided."
+	collabReplyDecisionRefused = "Nothing was decided: the draft waiting for you is no longer the one you were shown, or what is stored for it or for the snapshot it cites no longer matches its digest. Open the link again."
 	collabReplyCitation        = "A citation of this reply no longer matches the pinned snapshot; nothing was decided."
 	collabReplyProhibited      = "The content screening refuses this reply; nothing was decided."
 	collabReplyProjectArchived = "This project is archived; nothing was decided."
@@ -485,7 +486,7 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 			state = want
 			return nil
 		},
-		Failure: collabReplyFailure,
+		Failure: collabReplyDecisionFailure,
 	}
 }
 
@@ -503,6 +504,18 @@ func collabReplyReadRefusal(id string, err error) *collabRefusal {
 		return &collabRefusal{status: f.Status, msg: f.Message, audit: f.Code}
 	}
 	return collabReadUnavailable(collabKindReply, err)
+}
+
+// collabReplyDecisionFailure names the refusals of a decision. A digest mismatch
+// there follows a read that matched: the service answers it for a draft that was
+// replaced since as well as for stored data that no longer matches, and the page
+// cannot tell which.
+func collabReplyDecisionFailure(err error) (collabPageFailure, bool) {
+	f, ok := collabReplyFailure(err)
+	if ok && errors.Is(err, collab.ErrDigestMismatch) {
+		f.Message = collabReplyDecisionRefused
+	}
+	return f, ok
 }
 
 // collabReplyFailure names the refusals of the reply service. Any other error
