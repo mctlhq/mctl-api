@@ -100,3 +100,86 @@ func TestPGInboxSchemaStepOutlastsATransientFailure(t *testing.T) {
 		})
 	}
 }
+
+// A replica whose inbox step waits for its table does not hold up the boot of
+// another one.
+func TestPGBlockedInboxSchemaStepDoesNotHoldUpAnotherBoot(t *testing.T) {
+	base := newEnv(t)
+	_, params := base.freshSchema()
+	e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}, owner: base.prn()}
+	e.now.Store(base.now.Load())
+	first := e.store(params, WithInbox())
+	ctx := context.Background()
+	tx, err := first.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `LOCK TABLE collab_requests IN ACCESS EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	waiting := make(chan error, 1)
+	go func() {
+		budget, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		s, err := NewStore(budget, testConn(t, params), WithSnapshots(), WithInbox())
+		if err == nil {
+			err = s.InboxSchemaError()
+			s.Close()
+		}
+		waiting <- err
+	}()
+	for start := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		var blocked bool
+		if err := first.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE NOT granted AND relation = to_regclass('collab_requests'))`).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the first boot never waited for the table")
+		}
+	}
+	// The core step of this image, and of an earlier one, which is the same.
+	budget, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	s, err := NewStore(budget, testConn(t, params), WithSnapshots(), WithInbox())
+	if err != nil {
+		t.Errorf("the second boot: %v", err)
+	} else {
+		s.Close()
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waiting; err != nil {
+		t.Fatalf("the first boot: %v", err)
+	}
+}
+
+// The inbox step, which does not take the lock of the other, runs beside the
+// schema step of an earlier image while it creates its table.
+func TestPGInboxSchemaStepBesideTheCoreStep(t *testing.T) {
+	base := newEnv(t)
+	_, params := base.freshSchema()
+	e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}, owner: base.prn()}
+	e.now.Store(base.now.Load())
+	s := e.store(params, WithSnapshots())
+	ctx := context.Background()
+	snapshots := featureDDL{featureSnapshots, schemaSnapshot}
+	for range 20 {
+		if _, err := s.pool.Exec(ctx, `DROP TABLE IF EXISTS collab_requests`); err != nil {
+			t.Fatal(err)
+		}
+		core := make(chan error, 1)
+		go func() { core <- ensureSchema(ctx, s.pool, snapshots) }()
+		if err := applySchema(ctx, s.pool, inboxSchemaLock, "", featureDDL{featureInbox, schemaInbox}); err != nil {
+			t.Fatalf("the inbox step: %v", err)
+		}
+		if err := <-core; err != nil {
+			t.Fatalf("the core step: %v", err)
+		}
+	}
+}
