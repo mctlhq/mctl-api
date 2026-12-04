@@ -20,7 +20,7 @@ import (
 )
 
 // Types, limits, states and service interfaces of the question inbox
-// (mctl-api#1232). Nothing here is implemented yet.
+// (mctl-api#1232). A Store built WithInbox implements both interfaces.
 
 // Fixed request limits. They are never per-record fields.
 const (
@@ -130,9 +130,11 @@ type Request struct {
 	EndedAt            *time.Time
 	Question           string // sender, or recipient on claim, start and preview
 	Reply              *Reply // sender only when completed; recipient in preview
-	ReplyDigest        string
-	Evidence           AccessEvidence
-	Replayed           bool
+	// ReplyDigest comes with a released reply, and without one in the answers
+	// of reply staging and approval.
+	ReplyDigest string
+	Evidence    AccessEvidence
+	Replayed    bool
 }
 
 // RequestList is one inbox page.

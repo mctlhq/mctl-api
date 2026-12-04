@@ -16,6 +16,7 @@ package collab
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"strings"
@@ -39,6 +40,10 @@ type snapGate struct {
 	call func(projectID string)
 	// ends is when the current snapshot of a project stops being current.
 	ends map[string]time.Time
+	// docs is the one source of each snapshot, by snapshot id.
+	docs map[string]Source
+	// verify, if set, rewrites the answer of VerifyCitations.
+	verify func(sources []Source, err error) ([]Source, error)
 }
 
 func (g *snapGate) publish(projectID string) SnapshotRef {
@@ -50,7 +55,24 @@ func (g *snapGate) publish(projectID string) SnapshotRef {
 	}
 	ref := SnapshotRef{SnapshotID: id, Version: g.current[projectID].Version + 1, ManifestDigest: ContentSHA256([]byte(id))}
 	g.current[projectID] = ref
+	content := []byte(id + "\ntwo\nthree\n")
+	g.docs[id] = Source{SourceID: SourceID(projectID, "docs/adr.md", ""), Path: "docs/adr.md", Kind: SourceKindOriginal,
+		Classification: ClassificationInternal, Size: len(content), Lines: 3, ContentSHA256: ContentSHA256(content)}
 	return ref
+}
+
+// cite is a citation of lines of the source of a snapshot.
+func (g *snapGate) cite(snapshotID string, start, end int) Citation {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	d := g.docs[snapshotID]
+	return Citation{SourceID: d.SourceID, ContentSHA256: d.ContentSHA256, StartLine: start, EndLine: end}
+}
+
+func (g *snapGate) onVerify(f func([]Source, error) ([]Source, error)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.verify = f
 }
 
 func (g *snapGate) unpublish(projectID string) {
@@ -129,8 +151,29 @@ func (g *snapGate) CheckForReader(ctx context.Context, _ pgx.Tx, p Project, read
 	return err
 }
 
-func (g *snapGate) VerifyCitations(context.Context, pgx.Tx, Project, SnapshotRef, []Citation, time.Time) ([]Source, error) {
-	return nil, ErrSnapshotUnavailable
+func (g *snapGate) VerifyCitations(_ context.Context, _ pgx.Tx, p Project, pinned SnapshotRef, cites []Citation, now time.Time) ([]Source, error) {
+	ref, err := g.read(p.ID, now)
+	if err == nil && ref != pinned {
+		err = ErrSnapshotSuperseded
+	}
+	g.mu.Lock()
+	doc, verify := g.docs[pinned.SnapshotID], g.verify
+	g.mu.Unlock()
+	var out []Source
+	for _, c := range cites {
+		if err != nil {
+			break
+		}
+		if c.SourceID != doc.SourceID || c.ContentSHA256 != doc.ContentSHA256 || c.EndLine > doc.Lines {
+			out, err = nil, ErrCitationInvalid
+			break
+		}
+		out = []Source{doc}
+	}
+	if verify != nil {
+		return verify(out, err)
+	}
+	return out, err
 }
 
 // inboxEnv is a testEnv whose store has the inbox, allows asking and owns a
@@ -147,7 +190,7 @@ func newInbox(t *testing.T) *inboxEnv {
 	_, params := base.freshSchema()
 	e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}, owner: base.prn()}
 	e.now.Store(base.now.Load())
-	ie := &inboxEnv{testEnv: e, gate: &snapGate{current: map[string]SnapshotRef{}, errFor: map[string]error{}, ends: map[string]time.Time{}}, params: params}
+	ie := &inboxEnv{testEnv: e, gate: &snapGate{current: map[string]SnapshotRef{}, errFor: map[string]error{}, ends: map[string]time.Time{}, docs: map[string]Source{}}, params: params}
 	e.s = ie.replica(true)
 	return ie
 }
@@ -242,18 +285,36 @@ func (e *inboxEnv) exec(sql string, args ...any) {
 	}
 }
 
-// seedReply puts a request into a reply state, which no operation of the store
-// does yet.
+// sentinelReply is the reply the tests stage for the request r.
+func (e *inboxEnv) sentinelReply(r Request) ReplyInput {
+	return ReplyInput{RequestID: r.ID, Recipient: r.RecipientPrincipal, ClaimFence: r.ClaimFence, Outcome: OutcomeAnswered,
+		Text: "SENTINEL REPLY", Citations: []Citation{e.gate.cite(r.Snapshot.SnapshotID, 1, 2)}}
+}
+
+// seedReply writes a reply state straight into the record, with the reply
+// sentinelReply stages, whatever state the request is in.
 func (e *inboxEnv) seedReply(id, state string) {
 	e.t.Helper()
+	row := e.row(id)
+	view := row.view(e.clock())
+	view.ClaimFence = max(row.claimFence, 1)
+	in := e.sentinelReply(view)
+	digest, err := replyDigest(view, Reply{Outcome: in.Outcome, Text: in.Text, Citations: in.Citations})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	cites, err := json.Marshal([]replyCitation{replyCitation(in.Citations[0])})
+	if err != nil {
+		e.t.Fatal(err)
+	}
 	var ended *time.Time
 	if state == RequestStateCompleted {
 		now := e.clock()
 		ended = &now
 	}
-	e.exec(`UPDATE collab_requests SET state = $2, claim_fence = GREATEST(claim_fence, 1), lease_expires_at = NULL,
-		reply_outcome = 'answered', reply_text = 'SENTINEL REPLY', reply_citations = '[{"source_id":"src_x"}]',
-		reply_digest = 'sha256:x', ended_at = $3 WHERE id = $1`, id, state, ended)
+	e.exec(`UPDATE collab_requests SET state = $2, claim_fence = $3, lease_expires_at = NULL,
+		reply_outcome = $4, reply_text = $5, reply_citations = $6, reply_digest = $7, reply_approved_at = $8,
+		ended_at = $8 WHERE id = $1`, id, state, view.ClaimFence, in.Outcome, in.Text, string(cites), digest, ended)
 }
 
 func (e *inboxEnv) row(id string) requestRow {

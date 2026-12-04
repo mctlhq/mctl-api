@@ -17,6 +17,7 @@ package collab
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -26,8 +27,9 @@ import (
 
 // RequestStatus reads one request for its sender or its recipient. While the
 // request is open or completed it runs R, persists a definitive failure and
-// then answers the authority-lost view. The sender gets the question back; the
-// recipient receives it from Claim and StartRequest only.
+// then answers the authority-lost view. The sender gets the question back, and
+// the approved reply of a completed request if it still matches its digest; the
+// recipient receives the question from Claim and StartRequest only.
 func (s *Store) RequestStatus(ctx context.Context, requestID, caller string) (Request, error) {
 	var out Request
 	err := s.onRequest(ctx, requestID, caller, partyEither, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, now time.Time) error {
@@ -45,13 +47,30 @@ func (s *Store) RequestStatus(ctx context.Context, requestID, caller string) (Re
 		}
 		out = r.view(now)
 		out.Evidence = ev
-		if caller == r.sender {
-			out.Question = deref(r.question)
+		if caller != r.sender {
+			return nil
 		}
+		out.Question = deref(r.question)
+		if r.state != RequestStateCompleted {
+			return nil // a draft is not released before it is approved
+		}
+		reply, err := readReply(ctx, tx, r)
+		if err != nil || reply == nil {
+			return err
+		}
+		if reply.ApprovedAt == nil {
+			return errors.New("collab: the reply of a completed request was never approved")
+		}
+		out.Reply, out.ReplyDigest = reply, reply.Digest
 		return nil
 	})
 	if err != nil {
 		return Request{}, err
+	}
+	if out.Reply != nil {
+		if err := replyMatches(out, *out.Reply); err != nil {
+			return Request{}, err
+		}
 	}
 	return out, nil
 }

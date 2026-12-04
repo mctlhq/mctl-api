@@ -81,7 +81,7 @@ func authorityLosses() map[string]func(e *inboxEnv, p Project, sender string, qu
 func TestPGDefinitiveLossVoids(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()
-	calls := []string{"status by sender", "status by recipient", "claim", "start"}
+	calls := []string{"status by sender", "status by recipient", "claim", "start", "stage", "preview", "approve", "status of a completed one"}
 	for loss, apply := range authorityLosses() {
 		for _, call := range calls {
 			// The recipient binding is the one loss that moves the recipient.
@@ -91,8 +91,19 @@ func TestPGDefinitiveLossVoids(t *testing.T) {
 			b := e.member(p)
 			query, ask := e.allow(p, b)
 			r := e.ask(p, b)
-			if call == "start" {
+			var reply ReplyInput
+			var digest string
+			switch call {
+			case "start":
 				r = e.claim(r)
+			case "stage":
+				r = e.start(e.claim(r))
+				reply = e.sentinelReply(r)
+			case "preview", "approve":
+				e.seedReply(r.ID, RequestStateAwaitingApproval)
+				digest = *e.replyDigest(r.ID)
+			case "status of a completed one":
+				e.seedReply(r.ID, RequestStateCompleted)
 			}
 			apply(e, p, b, query, ask)
 			var got Request
@@ -106,13 +117,26 @@ func TestPGDefinitiveLossVoids(t *testing.T) {
 				got, err = e.s.Claim(ctx, ClaimInput{RequestID: r.ID, Recipient: p.OwnerPrincipal, IdempotencyKey: key()})
 			case "start":
 				got, err = e.s.StartRequest(ctx, r.ID, p.OwnerPrincipal, r.ClaimFence)
+			case "stage":
+				got, err = e.s.StageReply(ctx, reply)
+			case "approve":
+				got, err = e.s.ApproveReply(ctx, r.ID, p.OwnerPrincipal, digest)
+			case "status of a completed one":
+				got, err = e.s.RequestStatus(ctx, r.ID, b)
+			case "preview":
+				var preview ReplyPreview
+				preview, err = e.s.GetReplyPreviewFor(ctx, r.ID, p.OwnerPrincipal)
+				if !preview.AuthorityLost || preview.Cited != nil || preview.Project.Title != "" {
+					t.Fatalf("%s: %+v", name, preview)
+				}
+				got = preview.Request
 			}
-			if call == "claim" || call == "start" {
+			if call == "claim" || call == "start" || call == "stage" || call == "approve" {
 				if !errors.Is(err, ErrAuthorityLost) || got != (Request{}) {
 					t.Fatalf("%s: %+v %v", name, got, err)
 				}
 			} else if err != nil || got.State != RequestStateAuthorityLost || got.EffectiveState != RequestStateAuthorityLost ||
-				got.Question != "" || got.Reply != nil {
+				got.Question != "" || got.Reply != nil || got.ReplyDigest != "" || got.Snapshot != (SnapshotRef{}) {
 				t.Fatalf("%s: %+v %v", name, got, err)
 			}
 			e.wantLost(r.ID)
