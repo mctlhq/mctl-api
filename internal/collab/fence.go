@@ -36,6 +36,9 @@ import (
 // archive or unshare has returned success no release linearized later
 // succeeds. Content of an earlier release may still be in transit.
 //
+// What a bounded call reads from the pool before it has a project to fence goes
+// through boundedLookup, so that it cannot use the reserved connections either.
+//
 // A bounded fence that finds the owner role not loaded rolls back, loads it
 // holding nothing and runs fn once more, so fn must set its results afresh on
 // every run and have no effect outside tx.
@@ -99,7 +102,7 @@ type fenceFunc func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) e
 // missing project is ErrNotFound. fn's writes are committed only if it returns
 // nil; what fn read may be released only if withFence returns nil.
 func (s *Store) withFence(ctx context.Context, projectID string, class fenceClass, fn func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error) error {
-	return s.fenced(ctx, projectID, class, nil, fn)
+	return s.fenced(ctx, projectID, class, fenceSlotWait, nil, fn)
 }
 
 // withAskFence is a bounded fence that first takes the advisory locks of the
@@ -107,10 +110,15 @@ func (s *Store) withFence(ctx context.Context, projectID string, class fenceClas
 // principal serialize across projects without deadlocking. Asks that share none
 // meet at the ask admission lock.
 func (s *Store) withAskFence(ctx context.Context, projectID, sender string, fn func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error) error {
+	return s.askFence(ctx, projectID, sender, fenceSlotWait, fn)
+}
+
+// askFence is withAskFence for a call that has wait left of its slot wait.
+func (s *Store) askFence(ctx context.Context, projectID, sender string, wait time.Duration, fn fenceFunc) error {
 	if !validPrincipal(sender) {
 		return ErrInvalid
 	}
-	return s.fenced(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx) (string, error) {
+	return s.fenced(ctx, projectID, fenceBounded, wait, func(ctx context.Context, tx pgx.Tx) (string, error) {
 		return s.lockAskPrincipals(ctx, tx, projectID, sender)
 	}, fn)
 }
@@ -171,16 +179,34 @@ func (s *Store) lockAskPrincipals(ctx context.Context, tx pgx.Tx, projectID, sen
 	return owner, nil
 }
 
-// fenced implements both fences. before, if set, runs in the transaction ahead
-// of the project lock and returns the owner the locked row must have.
-func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) error {
+// boundedLookup runs one read that a bounded call makes outside a fence, such
+// as finding the project to fence. It takes a pool connection, so it takes a
+// global slot first and gives it back before it returns: reads that stall or
+// queue leave the reserved connections alone, like fences. wait is what is left
+// of the slot wait of the whole call; the fence that follows gets the rest.
+func (s *Store) boundedLookup(ctx context.Context, wait *time.Duration, read func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	start := time.Now()
+	release, err := s.slots.acquireGlobal(ctx, s.globalFenceSlots, *wait)
+	*wait -= time.Since(start)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return read(ctx)
+}
+
+// fenced implements both fences. wait is the slot wait a bounded one has.
+// before, if set, runs in the transaction ahead of the project lock and returns
+// the owner the locked row must have.
+func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, wait time.Duration, before func(context.Context, pgx.Tx) (string, error), fn fenceFunc) error {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	if class == fenceDeescalate {
 		_, err := s.fenceTx(ctx, projectID, false, before, fn)
 		return err
 	}
-	wait := fenceSlotWait
 	ended, err := s.boundedFence(ctx, projectID, &wait, before, fn)
 	// A transaction that is not known to have ended may still hold the project
 	// lock on the server, so nothing is read or run again after it.
@@ -338,13 +364,30 @@ func (f *fenceSlots) acquire(ctx context.Context, projectID string, size func() 
 		f.unref(projectID, p)
 		return nil, err
 	}
-	release := func() {
+	return f.stillInTime(ctx, deadline, func() {
 		<-global
 		<-p.ch
 		f.unref(projectID, p)
+	})
+}
+
+// acquireGlobal takes a global slot alone, for a read that has no project yet.
+// It waits and fails as acquire does.
+func (f *fenceSlots) acquireGlobal(ctx context.Context, size func() int, budget time.Duration) (func(), error) {
+	deadline := f.clock().Add(budget)
+	wait := time.NewTimer(time.Until(deadline))
+	defer wait.Stop()
+	global := f.globalSlots(size)
+	if err := f.takeSlot(ctx, global, deadline, wait.C); err != nil {
+		return nil, err
 	}
-	// A free slot is taken without looking at the caller, and a select picks
-	// at random among ready cases, so the caller may be late or gone.
+	return f.stillInTime(ctx, deadline, func() { <-global })
+}
+
+// stillInTime hands out the slots release gives back, unless the caller got
+// them too late. A free slot is taken without looking at the caller, and a
+// select picks at random among ready cases, so the caller may be late or gone.
+func (f *fenceSlots) stillInTime(ctx context.Context, deadline time.Time, release func()) (func(), error) {
 	if err := ctx.Err(); err != nil {
 		release()
 		return nil, fmt.Errorf("collab: fence slot: %w", err)
@@ -385,13 +428,26 @@ func (f *fenceSlots) takeSlot(ctx context.Context, slot chan struct{}, deadline 
 	}
 }
 
-func (f *fenceSlots) ref(projectID string, size func() int) (*projectSlot, chan struct{}) {
+// globalSlots returns the global slots, made on first use.
+func (f *fenceSlots) globalSlots(size func() int) chan struct{} {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.init(size)
+	return f.global
+}
+
+// init makes the limiter ready. The caller holds mu.
+func (f *fenceSlots) init(size func() int) {
 	if f.global == nil {
 		f.global = make(chan struct{}, size())
 		f.projects = map[string]*projectSlot{}
 	}
+}
+
+func (f *fenceSlots) ref(projectID string, size func() int) (*projectSlot, chan struct{}) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.init(size)
 	p := f.projects[projectID]
 	if p == nil {
 		p = &projectSlot{ch: make(chan struct{}, 1)}

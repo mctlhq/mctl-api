@@ -135,14 +135,14 @@ func (s *Store) holdAuthority(ctx context.Context, tx pgx.Tx, p *Project, r *req
 }
 
 // voidFailing runs R on every row and persists the definitive failures. It
-// returns how many it voided and the rows that hold, with their evidence. One
-// row R cannot be decided for fails the whole call.
-func (s *Store) voidFailing(ctx context.Context, tx pgx.Tx, p *Project, rows []requestRow, actor string, now time.Time) (voided int, held []requestRow, evidence []AccessEvidence, err error) {
+// returns the rows that hold, with their evidence. One row R cannot be decided
+// for fails the whole call.
+func (s *Store) voidFailing(ctx context.Context, tx pgx.Tx, p *Project, rows []requestRow, actor string, now time.Time) (held []requestRow, evidence []AccessEvidence, err error) {
 	var ids []string
 	for i := range rows {
 		ev, lost, err := s.requestAuthority(ctx, tx, p, &rows[i], now)
 		if err != nil {
-			return 0, nil, nil, err
+			return nil, nil, err
 		}
 		if lost {
 			ids = append(ids, rows[i].id)
@@ -151,9 +151,9 @@ func (s *Store) voidFailing(ctx context.Context, tx pgx.Tx, p *Project, rows []r
 		held, evidence = append(held, rows[i]), append(evidence, ev)
 	}
 	if err := voidRequests(ctx, tx, p, ids, actor, causeAuthority, now); err != nil {
-		return 0, nil, nil, err
+		return nil, nil, err
 	}
-	return len(ids), held, evidence, nil
+	return held, evidence, nil
 }
 
 // openRows keeps the rows whose effective state is not terminal.

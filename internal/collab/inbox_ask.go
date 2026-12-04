@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -77,6 +76,8 @@ func askShape(in AskInput) (AskInput, error) {
 // sender needs a live query grant and a live ask grant. A replay of the same
 // (sender, key) with the same arguments returns the stored request.
 //
+// Someone with no relation to the project is ErrNotFound at once (askRelation).
+//
 // Before it counts, it runs R on the sender's open requests of the project and
 // voids those that fail definitively; that stays committed even when the ask is
 // then refused.
@@ -89,9 +90,13 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 	if err != nil {
 		return Request{}, err
 	}
+	wait := fenceSlotWait
+	if err := s.askRelation(ctx, &wait, in); err != nil {
+		return Request{}, err
+	}
 	var out Request
 	var refusal error
-	err = s.withAskFence(ctx, in.ProjectID, in.Sender, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+	err = s.askFence(ctx, in.ProjectID, in.Sender, wait, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		out, refusal = Request{}, nil
 		prev, err := scanRequest(tx.QueryRow(ctx, `SELECT `+requestCols+` FROM collab_requests
 			WHERE sender_principal = $1 AND idempotency_key = $2`, in.Sender, in.IdempotencyKey))
@@ -168,6 +173,28 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 	return out, nil
 }
 
+// askRelation refuses an ask of someone who may learn nothing about the project:
+// not its owner, no active member of it and not the sender of a request stored
+// in it under this key, who is answered from the record. They get ErrNotFound,
+// as for an unknown id, before the ask waits for anything of the project, so
+// that a slot or a lock held on it tells them nothing. It reads without a lock;
+// the fence decides again.
+func (s *Store) askRelation(ctx context.Context, wait *time.Duration, in AskInput) error {
+	return s.boundedLookup(ctx, wait, func(ctx context.Context) error {
+		var related bool
+		if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM collab_projects p WHERE p.id = $1 AND (p.owner_principal = $2
+			OR EXISTS (SELECT 1 FROM collab_memberships m WHERE m.project_id = p.id AND m.principal_id = $2 AND m.state = 'active')
+			OR EXISTS (SELECT 1 FROM collab_requests r WHERE r.project_id = p.id AND r.sender_principal = $2 AND r.idempotency_key = $3)))`,
+			in.ProjectID, in.Sender, in.IdempotencyKey).Scan(&related); err != nil {
+			return fmt.Errorf("collab: ask relation: %w", err)
+		}
+		if !related {
+			return ErrNotFound
+		}
+		return nil
+	})
+}
+
 func earlier(a, b time.Time) time.Time {
 	if b.Before(a) {
 		return b
@@ -206,7 +233,7 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 	if err != nil {
 		return 0, err
 	}
-	_, held, _, err := s.voidFailing(ctx, tx, p, openRows(own, now), sender, now)
+	held, _, err := s.voidFailing(ctx, tx, p, openRows(own, now), sender, now)
 	if err != nil {
 		return 0, err
 	}
@@ -233,7 +260,7 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 		return 0, ErrLimitRequests
 	}
 	// Last: what it takes is held to the end of the transaction.
-	return admitHop(ctx, tx, sender, p.OwnerPrincipal, now)
+	return s.admitHop(ctx, tx, sender, p.OwnerPrincipal)
 }
 
 // admitHop applies the hop limit to a new ask from sender to recipient and
@@ -249,6 +276,9 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 // It first takes the admission lock, which the fence holds until the ask has
 // committed, so that no other ask is admitted beside this one: two asks that
 // share no principal and no project can still be the two ends of one chain.
+// The clock is read after the lock: what committed while the ask waited for it
+// is read with the rest, and has to be judged beside requests that are open now.
+//
 // The other projects are read without their locks. What commits there beside
 // this read keeps a request open or ends it, and no call reopens one that is
 // over. A running request is over once its lease ends, so a step that could
@@ -256,80 +286,48 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 // has committed before this read, or it reads its clock after this ask and
 // finds the lease lapsed as well. That compares the clocks of two calls, which
 // replicas have to agree on.
-func admitHop(ctx context.Context, tx pgx.Tx, sender, recipient string, now time.Time) (int, error) {
+func (s *Store) admitHop(ctx context.Context, tx pgx.Tx, sender, recipient string) (int, error) {
 	if err := lockAskAdmission(ctx, tx); err != nil {
 		return 0, err
 	}
-	incoming, err := chainRequests(ctx, tx, chainByRecipient, []string{sender}, now)
-	if err != nil {
+	follows, completes, err := readChain(ctx, tx, sender, recipient, s.now())
+	switch {
+	case err != nil:
 		return 0, err
-	}
-	outgoing, err := chainRequests(ctx, tx, chainBySender, []string{recipient}, now)
-	if err != nil {
-		return 0, err
-	}
-	// The new request in the middle. One open request from recipient to sender
-	// is both neighbours of it and makes no third.
-	for i := range incoming {
-		for j := range outgoing {
-			if incoming[i].id != outgoing[j].id {
-				return 0, ErrHopLimit
-			}
-		}
-	}
-	// The new request last: something leads to what leads to sender.
-	if len(incoming) > 0 {
-		before, err := chainRequests(ctx, tx, chainByRecipient, principalsOf(incoming, func(r *requestRow) string { return r.sender }), now)
-		if err != nil {
-			return 0, err
-		}
-		if len(before) > 0 {
-			return 0, ErrHopLimit
-		}
-	}
-	// The new request first: something follows what follows recipient.
-	if len(outgoing) > 0 {
-		after, err := chainRequests(ctx, tx, chainBySender, principalsOf(outgoing, func(r *requestRow) string { return r.recipient }), now)
-		if err != nil {
-			return 0, err
-		}
-		if len(after) > 0 {
-			return 0, ErrHopLimit
-		}
-	}
-	if len(incoming) > 0 {
+	case completes:
+		return 0, ErrHopLimit
+	case follows:
 		return MaxRequestHop, nil
 	}
 	return 1, nil
 }
 
-// Which end of a request chainRequests matches.
-const (
-	chainByRecipient = `recipient_principal = ANY($1)`
-	chainBySender    = `sender_principal = ANY($1)`
-)
+// chainSQL answers, for a new request from $1 to $2 at $3, whether a request
+// that counts leads to $1 and whether the new one would complete a chain of
+// three: in its middle, last or first. In the middle, one request from $2 to $1
+// is both neighbours and makes no third.
+//
+// A request counts in a chain if it is effectively open (effectiveState, put as
+// a predicate) and recorded under the authority revision its project has now.
+// The database answers with one row: quotas are per project, so what a
+// principal has open has no bound, and the admission lock is held meanwhile.
+const chainSQL = `WITH counted AS NOT MATERIALIZED (
+		SELECT r.id, r.sender_principal, r.recipient_principal FROM collab_requests r
+		JOIN collab_projects p ON p.id = r.project_id AND p.authority_revision = r.authority_revision
+		WHERE r.state IN ('pending','claimed','running','awaiting_approval') AND r.deadline > $3
+			AND (r.state <> 'running' OR r.lease_expires_at > $3))
+	SELECT
+		EXISTS (SELECT 1 FROM counted i WHERE i.recipient_principal = $1),
+		EXISTS (SELECT 1 FROM counted i JOIN counted o ON o.id <> i.id
+			WHERE i.recipient_principal = $1 AND o.sender_principal = $2)
+		OR EXISTS (SELECT 1 FROM counted i JOIN counted b ON b.recipient_principal = i.sender_principal
+			WHERE i.recipient_principal = $1)
+		OR EXISTS (SELECT 1 FROM counted o JOIN counted a ON a.sender_principal = o.recipient_principal
+			WHERE o.sender_principal = $2)`
 
-// chainRequests reads the requests, in any project, that count in a chain and
-// have one of principals at the end named by by: effectively open, and recorded
-// under the authority revision their project has now.
-func chainRequests(ctx context.Context, tx pgx.Tx, by string, principals []string, now time.Time) ([]requestRow, error) {
-	// No request past its deadline is effectively open; leaving those out in
-	// the statement keeps the read short while the admission lock is held.
-	rows, err := queryRequests(ctx, tx, `WHERE `+by+` AND state = ANY($2) AND deadline > $3
-		AND authority_revision = (SELECT authority_revision FROM collab_projects p WHERE p.id = collab_requests.project_id)`,
-		principals, openRequestStates, now)
-	if err != nil {
-		return nil, err
+func readChain(ctx context.Context, q requestQuerier, sender, recipient string, now time.Time) (follows, completes bool, err error) {
+	if err := q.QueryRow(ctx, chainSQL, sender, recipient, now).Scan(&follows, &completes); err != nil {
+		return false, false, fmt.Errorf("collab: read request chain: %w", err)
 	}
-	return openRows(rows, now), nil
-}
-
-// principalsOf lists the distinct principals end names on rows.
-func principalsOf(rows []requestRow, end func(*requestRow) string) []string {
-	out := make([]string, len(rows))
-	for i := range rows {
-		out[i] = end(&rows[i])
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	return follows, completes, nil
 }

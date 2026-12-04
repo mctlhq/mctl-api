@@ -54,10 +54,13 @@ func (s *Store) PurgeRequestContent(ctx context.Context) (int64, error) {
 	return total + lost, errors.Join(err, lostErr)
 }
 
-func (s *Store) requestsExist(ctx context.Context) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	return requestTableExists(ctx, s.pool)
+func (s *Store) requestsExist(ctx context.Context) (exists bool, err error) {
+	wait := fenceSlotWait
+	err = s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
+		exists, err = requestTableExists(ctx, s.pool)
+		return err
+	})
+	return exists, err
 }
 
 // requestTableExists reports whether the inbox schema was ever created. Only a
@@ -129,8 +132,9 @@ func (s *Store) purgeEach(ctx context.Context, projects []string,
 	return total, errors.Join(errs...)
 }
 
-// purgeLost runs R on every request that holds content, a batch per fence. A
-// batch R cannot be decided for changes nothing; later batches still run.
+// purgeLost runs R on every request that holds content, a batch per fence. What
+// R cannot be decided for is left as it is and reported; the rest, later
+// batches and projects included, still runs.
 func (s *Store) purgeLost(ctx context.Context) (int64, error) {
 	projects, err := s.requestProjects(ctx, requestHasContentSQL+` AND state = ANY($1)`, voidableRequestStates)
 	if err != nil {
@@ -140,23 +144,10 @@ func (s *Store) purgeLost(ctx context.Context) (int64, error) {
 	var errs []error
 	for _, projectID := range projects {
 		for after := ""; ; {
-			var batch []requestRow
-			var n int
-			err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-				batch, n = nil, 0
-				var err error
-				batch, err = queryRequests(ctx, tx, `WHERE project_id = $1 AND id > $2 AND state = ANY($3) AND `+
-					requestHasContentSQL+` ORDER BY id LIMIT $4`, p.ID, after, voidableRequestStates, requestPurgeBatch)
-				if err != nil {
-					return err
-				}
-				n, _, _, err = s.voidFailing(ctx, tx, p, batch, p.OwnerPrincipal, now)
-				return err
-			})
+			n, batch, err := s.purgeRange(ctx, projectID, after, "")
+			total += n
 			if err != nil {
 				errs = append(errs, err)
-			} else {
-				total += int64(n)
 			}
 			if len(batch) < requestPurgeBatch {
 				break
@@ -165,4 +156,73 @@ func (s *Store) purgeLost(ctx context.Context) (int64, error) {
 		}
 	}
 	return total, errors.Join(errs...)
+}
+
+// purgeRange runs purgeFence on a range of requests until each of them was
+// decided or found undecidable. One request R cannot be decided for must not
+// keep the content of the others, and its fence changes nothing, so the requests
+// ahead of it get a fence of their own and so does the rest, from it on. First
+// in a fence, with the whole budget of one, it is reported and left out.
+//
+// It returns how many requests became authority_lost and what the first fence
+// read, which a failure further on does not shorten.
+func (s *Store) purgeRange(ctx context.Context, projectID, after, last string) (int64, []requestRow, error) {
+	batch, n, undecided, err := s.purgeFence(ctx, projectID, after, last)
+	switch {
+	case err == nil:
+		return n, batch, nil
+	// The fence failed otherwise, or the caller is gone.
+	case undecided < 0, ctx.Err() != nil:
+		return 0, batch, err
+	}
+	end := batch[len(batch)-1].id
+	if undecided == 0 {
+		if len(batch) == 1 {
+			return 0, batch, err
+		}
+		rest, _, restErr := s.purgeRange(ctx, projectID, batch[0].id, end)
+		return rest, batch, errors.Join(err, restErr)
+	}
+	split := batch[undecided-1].id
+	ahead, _, aheadErr := s.purgeRange(ctx, projectID, after, split)
+	rest, _, restErr := s.purgeRange(ctx, projectID, split, end)
+	return ahead + rest, batch, errors.Join(aheadErr, restErr)
+}
+
+// purgeFence runs R, in one fence, on the first requestPurgeBatch requests of a
+// project that hold content and have an id after after and, unless last is
+// empty, not after last, and persists the definitive failures. It returns the
+// requests it read and how many it voided. undecided is the index of the
+// request R could not be decided for, which changes nothing, or -1.
+func (s *Store) purgeFence(ctx context.Context, projectID, after, last string) (batch []requestRow, voided int64, undecided int, err error) {
+	undecided = -1
+	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		batch, voided, undecided = nil, 0, -1
+		var err error
+		batch, err = queryRequests(ctx, tx, `WHERE project_id = $1 AND id > $2 AND ($3 = '' OR id <= $3) AND state = ANY($4) AND `+
+			requestHasContentSQL+` ORDER BY id LIMIT $5`, p.ID, after, last, voidableRequestStates, requestPurgeBatch)
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for i := range batch {
+			_, lost, err := s.requestAuthority(ctx, tx, p, &batch[i], now)
+			if err != nil {
+				undecided = i
+				return err
+			}
+			if lost {
+				ids = append(ids, batch[i].id)
+			}
+		}
+		if err := voidRequests(ctx, tx, p, ids, p.OwnerPrincipal, causeAuthority, now); err != nil {
+			return err
+		}
+		voided = int64(len(ids))
+		return nil
+	})
+	if err != nil {
+		voided = 0
+	}
+	return batch, voided, undecided, err
 }

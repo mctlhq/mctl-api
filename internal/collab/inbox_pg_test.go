@@ -17,6 +17,7 @@ package collab
 import (
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,8 @@ type snapGate struct {
 	current map[string]SnapshotRef
 	err     error            // every call fails with it
 	errFor  map[string]error // calls about one project fail with it
+	// check, if set, runs on every CheckForReader and its error fails it.
+	check func(ctx context.Context, reader string) error
 }
 
 func (g *snapGate) publish(projectID string) SnapshotRef {
@@ -88,7 +91,15 @@ func (g *snapGate) ResolveForReader(_ context.Context, _ pgx.Tx, p Project, _, s
 	return ref, err
 }
 
-func (g *snapGate) CheckForReader(_ context.Context, _ pgx.Tx, p Project, _ string, pinned SnapshotRef, _ time.Time) error {
+func (g *snapGate) CheckForReader(ctx context.Context, _ pgx.Tx, p Project, reader string, pinned SnapshotRef, _ time.Time) error {
+	g.mu.Lock()
+	check := g.check
+	g.mu.Unlock()
+	if check != nil {
+		if err := check(ctx, reader); err != nil {
+			return err
+		}
+	}
 	ref, err := g.read(p.ID)
 	if err == nil && ref != pinned {
 		return ErrSnapshotSuperseded
@@ -582,4 +593,184 @@ func TestPGAskUniqueViolationIsIdempotencyConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantErr(t, recv(t, done), ErrIdempotencyConflict)
+}
+
+// Looking a request up, like discovering projects, takes a pool connection
+// before there is a fence. Stalled lookups of a bounded call leave the reserved
+// connections to a revocation all the same.
+func TestPGStalledLookupsLeaveRoomForRevoke(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	r := e.ask(p, b)
+	other, c := e.pair()
+	elsewhere := e.shared(e.prn())
+	params := maps.Clone(e.params)
+	params["pool_max_conns"] = "4"
+	for name, call := range map[string]func(s *Store) error{
+		"status": func(s *Store) error { _, err := s.RequestStatus(ctx, r.ID, b); return err },
+		"claim": func(s *Store) error {
+			_, err := s.Claim(ctx, ClaimInput{RequestID: r.ID, Recipient: p.OwnerPrincipal, IdempotencyKey: key()})
+			return err
+		},
+		"start": func(s *Store) error { _, err := s.StartRequest(ctx, r.ID, p.OwnerPrincipal, 1); return err },
+		"inbox": func(s *Store) error { _, err := s.Inbox(ctx, p.OwnerPrincipal); return err },
+		"ask":   func(s *Store) error { _, err := s.Ask(ctx, askInput(other, c)); return err },
+		"purge": func(s *Store) error { _, err := s.PurgeRequestContent(ctx); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := e.store(params, WithInbox(), WithSnapshotGate(e.gate))
+			s.EnableAskOperation()
+			tx, err := e.s.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(context.Background()) }()
+			grant := e.grantOp(elsewhere, e.member(elsewhere), OperationQuery, time.Hour)
+			if _, err := tx.Exec(ctx, `LOCK TABLE collab_requests IN ACCESS EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			const calls = 8
+			done := make(chan error, calls)
+			for range calls {
+				go func() { done <- call(s) }()
+			}
+			e.waitForLockWaiter()
+			time.Sleep(300 * time.Millisecond)
+			if n := s.pool.Stat().AcquiredConns(); n > 2 {
+				t.Errorf("connections held by stalled lookups = %d, want at most 2", n)
+			}
+			rctx, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			if _, _, err := s.RevokeGrant(rctx, grant.ID, elsewhere.OwnerPrincipal, false); err != nil {
+				t.Errorf("revoke beside stalled lookups: %v", err)
+			}
+			if err := tx.Rollback(ctx); err != nil {
+				t.Fatal(err)
+			}
+			for range calls {
+				<-done
+			}
+		})
+	}
+}
+
+// The wait for the slot of a lookup and for the slots of the fence after it is
+// one wait of the call.
+func TestPGLookupAndFenceShareOneSlotWait(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	in := askInput(p, b)
+	r, err := e.s.Ask(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := e.shared(e.prn())
+	params := maps.Clone(e.params)
+	params["pool_max_conns"] = "4"
+	for name, call := range map[string]func(s *Store) error{
+		"on a request": func(s *Store) error { _, err := s.RequestStatus(ctx, r.ID, b); return err },
+		"ask":          func(s *Store) error { _, err := s.Ask(ctx, in); return err },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := e.store(params, WithInbox(), WithSnapshotGate(e.gate))
+			s.EnableAskOperation()
+			own, global := hold(t, s, p.ID, fenceBounded), hold(t, s, busy.ID, fenceBounded)
+			defer own.finish(t)
+			start := time.Now()
+			done := make(chan error, 1)
+			go func() { done <- call(s) }()
+			time.Sleep(fenceSlotWait * 3 / 5)
+			global.finish(t)
+			wantErr(t, recv(t, done), ErrBusy)
+			if took := time.Since(start); took > fenceSlotWait*7/5 {
+				t.Fatalf("the call waited %s for slots, more than once %s", took, fenceSlotWait)
+			}
+		})
+	}
+}
+
+// Someone who has no relation to a project learns nothing from a lock or a slot
+// that is held on it: the answer is the one of an unknown id.
+func TestPGAskTellsAStrangerNothing(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	in := askInput(p, b)
+	if _, err := e.s.Ask(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.RemoveMember(ctx, p.ID, b, p.OwnerPrincipal); err != nil {
+		t.Fatal(err)
+	}
+	member := e.sender(p)
+	unknown, err := newID(projectPrefix, e.clock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, wantUnknown := e.s.Ask(ctx, AskInput{ProjectID: unknown, Sender: e.prn(), Question: "?", IdempotencyKey: key()})
+	wantErr(t, wantUnknown, ErrNotFound)
+	stranger := func(s *Store, sender, k string) {
+		t.Helper()
+		x := askInput(p, sender)
+		x.IdempotencyKey = k
+		_, err := s.Ask(ctx, x)
+		if !errors.Is(err, ErrNotFound) || err.Error() != wantUnknown.Error() {
+			t.Errorf("stranger: %v, want %v", err, wantUnknown)
+		}
+	}
+	closed := e.replica(false)
+	// A key binds its own sender to its own project only.
+	elsewhere, d := e.pair()
+	other := askInput(elsewhere, d)
+	if _, err := e.s.Ask(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	slot := hold(t, e.s, p.ID, fenceBounded)
+	stranger(e.s, e.prn(), key())
+	slot.finish(t)
+	row := e.lockRow(p.ID)
+	stranger(e.s, e.prn(), key())
+	stranger(e.s, e.prn(), in.IdempotencyKey)
+	stranger(e.s, d, other.IdempotencyKey)
+	// A removed sender is a stranger under every key but those of its requests.
+	stranger(e.s, b, key())
+	// A member is told that the project is busy, and a key of a request keeps
+	// its sender bound to it.
+	_, err = e.s.Ask(ctx, askInput(p, member))
+	wantErr(t, err, ErrBusy)
+	_, err = e.s.Ask(ctx, in)
+	wantErr(t, err, ErrBusy)
+	if err := row.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Nor from a store that does not allow asking.
+	stranger(closed, e.prn(), key())
+	_, err = e.s.Ask(ctx, in)
+	wantErr(t, err, ErrAuthorityLost)
+	// The owner is no stranger.
+	_, err = e.s.Ask(ctx, askInput(p, p.OwnerPrincipal))
+	wantErr(t, err, ErrAccessDenied)
+}
+
+// A de-escalation takes no slot, for the lookup of its request either: it runs
+// while bounded calls hold all of them.
+func TestPGDeescalationLooksUpWithoutASlot(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	refused, cancelled := e.ask(p, b), e.ask(p, b)
+	params := maps.Clone(e.params)
+	params["pool_max_conns"] = "4"
+	s := e.store(params, WithInbox(), WithSnapshotGate(e.gate))
+	first, second := hold(t, s, e.shared(e.prn()).ID, fenceBounded), hold(t, s, e.shared(e.prn()).ID, fenceBounded)
+	defer first.finish(t)
+	defer second.finish(t)
+	if _, err := s.RefuseRequest(ctx, refused.ID, p.OwnerPrincipal, RefusalDeclined); err != nil {
+		t.Errorf("refuse: %v", err)
+	}
+	if _, err := s.CancelRequest(ctx, cancelled.ID, b); err != nil {
+		t.Errorf("cancel: %v", err)
+	}
 }

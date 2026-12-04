@@ -18,12 +18,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // The hop limit of contract C9: no three distinct open requests, each one's
@@ -531,4 +534,154 @@ func TestPGAskAdmissionLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.ask(p, b)
+}
+
+// The other chain reads happen at the time the admission is taken: a running
+// lease that ended while the ask waited for it counts for nothing, as for what
+// committed beside the wait.
+func TestPGAskReadsTheClockAfterAdmission(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	ab, running := e.runningMiddle()
+	e.toLeaseEnd(running, time.Second)
+	// An admission in flight.
+	tx, err := e.s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if err := lockAskAdmission(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	var got Request
+	done := make(chan error, 1)
+	go func() {
+		var err error
+		got, err = e.s.Ask(ctx, askInput(ab.p, ab.from))
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); e.advisoryWaiters() == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("the ask did not wait for the admission")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.advance(2 * time.Second)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := recv(t, done); err != nil || got.Hop != 1 {
+		t.Fatalf("ask after the lease ended: hop %d, %v", got.Hop, err)
+	}
+}
+
+// admissionRows records how many rows the largest read returned that ran while
+// an ask held the admission lock.
+type admissionRows struct {
+	mu      sync.Mutex
+	holding bool
+	reads   int
+	largest int64
+}
+
+type admissionSQL struct{}
+
+func (a *admissionRows) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	return context.WithValue(ctx, admissionSQL{}, d.SQL)
+}
+
+func (a *admissionRows) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryEndData) {
+	sql, _ := ctx.Value(admissionSQL{}).(string)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case sql == lockAskAdmissionSQL:
+		a.holding = true
+	case sql == "commit" || sql == "rollback":
+		a.holding = false
+	case a.holding && d.CommandTag.Select():
+		a.reads++
+		a.largest = max(a.largest, d.CommandTag.RowsAffected())
+	}
+}
+
+// Quotas are per project, so the open requests of a principal have no bound.
+// None of them is transferred while the one admission lock is held.
+func TestPGAdmissionTransfersNoRequests(t *testing.T) {
+	e := newInbox(t)
+	a, b, c := e.prn(), e.prn(), e.prn()
+	ab, bc, ca := e.edge(a, b), e.edge(b, c), e.edge(c, a)
+	const many = 200
+	e.clone(e.mustAsk(bc).ID, many)
+	seen := &admissionRows{}
+	s := e.ownStore(2, func(cfg *pgxpool.Config) {
+		maps.Copy(cfg.ConnConfig.RuntimeParams, e.params)
+		cfg.ConnConfig.Tracer = seen
+	})
+	s.snapshotGate = e.gate
+	s.EnableAskOperation()
+	// B has 200 open requests and nothing follows them: A may ask it.
+	if _, err := s.Ask(context.Background(), askInput(ab.p, a)); err != nil {
+		t.Fatal(err)
+	}
+	// Now C's ask would close the cycle.
+	_, err := s.Ask(context.Background(), askInput(ca.p, c))
+	wantErr(t, err, ErrHopLimit)
+	if seen.reads == 0 || seen.largest > 1 {
+		t.Fatalf("%d reads under the admission lock, the largest of %d rows", seen.reads, seen.largest)
+	}
+}
+
+// A list of requests is read for what it says about them: no content travels
+// with it, however many rows there are.
+func TestPGRequestListsCarryNoContent(t *testing.T) {
+	e := newInbox(t)
+	p, b := e.pair()
+	r := e.ask(p, b)
+	rows, err := queryRequests(context.Background(), e.s.pool, `WHERE id = $1`, r.ID)
+	if err != nil || len(rows) != 1 || rows[0].question != nil || !e.hasContent(r.ID) {
+		t.Fatalf("list read: %+v %v", rows, err)
+	}
+}
+
+// The chain read puts effectiveState into a predicate of its own. The two agree
+// on every stored state, on both sides of every deadline and lease, and a
+// request of an earlier revision never counts.
+func TestPGChainCountsWhatIsEffectivelyOpen(t *testing.T) {
+	e := newInbox(t)
+	p, b := e.pair()
+	r := e.ask(p, b)
+	now := e.clock()
+	at := func(d time.Duration) *time.Time { u := now.Add(d); return &u }
+	states := append(slices.Clone(voidableRequestStates), RequestStateRefused, RequestStateCancelled, RequestStateAuthorityLost)
+	counted := 0
+	for _, state := range states {
+		for _, deadline := range []*time.Time{at(-time.Microsecond), at(0), at(time.Microsecond)} {
+			for _, lease := range []*time.Time{nil, at(-time.Microsecond), at(0), at(time.Microsecond)} {
+				for _, fence := range []int{0, 1} {
+					e.exec(`UPDATE collab_requests SET state = $2, deadline = $3, lease_expires_at = $4, claim_fence = $5 WHERE id = $1`,
+						r.ID, state, deadline, lease, fence)
+					row := e.row(r.ID)
+					want := isOpenState(row.effective(now))
+					// The one request there is leads to its recipient.
+					got, completes, err := readChain(context.Background(), e.s.pool, p.OwnerPrincipal, e.prn(), now)
+					if err != nil || completes || got != want {
+						t.Fatalf("%s, deadline %s, lease %v, fence %d: counted %v, effectively open %v: %v",
+							state, deadline.Sub(now), lease, fence, got, want, err)
+					}
+					if got {
+						counted++
+					}
+				}
+			}
+		}
+	}
+	if counted == 0 {
+		t.Fatal("nothing counted")
+	}
+	e.exec(`UPDATE collab_requests SET state = 'pending', deadline = $2, authority_revision = authority_revision + 1 WHERE id = $1`,
+		r.ID, at(time.Hour))
+	if got, _, err := readChain(context.Background(), e.s.pool, p.OwnerPrincipal, e.prn(), now); err != nil || got {
+		t.Fatalf("a request of another revision counted: %v", err)
+	}
 }

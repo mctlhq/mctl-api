@@ -89,7 +89,7 @@ func (s *Store) Inbox(ctx context.Context, recipient string) (RequestList, error
 			if err != nil {
 				return err
 			}
-			_, held, evidence, err := s.voidFailing(ctx, tx, p, openRows(rows, now), recipient, now)
+			held, evidence, err := s.voidFailing(ctx, tx, p, openRows(rows, now), recipient, now)
 			if err != nil {
 				return err
 			}
@@ -145,7 +145,7 @@ func (s *Store) markListed(ctx context.Context, recipient string, items []Reques
 			if err != nil {
 				return err
 			}
-			_, held, evidence, err := s.voidFailing(ctx, tx, p, openRows(rows, now), recipient, now)
+			held, evidence, err := s.voidFailing(ctx, tx, p, openRows(rows, now), recipient, now)
 			if err != nil {
 				return err
 			}
@@ -188,15 +188,20 @@ func (s *Store) markListed(ctx context.Context, recipient string, items []Reques
 
 // requestProjects lists the projects that have a request matching where.
 func (s *Store) requestProjects(ctx context.Context, where string, args ...any) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT project_id FROM collab_requests WHERE `+where+` ORDER BY project_id`, args...)
+	var ids []string
+	wait := fenceSlotWait
+	err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
+		rows, err := s.pool.Query(ctx, `SELECT DISTINCT project_id FROM collab_requests WHERE `+where+` ORDER BY project_id`, args...)
+		if err != nil {
+			return fmt.Errorf("collab: request projects: %w", err)
+		}
+		if ids, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return fmt.Errorf("collab: request projects: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("collab: request projects: %w", err)
-	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("collab: request projects: %w", err)
+		return nil, err
 	}
 	return ids, nil
 }

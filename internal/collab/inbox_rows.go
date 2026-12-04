@@ -44,10 +44,19 @@ type requestRow struct {
 	requestDigest                    string
 }
 
-const requestCols = `id, project_id, sender_principal, recipient_principal, state, reason,
+// The columns scanRequest reads, around the question.
+const (
+	requestColsHead = `id, project_id, sender_principal, recipient_principal, state, reason,
 	snapshot_id, snapshot_version, manifest_digest, ask_grant_id, query_grant_id, authority_revision,
-	hop, claim_fence, claim_key, lease_expires_at, deadline, question, created_at,
-	recipient_listed_at, claimed_at, started_at, ended_at, request_digest`
+	hop, claim_fence, claim_key, lease_expires_at, deadline, `
+	requestColsTail = `, created_at, recipient_listed_at, claimed_at, started_at, ended_at, request_digest`
+
+	// requestCols reads one request with its content, requestListCols a list of
+	// them without: nothing that reads many releases any, and what a list holds
+	// has no bound, so it does not travel under a lock.
+	requestCols     = requestColsHead + `question` + requestColsTail
+	requestListCols = requestColsHead + `NULL::text` + requestColsTail
+)
 
 func scanRequest(row pgx.Row) (requestRow, error) {
 	var r requestRow
@@ -64,10 +73,11 @@ type requestQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-// queryRequests reads all rows tail selects. A read that fails part way is an
-// error, never a shorter list.
+// queryRequests reads all rows tail selects, without their content (see
+// requestListCols). A read that fails part way is an error, never a shorter
+// list.
 func queryRequests(ctx context.Context, q requestQuerier, tail string, args ...any) ([]requestRow, error) {
-	rows, err := q.Query(ctx, `SELECT `+requestCols+` FROM collab_requests `+tail, args...)
+	rows, err := q.Query(ctx, `SELECT `+requestListCols+` FROM collab_requests `+tail, args...)
 	if err != nil {
 		return nil, fmt.Errorf("collab: read requests: %w", err)
 	}
@@ -145,11 +155,26 @@ func (s *Store) onRequest(ctx context.Context, requestID, caller string, party r
 	if !creqRe.MatchString(requestID) {
 		return ErrRequestNotFound
 	}
-	projectID, err := s.requestProject(ctx, requestID, caller, party)
+	var projectID string
+	find := func(ctx context.Context) (err error) {
+		projectID, err = s.requestProject(ctx, requestID, caller, party)
+		return err
+	}
+	// A bounded call looks the project up under a slot. A de-escalation takes
+	// none, here as in its fence.
+	wait := fenceSlotWait
+	var err error
+	if class == fenceDeescalate {
+		lctx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		err = find(lctx)
+	} else {
+		err = s.boundedLookup(ctx, &wait, find)
+	}
 	if err != nil {
 		return err
 	}
-	return s.withFence(ctx, projectID, class, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+	return s.fenced(ctx, projectID, class, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		r, err := scanRequest(tx.QueryRow(ctx, `SELECT `+requestCols+` FROM collab_requests
 			WHERE id = $1 AND project_id = $2`, requestID, p.ID))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -163,8 +188,6 @@ func (s *Store) onRequest(ctx context.Context, requestID, caller string, party r
 }
 
 func (s *Store) requestProject(ctx context.Context, requestID, caller string, party requestParty) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
 	var projectID, sender, recipient string
 	err := s.pool.QueryRow(ctx, `SELECT project_id, sender_principal, recipient_principal
 		FROM collab_requests WHERE id = $1`, requestID).Scan(&projectID, &sender, &recipient)

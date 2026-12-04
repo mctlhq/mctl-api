@@ -932,8 +932,9 @@ func TestPGPurgeBatches(t *testing.T) {
 		if point != fencePointLocked {
 			return
 		}
-		// The first batch cannot read the snapshot.
-		if fences++; fences == 1 {
+		// No request of the first batch can have its snapshot read: each
+		// is first in a fence of its own once, and is left out.
+		if fences++; fences <= requestPurgeBatch {
 			e.gate.fail(ErrSnapshotUnavailable)
 		} else {
 			e.gate.fail(nil)
@@ -1088,5 +1089,68 @@ func TestPGSnapshotEndedWithoutTheTable(t *testing.T) {
 		return errors.New("discard")
 	}); err == nil {
 		t.Fatal("committed")
+	}
+}
+
+// A request R cannot be decided for keeps its own content only: what failed
+// definitively beside it, in the same batch, is still deleted.
+func TestPGPurgeUndecidedRequestsHoldBackNoOthers(t *testing.T) {
+	for name, undecided := range map[string]func(ctx context.Context) error{
+		"unavailable": func(context.Context) error { return ErrSnapshotUnavailable },
+		// A read that never answers takes the budget of its fence with it.
+		"stalled": func(ctx context.Context) error {
+			<-ctx.Done()
+			return fmt.Errorf("%w: %w", ErrSnapshotUnavailable, ctx.Err())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newInbox(t)
+			ctx := context.Background()
+			p := e.shared(e.prn())
+			// In id order: lost, unreadable, lost, unreadable, unreadable, lost.
+			var lost, unread []string
+			blind := map[string]bool{}
+			for i, readable := range []bool{true, false, true, false, false, true} {
+				b := e.member(p)
+				e.grantOp(p, b, OperationQuery, 29*24*time.Hour)
+				ttl := 29 * 24 * time.Hour
+				if readable {
+					ttl = time.Hour
+				}
+				e.grantOp(p, b, OperationAsk, ttl)
+				e.advance(time.Duration(i+1) * time.Millisecond)
+				r := e.ask(p, b)
+				if readable {
+					lost = append(lost, r.ID)
+				} else {
+					unread, blind[b] = append(unread, r.ID), true
+				}
+			}
+			e.advance(2 * time.Hour)
+			e.gate.check = func(ctx context.Context, reader string) error {
+				if blind[reader] {
+					return undecided(ctx)
+				}
+				return nil
+			}
+			e.s = e.store(e.params, WithInbox(), WithSnapshotGate(e.gate), WithTimeout(time.Second))
+			e.s.EnableAskOperation()
+			kept := map[string]requestRow{}
+			for _, id := range unread {
+				kept[id] = e.row(id)
+			}
+			n, err := e.s.PurgeRequestContent(ctx)
+			if !errors.Is(err, ErrSnapshotUnavailable) || n != int64(len(lost)) {
+				t.Fatalf("purge: %d %v", n, err)
+			}
+			for _, id := range lost {
+				e.wantLost(id)
+			}
+			for _, id := range unread {
+				if r := e.row(id); r.state != kept[id].state || !e.hasContent(id) || e.events(id, "request_authority_lost") != 0 {
+					t.Errorf("unreadable request %s changed: %s", id, r.state)
+				}
+			}
+		})
 	}
 }
