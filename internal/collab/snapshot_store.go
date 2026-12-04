@@ -50,6 +50,10 @@ type snapshotRow struct {
 	PublishedAt, RetainUntil, EndedAt   *time.Time
 }
 
+// errStoredAudience says that the stored audience of a snapshot is no audience.
+// It carries nothing of it: callers log it.
+var errStoredAudience = errors.New("collab: stored audience is malformed")
+
 func scanSnapshot(row pgx.Row) (snapshotRow, error) {
 	var r snapshotRow
 	var audience []byte
@@ -58,15 +62,13 @@ func scanSnapshot(row pgx.Row) (snapshotRow, error) {
 		&r.PublishedAt, &r.RetainUntil, &r.EndedAt); err != nil {
 		return snapshotRow{}, err
 	}
-	if err := json.Unmarshal(audience, &r.Audience); err != nil {
-		return snapshotRow{}, fmt.Errorf("collab: snapshot audience: %w", err)
-	}
 	// An audience nobody could be found in is a row that cannot be read, not
 	// one that names nobody: a snapshot is stored with at least one member.
-	if len(r.Audience) == 0 || slices.ContainsFunc(r.Audience, func(m snapshotMember) bool {
+	// What a decoder says may repeat stored values, so it is not passed on.
+	if json.Unmarshal(audience, &r.Audience) != nil || len(r.Audience) == 0 || slices.ContainsFunc(r.Audience, func(m snapshotMember) bool {
 		return m.PrincipalID == "" || m.InvitationID == ""
 	}) {
-		return snapshotRow{}, errors.New("collab: snapshot audience: malformed")
+		return snapshotRow{}, errStoredAudience
 	}
 	r.CreatedAt, r.StageExpiresAt = r.CreatedAt.UTC(), r.StageExpiresAt.UTC()
 	r.PublishedAt, r.RetainUntil, r.EndedAt = utcTime(r.PublishedAt), utcTime(r.RetainUntil), utcTime(r.EndedAt)

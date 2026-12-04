@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -615,6 +616,36 @@ func TestPGSnapshotUnreadableAudienceIsNoOmission(t *testing.T) {
 	}
 	e.exec(`UPDATE collab_snapshots SET audience = $2::jsonb WHERE id = $1`, snap.ID, good)
 	wantReadable(t, e.s, snap, m)
+}
+
+// A stored audience that cannot be read is one fixed error, from every read and
+// from the page preview: no decoder text and no stored value in it.
+func TestPGSnapshotStoredAudienceErrorsRepeatNoValue(t *testing.T) {
+	e := newSnapEnv(t)
+	_, m, snap := e.shared()
+	const sentinel = "918273645546372819"
+	for name, audience := range map[string]string{
+		"number for a principal":   `[{"principal_id":` + sentinel + sentinel + `,"invitation_id":"x"}]`,
+		"number for an invitation": `[{"principal_id":"x","invitation_id":1.` + sentinel + `}]`,
+		"number for a member":      `[` + sentinel + `]`,
+		"not an array":             `"` + sentinel + `"`,
+		"incomplete member":        `[{"principal_id":"` + sentinel + `"}]`,
+	} {
+		e.exec(`UPDATE collab_snapshots SET audience = $2::jsonb WHERE id = $1`, snap.ID, audience)
+		_, err := e.s.GetSnapshotPreviewFor(context.Background(), snap.ID, e.owner)
+		failures := map[string]error{"preview": err}
+		for _, caller := range []string{e.owner, m} {
+			for _, op := range readOps {
+				_, failures[op.name+" by "+caller] = op.call(e.s, snap, caller)
+			}
+		}
+		for call, err := range failures {
+			if !errors.Is(err, errStoredAudience) || strings.Contains(err.Error(), sentinel[:6]) ||
+				strings.Contains(err.Error(), "unmarshal") {
+				t.Errorf("%s, %s: %v", name, call, err)
+			}
+		}
+	}
 }
 
 // Expired stages the purge has not reached are left in the database: an owner

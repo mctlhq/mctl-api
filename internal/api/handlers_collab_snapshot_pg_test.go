@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -33,6 +34,14 @@ import (
 // newPGSnapshots is newPGCollab with the real snapshot service behind the
 // snapshot routes, in a schema of its own.
 func newPGSnapshots(t *testing.T) *pgCollab {
+	t.Helper()
+	p, _ := newPGSnapshotsAt(t)
+	return p
+}
+
+// newPGSnapshotsAt is newPGSnapshots with the URL of its schema, for a test that
+// changes stored rows.
+func newPGSnapshotsAt(t *testing.T) (*pgCollab, string) {
 	t.Helper()
 	conn := os.Getenv("TEST_DATABASE_URL")
 	if conn == "" {
@@ -72,7 +81,7 @@ func newPGSnapshots(t *testing.T) *pgCollab {
 	t.Cleanup(s.Close)
 	p.store = s
 	p.collabHarness = newCollabHarnessWith(t, s, p.roles, func(o *Options) { o.CollabSnapshots = s })
-	return p
+	return p, u.String()
 }
 
 // The snapshot routes over the real service: the owner facts on every record
@@ -186,5 +195,55 @@ func TestCollabPGSnapshotRoutesOverTheService(t *testing.T) {
 	refused(p.b, http.MethodGet, base+"/snapshot", "", http.StatusForbidden, "collab_access_denied")
 	if gone := p.mustStatus(p.do(p.a, http.MethodDelete, base+"/snapshot", ""), http.StatusOK); len(gone["unshared"].([]any)) != 1 {
 		t.Fatalf("unshare: %v", gone)
+	}
+}
+
+// A stored audience that cannot be decoded is a failed read whose log line and
+// answer repeat nothing of it.
+func TestCollabPGSnapshotMalformedAudienceIsNotLogged(t *testing.T) {
+	p, dsn := newPGSnapshotsAt(t)
+	ctx := context.Background()
+	id := p.createProject(p.a, "snapshots")
+	inv, err := p.store.RequestInvitation(ctx, id, p.a, p.b, time.Now().Add(time.Hour), "inv-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.store.ConfirmInvitation(ctx, inv.ID, p.a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.store.AcceptInvitation(ctx, inv.ID, p.b); err != nil {
+		t.Fatal(err)
+	}
+	staged := p.mustStatus(p.do(p.a, http.MethodPost, "/projects/"+id+"/snapshots", fmt.Sprintf(
+		`{"audience":[%q],"idempotency_key":"s-1","documents":[{"path":"docs/a.md","section":"",
+		"revision":"","kind":"original","classification":"internal","content":"alpha\n"}]}`, p.b)), http.StatusCreated)
+	const value = "918273645546372819918273645546372819"
+	db, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close(context.Background()) }()
+	tag, err := db.Exec(ctx, `UPDATE collab_snapshots SET audience =
+		'[{"principal_id":`+value+`,"invitation_id":"x"}]' WHERE id = $1`, staged["snapshot_id"])
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("corrupt: %v %v", tag, err)
+	}
+	logs := &lockedBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	rec := p.do(p.a, http.MethodGet, "/projects/"+id+"/snapshot", "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("get = %d %s", rec.Code, rec.Body.String())
+	}
+	out := logs.String()
+	if !strings.Contains(out, "stored audience is malformed") || strings.Contains(out, "unmarshal") {
+		t.Fatalf("logs: %s", out)
+	}
+	for where, s := range map[string]string{"a log": out, "the answer": rec.Body.String()} {
+		if strings.Contains(s, value[:6]) {
+			t.Errorf("%s holds the stored value: %s", where, s)
+		}
 	}
 }
