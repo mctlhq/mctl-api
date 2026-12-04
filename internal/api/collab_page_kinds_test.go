@@ -656,3 +656,155 @@ func TestCollabPageKindOfferWithdrawn(t *testing.T) {
 		t.Fatalf("still offered: %d %v", got.Code, n.applied)
 	}
 }
+
+// The signer sees which text each block is: its heading, as text, directly
+// above it.
+func TestCollabPageBlockHeadings(t *testing.T) {
+	headings := []string{"docs/adr-001.md", "<script>alert(1)</script> & </h2>", "Reply"}
+	n := newNoteKind("")
+	n.blocks = nil
+	for i, h := range headings {
+		n.blocks = append(n.blocks, newCollabPageBlock(h, "text "+strconv.Itoa(i)))
+	}
+	e, _ := newNoteEnv(t, n)
+	rec, _, _ := e.signIn(cpNoteKind, cpNoteID, "z-owner")
+	doc, err := html.Parse(strings.NewReader(rec.Body.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	var walk func(*html.Node)
+	walk = func(node *html.Node) {
+		if node.Type == html.ElementNode && node.Data == "script" {
+			t.Fatal("a heading became markup")
+		}
+		if node.Type == html.ElementNode && node.Data == "section" {
+			var heading, text string
+			for c := node.FirstChild; c != nil; c = c.NextSibling {
+				if c.Type != html.ElementNode || (c.Data != "h2" && c.Data != "pre") {
+					continue
+				}
+				if c.FirstChild == nil || c.FirstChild != c.LastChild || c.FirstChild.Type != html.TextNode {
+					t.Fatalf("<%s> is not one run of text", c.Data)
+				}
+				if c.Data == "h2" {
+					heading = c.FirstChild.Data
+				} else {
+					text = c.FirstChild.Data
+				}
+			}
+			got = append(got, heading+" | "+text)
+		}
+		for c := node.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	want := []string{headings[0] + " | text 0", headings[1] + " | text 1", headings[2] + " | text 2"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("sections = %q, want %q", got, want)
+	}
+}
+
+// grantReadStore is pageStore with a grant read that fails.
+type grantReadStore struct {
+	*pageStore
+	err error
+}
+
+func (s grantReadStore) GetGrantFor(context.Context, string, string) (collab.GrantDetail, error) {
+	return collab.GrantDetail{}, s.err
+}
+
+// A refused invitation or grant read is the not-found page; a read that failed
+// is not.
+func TestCollabPageM1ReadRefusals(t *testing.T) {
+	unknownEnv := newCollabPageEnv(t)
+	unknown, _, _ := unknownEnv.signIn("invitation", "cinv_01ARZ3NDEKTSV4RRFFQ69G5FAW", "z-owner")
+	if unknown.Code != http.StatusNotFound {
+		t.Fatalf("unknown = %d", unknown.Code)
+	}
+	for _, k := range []struct{ kind, id, signerCode string }{
+		{"invitation", cpInvID, "collab_wrong_recipient"},
+		{"grant", cpGrantID, "collab_not_owner"},
+	} {
+		for _, c := range []struct {
+			name        string
+			err         error
+			status      int
+			audit, code string
+		}{
+			{"not found", collab.ErrNotFound, http.StatusNotFound, "denied", "collab_" + k.kind + "_not_found"},
+			{"wrong signer", collab.ErrWrongSigner, http.StatusNotFound, "denied", k.signerCode},
+			{"not owner", collab.ErrNotOwner, http.StatusNotFound, "denied", "collab_not_owner"},
+			{"unread", context.DeadlineExceeded, http.StatusServiceUnavailable, "error", "collab_store_unavailable"},
+		} {
+			t.Run(k.kind+"/"+c.name, func(t *testing.T) {
+				e := newCollabPageEnv(t)
+				log := audit.NewLogger()
+				e.h.opts.AuditLog = log
+				failure := fmt.Errorf("read: %w", c.err)
+				if k.kind == "grant" {
+					e.opts.Store = grantReadStore{pageStore: e.store, err: failure}
+				} else {
+					e.store.readErr = failure
+				}
+				rec, _, form := e.signIn(k.kind, k.id, "z-owner")
+				body := rec.Body.String()
+				if rec.Code != c.status || form.Get("challenge") != "" {
+					t.Fatalf("callback = %d %s", rec.Code, body)
+				}
+				if c.status == http.StatusNotFound && body != unknown.Body.String() {
+					t.Fatalf("not the not-found page: %s", body)
+				}
+				if c.status != http.StatusNotFound && !strings.Contains(body, "cannot be read right now") {
+					t.Fatalf("body: %s", body)
+				}
+				if last := log.List(1)[0]; last.Operation != "collab.page.signin" || last.Status != c.audit || last.RefusalCode != c.code {
+					t.Fatalf("audit = %+v", last)
+				}
+			})
+		}
+	}
+}
+
+// Every refusal of an invitation or grant decision keeps its status, sentence
+// and audit code; only an error without a name asks to try again.
+func TestCollabPageM1DecisionRefusals(t *testing.T) {
+	const decided = "This was already decided or has expired; nothing was decided."
+	for _, k := range []struct{ kind, id string }{{"invitation", cpInvID}, {"grant", cpGrantID}} {
+		for _, c := range []struct {
+			err         error
+			status      int
+			message     string
+			audit, code string
+		}{
+			{collab.ErrNotFound, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_" + k.kind + "_not_found"},
+			{collab.ErrWrongSigner, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_wrong_recipient"},
+			{collab.ErrNotOwner, http.StatusNotFound, collabNotFoundMessage, "denied", "collab_not_owner"},
+			{collab.ErrStateConflict, http.StatusConflict, decided, "failed", "collab_state_conflict"},
+			{collab.ErrExpired, http.StatusConflict, decided, "failed", "collab_expired"},
+			{collab.ErrLimitMembers, http.StatusConflict, "The project already has the maximum number of members; nothing was decided.", "failed", "collab_limit_members"},
+			{collab.ErrArchived, http.StatusConflict, "This project is archived; nothing was decided.", "failed", "collab_project_archived"},
+			{collab.ErrAlreadyMember, http.StatusConflict, "You are already a member of this project; nothing was decided.", "failed", "collab_already_member"},
+			{collab.ErrNotMember, http.StatusConflict, "The grantee is no longer a member of the project; nothing was decided.", "failed", "collab_not_member"},
+			{collab.ErrOperationNotAllowed, http.StatusUnprocessableEntity, "This operation is not available on this server; nothing was decided.", "failed", "collab_operation_not_allowed"},
+			{context.DeadlineExceeded, http.StatusServiceUnavailable, "Nothing was decided. Try again later.", "error", "collab_store_unavailable"},
+		} {
+			t.Run(k.kind+"/"+c.err.Error(), func(t *testing.T) {
+				e := newCollabPageEnv(t)
+				log := audit.NewLogger()
+				e.h.opts.AuditLog = log
+				e.store.writeErr = fmt.Errorf("write: %w", c.err)
+				_, ck, form := e.signIn(k.kind, k.id, "z-owner")
+				got := e.confirm(ck, form, "confirm")
+				if got.Code != c.status || !strings.Contains(got.Body.String(), c.message) || e.store.count() != 1 {
+					t.Fatalf("confirm = %d %s", got.Code, got.Body.String())
+				}
+				if last := log.List(1)[0]; last.Operation != "collab.page."+k.kind+".confirm" || last.Status != c.audit || last.RefusalCode != c.code {
+					t.Fatalf("audit = %+v", last)
+				}
+			})
+		}
+	}
+}
