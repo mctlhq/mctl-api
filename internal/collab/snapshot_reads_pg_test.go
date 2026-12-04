@@ -95,7 +95,7 @@ var readOps = []readOp{
 }
 
 // released reports whether a result holds anything at all.
-func released(v any) bool { return !reflect.ValueOf(v).IsZero() }
+func gotAnything(v any) bool { return !reflect.ValueOf(v).IsZero() }
 
 // wantNothing checks that every read of snap by caller fails with check and
 // releases nothing; the list instead succeeds without the project.
@@ -112,7 +112,7 @@ func wantNothing(t *testing.T, s *Store, snap Snapshot, caller string, check fun
 		}
 		t.Run(op.name, func(t *testing.T) {
 			check(t, err)
-			if released(got) {
+			if gotAnything(got) {
 				t.Fatalf("released: %+v", got)
 			}
 		})
@@ -132,7 +132,7 @@ func wantReadable(t *testing.T, s *Store, snap Snapshot, caller string) {
 	t.Helper()
 	for _, op := range readOps {
 		got, err := op.call(s, snap, caller)
-		if err != nil || !released(got) {
+		if err != nil || !gotAnything(got) {
 			t.Fatalf("%s: %+v %v", op.name, got, err)
 		}
 		if list, ok := got.(SnapshotList); ok && !slices.ContainsFunc(list.Items, func(r SnapshotRead) bool { return r.Snapshot.ID == snap.ID }) {
@@ -262,7 +262,7 @@ func TestPGSnapshotReadGranteeSeesNoOwnerFacts(t *testing.T) {
 	} {
 		in.ProjectID, in.Caller = p.ID, a
 		got, err := e.s.ReadSource(ctx, in)
-		if err == nil || released(got) {
+		if err == nil || gotAnything(got) {
 			t.Fatalf("read %+v: %+v", in, got)
 		}
 		answers = append(answers, err.Error())
@@ -319,7 +319,7 @@ func TestPGSnapshotReadOwnerPath(t *testing.T) {
 	for _, op := range readOps[1:3] {
 		got, err := op.call(e.s, older, e.owner)
 		wantErr(t, err, ErrSnapshotNotFound)
-		if released(got) {
+		if gotAnything(got) {
 			t.Fatalf("%s: %+v", op.name, got)
 		}
 	}
@@ -432,7 +432,7 @@ func TestPGSnapshotReadRefusals(t *testing.T) {
 	for _, op := range readOps {
 		got, err := op.call(e.s, snap, good)
 		if !errors.Is(err, ErrOwnerRoleUnavailable) || errors.Is(err, ErrAccessDenied) || errors.Is(err, ErrNotFound) ||
-			errors.Is(err, ErrSnapshotNotFound) || released(got) {
+			errors.Is(err, ErrSnapshotNotFound) || gotAnything(got) {
 			t.Fatalf("%s with an unreadable role: %+v %v", op.name, got, err)
 		}
 	}
@@ -532,7 +532,7 @@ func TestPGSnapshotReadPins(t *testing.T) {
 		t.Helper()
 		found, searchErr := e.s.SearchSnapshot(ctx, SearchInput{ProjectID: p.ID, Caller: m, SnapshotID: pin, Query: "alpha"})
 		read, readErr := e.s.ReadSource(ctx, ReadInput{ProjectID: p.ID, Caller: m, SnapshotID: pin, SourceID: first.Sources[0].SourceID})
-		if (searchErr != nil && released(found)) || (readErr != nil && released(read)) {
+		if (searchErr != nil && gotAnything(found)) || (readErr != nil && gotAnything(read)) {
 			t.Fatalf("released with an error: %+v %+v", found, read)
 		}
 		if searchErr == nil && found.Ref.SnapshotID != pin || readErr == nil && read.Ref.SnapshotID != pin {
@@ -632,7 +632,7 @@ func TestPGSnapshotReadSourceLines(t *testing.T) {
 	for _, c := range [][2]int{{5, 5}, {3, 5}, {1, 100}, {0, 1}, {1, 0}, {3, 2}, {-1, 2}, {-1, -1}} {
 		got, err := read("a.txt", c[0], c[1])
 		wantErr(t, err, ErrInvalid)
-		if released(got) {
+		if gotAnything(got) {
 			t.Errorf("%v: %+v", c, got)
 		}
 	}
@@ -722,7 +722,7 @@ func TestPGSnapshotSearch(t *testing.T) {
 	for _, q := range []string{"", "ne", "ж", strings.Repeat("z", MaxSearchQueryBytes+1), strings.Repeat("ж", 101), "abc\xff"} {
 		got, err = search(q)
 		wantErr(t, err, ErrInvalid)
-		if released(got) {
+		if gotAnything(got) {
 			t.Fatalf("%q: %+v", q, got)
 		}
 	}
@@ -754,7 +754,7 @@ func TestPGSnapshotReadShapes(t *testing.T) {
 	wantErr(t, err, ErrInvalid)
 	list, err := e.s.ListSnapshots(ctx, "prn_nope")
 	wantErr(t, err, ErrInvalid)
-	if released(list) {
+	if gotAnything(list) {
 		t.Fatalf("list: %+v", list)
 	}
 }
@@ -787,7 +787,7 @@ func TestPGSnapshotReadDigests(t *testing.T) {
 					}
 					continue
 				}
-				if !errors.Is(err, ErrDigestMismatch) || released(got) {
+				if !errors.Is(err, ErrDigestMismatch) || gotAnything(got) {
 					t.Fatalf("%s: %+v %v", op.name, got, err)
 				}
 			}
@@ -795,7 +795,7 @@ func TestPGSnapshotReadDigests(t *testing.T) {
 			got, err := e.s.ReadSource(context.Background(), ReadInput{ProjectID: p.ID, Caller: m, SnapshotID: snap.ID,
 				SourceID: snap.Sources[1].SourceID})
 			wantErr(t, err, ErrDigestMismatch)
-			if released(got) {
+			if gotAnything(got) {
 				t.Fatalf("the other source: %+v", got)
 			}
 		})
@@ -828,7 +828,7 @@ func TestPGSnapshotReadDigests(t *testing.T) {
 		replacing, rerr := e.s.GetSnapshotPreviewFor(ctx, next.ID, e.owner)
 		wantErr(t, rerr, ErrDigestMismatch)
 		for _, got := range []any{replayed, published, preview, replacing} {
-			if released(got) {
+			if gotAnything(got) {
 				t.Fatalf("released: %+v", got)
 			}
 		}
@@ -851,7 +851,7 @@ func TestPGSnapshotReadDigests(t *testing.T) {
 		e.exec(`UPDATE collab_snapshot_documents SET path = 'docs/z.md' WHERE snapshot_id = $1 AND path = 'docs/a.md'`, stage.ID)
 		got, err := e.s.GetSnapshot(context.Background(), p.ID, e.owner)
 		wantErr(t, err, ErrDigestMismatch)
-		if released(got) {
+		if gotAnything(got) {
 			t.Fatalf("released: %+v", got)
 		}
 		wantReadable(t, e.s, snap, m)
@@ -862,7 +862,7 @@ func wantNothingButDigest(t *testing.T, s *Store, snap Snapshot, caller string) 
 	t.Helper()
 	for _, op := range readOps {
 		got, err := op.call(s, snap, caller)
-		if !errors.Is(err, ErrDigestMismatch) || released(got) {
+		if !errors.Is(err, ErrDigestMismatch) || gotAnything(got) {
 			t.Fatalf("%s: %+v %v", op.name, got, err)
 		}
 	}
@@ -882,7 +882,7 @@ func TestPGSnapshotReadFailedReads(t *testing.T) {
 		}
 		for _, op := range ops {
 			got, err := op.call(e.s, snap, caller)
-			if err == nil || unreadable(err) || errors.Is(err, ErrDigestMismatch) || released(got) {
+			if err == nil || unreadable(err) || errors.Is(err, ErrDigestMismatch) || gotAnything(got) {
 				t.Fatalf("%s, %s: %+v %v", what, op.name, got, err)
 			}
 		}
@@ -954,7 +954,7 @@ func TestPGSnapshotReadCommitFailureReleasesNothing(t *testing.T) {
 				got, err = s.ListSnapshots(ctx, caller)
 			}
 			cancel()
-			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "commit") || released(got) {
+			if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "commit") || gotAnything(got) {
 				t.Fatalf("%s: %+v %v", op.name, got, err)
 			}
 		}
@@ -989,7 +989,7 @@ func TestPGSnapshotReadFenceClasses(t *testing.T) {
 					done <- err
 				}()
 				wantErr(t, recv(t, done), ErrBusy)
-				if released(got) {
+				if gotAnything(got) {
 					t.Fatalf("%s: %+v", op.name, got)
 				}
 			}
@@ -1083,7 +1083,7 @@ func TestPGSnapshotList(t *testing.T) {
 	whole := func(what string, check func(error) bool) {
 		t.Helper()
 		list, err := s.ListSnapshots(ctx, me)
-		if !check(err) || released(list) {
+		if !check(err) || gotAnything(list) {
 			t.Fatalf("%s: %v %v", what, ids(list), err)
 		}
 	}
@@ -1322,16 +1322,16 @@ func TestPGSnapshotReadRevokeRace(t *testing.T) {
 					}
 					switch {
 					case order == "read first":
-						if readErr != nil || !released(got) {
+						if readErr != nil || !gotAnything(got) {
 							t.Fatalf("read before the revocation: %+v %v", got, readErr)
 						}
 					case op.name == "list":
-						if readErr != nil || released(got) {
+						if readErr != nil || gotAnything(got) {
 							t.Fatalf("list after the revocation: %+v %v", got, readErr)
 						}
 					default:
 						revocation.check(t, readErr)
-						if released(got) {
+						if gotAnything(got) {
 							t.Fatalf("released after the revocation: %+v", got)
 						}
 					}
@@ -1363,7 +1363,7 @@ func TestPGSnapshotReadDecidesAfterTheLock(t *testing.T) {
 			}
 			err := recv(t, done)
 			if op.name == "list" {
-				if err != nil || released(got) {
+				if err != nil || gotAnything(got) {
 					t.Fatalf("list: %+v %v", got, err)
 				}
 				return
@@ -1385,7 +1385,7 @@ func TestPGSnapshotReadOwnerRoleLoadedByTheFence(t *testing.T) {
 		roles.loaded.Store(false)
 		before := roles.loads.Load()
 		got, err := op.call(s, snap, m)
-		if err != nil || !released(got) || roles.loads.Load() != before+1 || roles.live.Load() != 0 {
+		if err != nil || !gotAnything(got) || roles.loads.Load() != before+1 || roles.live.Load() != 0 {
 			t.Fatalf("%s: %+v %v", op.name, got, err)
 		}
 		if list, ok := got.(SnapshotList); ok && len(list.Items) != 1 {
