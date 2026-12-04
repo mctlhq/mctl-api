@@ -103,6 +103,17 @@ var collabDecidePages = map[string]collabDecidePage{
 
 const collabRequestNote = `The record stays pending. The person must open the returned decide_url and sign in to confirm it; this tool cannot confirm, accept or activate anything.`
 
+// collabDecideNotes replaces collabRequestNote, the block appended to the answer
+// of a tool with a decide page, for the tools that need other words.
+var collabDecideNotes = map[string]string{"mctl_stage_collab_snapshot": collabStageNote}
+
+func collabDecideNote(tool string) string {
+	if note, ok := collabDecideNotes[tool]; ok {
+		return note
+	}
+	return collabRequestNote
+}
+
 // collabStringArg reads a required string argument.
 func collabStringArg(req mcplib.CallToolRequest, name string) (string, *mcplib.CallToolResult) {
 	raw, present := req.GetArguments()[name]
@@ -280,7 +291,7 @@ func (s *Server) collabCall(ctx context.Context, rt collabRoute, vars map[string
 		// description, so a decide_url is never mistaken for a decision.
 		return &mcplib.CallToolResult{Content: []mcplib.Content{
 			mcplib.NewTextContent(string(out)),
-			mcplib.NewTextContent(collabRequestNote),
+			mcplib.NewTextContent(collabDecideNote(rt.tool)),
 		}}, nil
 	}
 	return mcplib.NewToolResultText(string(out)), nil

@@ -209,6 +209,8 @@ type envOpts struct {
 	authDelay time.Duration
 	// streamMCP hands the /mcp body to the router as it arrives, unrecorded.
 	streamMCP bool
+	// snapshots enables the published-snapshot tools.
+	snapshots bool
 }
 
 func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
@@ -255,6 +257,9 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 	e.ts.Start()
 	t.Cleanup(e.ts.Close)
 	e.srv = mctlmcp.NewServer(e.ts.URL, eo.apiToken)
+	if eo.snapshots {
+		e.srv.EnableConnectSnapshots()
+	}
 	opts := api.Options{OAuthServer: e.o, AuthMiddleware: mw, AuditLog: audit.NewLogger(),
 		TenantAuthzMode: api.TenantAuthzPrincipal, PrincipalMembership: fakeRoles{},
 		Connect: &api.ConnectRoutes{Ready: !eo.notReady, MCP: e.srv.NewConnectStreamableHTTPHandler(),
