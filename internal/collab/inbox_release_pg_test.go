@@ -266,6 +266,7 @@ func TestPGIncompleteStoredContentIsAFailedRead(t *testing.T) {
 		"completed without content":    noReply + `, question = NULL`,
 		"completed without a question": `question = NULL`,
 		"completed without approval":   `reply_approved_at = NULL`,
+		"completed without an outcome": `reply_outcome = NULL`,
 		"citations null":               `reply_citations = 'null'`,
 	} {
 		p, b := e.pair()
@@ -299,6 +300,7 @@ func TestPGIncompleteStoredContentIsAFailedRead(t *testing.T) {
 		"waiting without a reply":    noReply,
 		"waiting without content":    noReply + `, question = NULL`,
 		"waiting without a question": `question = NULL`,
+		"waiting without an outcome": `reply_outcome = NULL`,
 	} {
 		p, b := e.pair()
 		r, digest := e.awaiting(p, b)
@@ -362,6 +364,24 @@ func TestPGIncompleteStoredContentIsAFailedRead(t *testing.T) {
 	released, err := preview(r.ID, p.OwnerPrincipal)
 	incomplete("a running request with a reply / preview", released, err)
 
+	// Any one column of a reply is a part of one, never none.
+	for _, set := range []string{
+		`reply_outcome = 'answered'`,
+		`reply_text = 'ANOTHER'`,
+		`reply_citations = '[]'`,
+		`reply_digest = 'ANOTHER'`,
+	} {
+		p, b := e.pair()
+		r := e.start(e.claim(e.ask(p, b)))
+		e.exec(`UPDATE collab_requests SET `+set+` WHERE id = $1`, r.ID)
+		before := e.dump()
+		released, err := preview(r.ID, p.OwnerPrincipal)
+		incomplete("a running request with only "+set+" / preview", released, err)
+		if e.dump() != before {
+			t.Fatalf("only %s changed something", set)
+		}
+	}
+
 	// An answer cites: stored without a citation under its own digest.
 	p, b = e.pair()
 	r, _ = e.awaiting(p, b)
@@ -393,6 +413,8 @@ func TestPGIncompleteStoredContentIsAFailedRead(t *testing.T) {
 		t.Fatalf("a whole-source citation: %v %v", released, err)
 	}
 	for _, set := range []string{
+		`reply_citations #- '{0,source_id}'`,
+		`reply_citations #- '{0,content_sha256}'`,
 		`reply_citations #- '{0,start_line}'`,
 		`reply_citations #- '{0,end_line}'`,
 		`jsonb_set(reply_citations, '{0,end_line}', 'null')`,
