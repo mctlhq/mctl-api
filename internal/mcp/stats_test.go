@@ -235,7 +235,7 @@ func TestStatsViewHasNoNetworkAndSpeaksTheBridge(t *testing.T) {
 			t.Errorf("embedded view missing %q", need)
 		}
 	}
-	if strings.Contains(statsViewHTML, "ui://mctl-stats/view-2.html") {
+	if strings.Contains(statsViewHTML, "ui://mctl-stats/view-2.html") || strings.Contains(statsViewHTML, "ui://mctl-stats/view-3.html") {
 		t.Error("stale stats view URI is still embedded")
 	}
 	if strings.Contains(statsViewHTML, "2025-06-18") {
@@ -447,7 +447,7 @@ func TestStatsDashboard_AdminAggregatesScopedData(t *testing.T) {
 	if d.Agents.Executions.Count != 2 || len(d.Agents.Ownership.Stuck) != 1 || d.Agents.Ownership.Stuck[0].HoursSinceProgress != 10 {
 		t.Fatalf("execs=%+v stuck=%+v", d.Agents.Executions, d.Agents.Ownership.Stuck)
 	}
-	if d.Agents.RecentRuns.Succeeded != 1 || d.Agents.RecentRuns.Failed != 1 || d.Agents.SkillsCount != 2 {
+	if !d.Agents.RecentRuns.Available || d.Agents.RecentRuns.Succeeded != 1 || d.Agents.RecentRuns.Failed != 1 || d.Agents.SkillsCount != 2 {
 		t.Fatalf("runs=%+v skills=%d", d.Agents.RecentRuns, d.Agents.SkillsCount)
 	}
 	if d.Platform.Operations.Count != 2 || d.Platform.Operations.ByScope["admin"] != 1 || d.Platform.Operations.ByRisk["high"] != 1 {
@@ -634,6 +634,8 @@ func TestStatsDashboard_QuotaFailureStillReturnsServices(t *testing.T) {
 type statsFakeOpts struct {
 	admin         bool
 	failLabsQuota bool
+	// agentRunsMissing names a history the agent-run list could not read.
+	agentRunsMissing string
 	// groups overrides the non-admin whoami teams. Empty means {"labs"}.
 	groups []string
 }
@@ -791,10 +793,14 @@ func (f *statsFake) serve(w http.ResponseWriter, r *http.Request) {
 			"derived":          map[string]any{"status": "stuck", "seconds_since_progress": 36000},
 		}}, "count": 1})
 	case r.URL.Path == "/api/v1/agent-runs":
-		writeResp(w, map[string]any{"items": []any{
+		body := map[string]any{"items": []any{
 			map[string]any{"status": "Succeeded"},
 			map[string]any{"status": "Failed"},
-		}, "count": 2})
+		}, "count": 2}
+		if f.opts.agentRunsMissing != "" {
+			body[f.opts.agentRunsMissing] = "history not listed"
+		}
+		writeResp(w, body)
 	default:
 		http.NotFound(w, r)
 	}
@@ -1008,5 +1014,19 @@ func assertEmptyList(t *testing.T, v any) {
 	list, ok := v.([]any)
 	if !ok || len(list) != 0 {
 		t.Fatalf("want empty list, got %#v", v)
+	}
+}
+
+// A list that misses one of its histories gives no totals.
+func TestStatsDashboard_PartialAgentRunsAreNotTotals(t *testing.T) {
+	for _, key := range []string{"operatorHistoryError", "cronHistoryError"} {
+		fake := newStatsFake(t, statsFakeOpts{admin: true, agentRunsMissing: key})
+		srv := fake.server(t)
+		d := decodeDash(t, callStats(t, srv.URL, nil))
+		srv.Close()
+		raw, _ := json.Marshal(d)
+		if d.Agents.RecentRuns.Available || d.Agents.RecentRuns.Total != 0 || !strings.Contains(string(raw), "history not listed") {
+			t.Errorf("%s: runs %+v, gaps %s", key, d.Agents.RecentRuns, raw)
+		}
 	}
 }

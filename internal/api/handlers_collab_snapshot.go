@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/jcs"
@@ -503,16 +504,42 @@ func (s *collabSnapshotAPI) listSnapshots(w http.ResponseWriter, r *http.Request
 	}
 	v := collabSnapshotListView{Snapshots: make([]collabSnapshotItemView, 0, len(list.Items)),
 		Truncated: list.Truncated, ContentIsUntrustedData: true}
-	ids := make([]string, 0, len(list.Items))
 	for i := range list.Items {
 		it := &list.Items[i]
-		ids = append(ids, it.Snapshot.ID)
 		v.Snapshots = append(v.Snapshots, collabSnapshotItemView{snapshotRecordView(it.Snapshot), snapshotEvidenceView(it.Evidence)})
 	}
-	extra := snapshotExtra("items", strconv.Itoa(len(ids)), "truncated", strconv.FormatBool(list.Truncated))
-	snapshotAuditIDs(extra, "snapshot_id", ids)
-	s.h.auditCollab(r, user, op, "succeeded", collabAuditFields{Extra: extra})
+	s.auditList(r, user, op, list)
 	writeJSON(w, http.StatusOK, v)
+}
+
+// auditList writes one row for every owner whose snapshots a list released,
+// naming that owner and their snapshots only: the owner reads it, and learns
+// nothing of another owner (see also collabServedEntry). An empty list writes
+// one row that names no owner.
+//
+// The rows are one write under one bound, however many owners there are. As for
+// every other collaboration operation, a write that fails is counted and logged
+// by the audit log and does not withhold the answer.
+func (s *collabSnapshotAPI) auditList(r *http.Request, user *auth.User, op string, list collab.SnapshotList) {
+	var owners []string
+	ids := map[string][]string{}
+	for i := range list.Items {
+		snap := &list.Items[i].Snapshot
+		if _, seen := ids[snap.OwnerPrincipal]; !seen {
+			owners = append(owners, snap.OwnerPrincipal)
+		}
+		ids[snap.OwnerPrincipal] = append(ids[snap.OwnerPrincipal], snap.ID)
+	}
+	if len(owners) == 0 {
+		owners = []string{""}
+	}
+	entries := make([]audit.Entry, 0, len(owners))
+	for _, owner := range owners {
+		extra := snapshotExtra("items", strconv.Itoa(len(ids[owner])), "truncated", strconv.FormatBool(list.Truncated))
+		snapshotAuditIDs(extra, "snapshot_id", ids[owner])
+		entries = append(entries, collabAuditEntry(r, user, op, "succeeded", collabAuditFields{OwnerPrincipal: owner, Extra: extra}))
+	}
+	s.h.logAuditBatch(r, entries)
 }
 
 func (s *collabSnapshotAPI) getSnapshot(w http.ResponseWriter, r *http.Request) {
@@ -586,7 +613,8 @@ func (s *collabSnapshotAPI) searchSnapshot(w http.ResponseWriter, r *http.Reques
 			EndLine: m.EndLine, Snippet: m.Snippet})
 	}
 	rev := res.Evidence.AuthorityRevision
-	f.GrantID, f.RevisionObserved = res.Evidence.GrantID, &rev
+	// The owner is named so that they may read who was given their content.
+	f.OwnerPrincipal, f.GrantID, f.RevisionObserved = res.OwnerPrincipal, res.Evidence.GrantID, &rev
 	f.Extra = snapshotExtra("snapshot_id", res.Ref.SnapshotID, "version", strconv.FormatInt(res.Ref.Version, 10),
 		"matches", strconv.Itoa(len(res.Matches)), "truncated", strconv.FormatBool(res.Truncated))
 	s.h.auditCollab(r, user, op, "succeeded", f)
@@ -614,7 +642,7 @@ func (s *collabSnapshotAPI) readSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rev := read.Evidence.AuthorityRevision
-	f.GrantID, f.RevisionObserved = read.Evidence.GrantID, &rev
+	f.OwnerPrincipal, f.GrantID, f.RevisionObserved = read.OwnerPrincipal, read.Evidence.GrantID, &rev
 	f.Extra = snapshotExtra("snapshot_id", read.Ref.SnapshotID, "version", strconv.FormatInt(read.Ref.Version, 10),
 		"source_id", read.Source.SourceID, "start_line", strconv.Itoa(read.StartLine),
 		"end_line", strconv.Itoa(read.EndLine), "bytes", strconv.Itoa(len(read.Content)),

@@ -177,9 +177,9 @@ func newFakeSnapshots() *fakeCollabSnapshots {
 		list:   collab.SnapshotList{Items: []collab.SnapshotRead{{Snapshot: snapFixture(), Evidence: snapEvidence()}}, Truncated: true},
 		read: collab.SnapshotRead{Snapshot: owned, Stages: []collab.Snapshot{snapStageFixture()},
 			Evidence: collab.AccessEvidence{AuthorityRevision: 7}},
-		search: collab.SearchResult{Ref: snapFixture().Ref(), Evidence: snapEvidence(), Truncated: true,
+		search: collab.SearchResult{Ref: snapFixture().Ref(), Evidence: snapEvidence(), OwnerPrincipal: collabA, Truncated: true,
 			Matches: []collab.SearchMatch{{Source: snapSourceFixture(), StartLine: 1, EndLine: 2, Snippet: sentSnippet}}},
-		source: collab.SourceRead{Ref: snapFixture().Ref(), Evidence: snapEvidence(), Source: snapSourceFixture(),
+		source: collab.SourceRead{Ref: snapFixture().Ref(), Evidence: snapEvidence(), OwnerPrincipal: collabA, Source: snapSourceFixture(),
 			PublishedAt: *snapFixture().PublishedAt, RetainUntil: *snapFixture().RetainUntil,
 			StartLine: 2, EndLine: 2, Complete: false, Content: sentContent},
 		unshare: collab.UnshareResult{ProjectID: snapProject, Unshared: []string{snapID}, Discarded: []string{snapStageID}},
@@ -406,7 +406,7 @@ func TestCollabSnapshotList(t *testing.T) {
 	if !slices.Equal(svc.args, []string{collabB}) || len(st.calls) != 0 {
 		t.Errorf("args %v store %v", svc.args, st.calls)
 	}
-	wantAudit(t, h, "collab.snapshot.list", collabB, map[string]string{"items": "1", "truncated": "true", "snapshot_id_1": snapID})
+	wantAudit(t, h, "collab.snapshot.list", collabB, map[string]string{"owner_principal": collabA, "items": "1", "truncated": "true", "snapshot_id_1": snapID})
 
 	// The owner's own item carries the owner facts and the owner path no grant.
 	owned := snapFixture()
@@ -492,7 +492,7 @@ func TestCollabSnapshotSearch(t *testing.T) {
 	if want := (collab.SearchInput{ProjectID: snapProject, Caller: collabB, Query: sentQuery}); svc.searchIn != want {
 		t.Errorf("search input = %+v", svc.searchIn)
 	}
-	wantAudit(t, h, r.op, collabB, map[string]string{"project_id": snapProject, "grant_id": "cgr_1",
+	wantAudit(t, h, r.op, collabB, map[string]string{"project_id": snapProject, "owner_principal": collabA, "grant_id": "cgr_1",
 		"authority_revision_observed": "7", "snapshot_id": snapID, "version": "4", "matches": "1", "truncated": "true"})
 	if len(st.calls) != 0 {
 		t.Errorf("store %v", st.calls)
@@ -537,7 +537,7 @@ func TestCollabSnapshotReadSource(t *testing.T) {
 		StartLine: 2, EndLine: 2}); svc.readIn != want {
 		t.Errorf("read input = %+v", svc.readIn)
 	}
-	wantAudit(t, h, r.op, collabB, map[string]string{"project_id": snapProject, "grant_id": "cgr_1",
+	wantAudit(t, h, r.op, collabB, map[string]string{"project_id": snapProject, "owner_principal": collabA, "grant_id": "cgr_1",
 		"authority_revision_observed": "7", "snapshot_id": snapID, "version": "4", "source_id": snapSource,
 		"start_line": "2", "end_line": "2", "bytes": strconv.Itoa(len(sentContent)), "complete": "false"})
 	if len(st.calls) != 0 {

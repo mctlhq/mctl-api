@@ -1041,3 +1041,31 @@ func TestCollabPageM1DecisionRefusals(t *testing.T) {
 		}
 	}
 }
+
+// A query grant opens published snapshots only. Where they are not enabled the
+// grant page says so, beside the fixed sentence of the operation.
+func TestCollabPageGrantSaysWhenSnapshotsAreOff(t *testing.T) {
+	const off = "Published snapshots are not enabled on this server"
+	page := func(op string, snapshots bool) string {
+		e := newCollabPageEnv(t)
+		e.store.grant.Operation = op
+		if snapshots {
+			e.opts.Publications = &fakePublications{}
+			e.page = e.h.collabPageRoutes()
+		}
+		rec, _, _ := e.signIn("grant", cpGrantID, "z-owner")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s page = %d %s", op, rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+	if body := page(collab.OperationQuery, false); !strings.Contains(body, off) || !strings.Contains(body, "This operation lets the grantee") {
+		t.Errorf("snapshots off: %s", body)
+	}
+	if body := page(collab.OperationQuery, true); strings.Contains(body, off) {
+		t.Errorf("snapshots on: %s", body)
+	}
+	if body := page(collab.OperationAsk, false); strings.Contains(body, off) {
+		t.Errorf("ask grant: %s", body)
+	}
+}

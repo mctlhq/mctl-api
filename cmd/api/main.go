@@ -48,7 +48,6 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
 	"github.com/mctlhq/mctl-api/internal/bridge"
-	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/dburl"
 	"github.com/mctlhq/mctl-api/internal/decisions"
@@ -1476,39 +1475,20 @@ func main() {
 		stopSignals()
 		os.Exit(1)
 	}
-	// Agent Connect collaboration (mctl-api#1245): dark unless COLLAB_ENABLED
-	// is exactly true. A store that fails to build is recorded by initStore
-	// (so /readyz reports not ready) and keeps Connect not ready.
-	collabEnvCfg := collabEnvFromLookup(os.LookupEnv)
-	var collabStore *collab.Store
-	var collabStoreErr error
-	if collabEnvCfg.Enabled {
-		collabInitCtx, cancelCollabInit := context.WithTimeout(rootCtx, storeInitBudget)
-		collabStore, collabStoreErr = initStore(collabInitCtx, storeFailures, "collaboration", func(ctx context.Context) (*collab.Store, error) {
-			return collab.NewStore(ctx, collabEnvCfg.DBURL, collab.WithOwnerRoleReader(gitReader))
-		})
-		cancelCollabInit()
-		if collabStoreErr != nil {
-			slog.Error("collaboration store init failed; connect not ready", "error", collabStoreErr)
-			collabStore = nil
-		} else {
-			defer collabStore.Close()
-		}
-	}
-	connectIn := connectInputs{
-		Enabled:       collabEnvCfg.Enabled,
-		PrincipalMode: cfg.tenantAuthzMode() == mctlapi.TenantAuthzPrincipal && principalResolver != nil,
-		StoreErr:      collabStoreErr,
-	}
-	if collabStore != nil {
-		connectIn.Store = collabStore
-	}
-	connectRoutes, connectStore, err := configureConnect(oauthServer, glovoBasketRoutes, mcpSrv.NewConnectStreamableHTTPHandler(), connectIn)
+	// Agent Connect collaboration (mctl-api#1245, #1231): dark unless
+	// COLLAB_ENABLED is exactly true. A store that fails to build is recorded
+	// by initStore (so /readyz reports not ready) and keeps Connect not ready.
+	connect, err := wireCollab(rootCtx, collabDeps{
+		Config: cfg, Env: collabEnvFromLookup(os.LookupEnv), OAuth: oauthServer, Basket: glovoBasketRoutes,
+		MCP: mcpSrv, Roles: gitReader, Principals: principalResolver, Authz: principalAuthz,
+		Flow: oauthFlowStore(oauthServer), Failures: storeFailures,
+	})
 	if err != nil {
 		slog.Error("invalid configuration", "error", err)
 		stopSignals()
 		os.Exit(1)
 	}
+	defer connect.Close()
 	glovoBasketJoinRoutes, gbjErr := configureGlovoBasketJoin(os.LookupEnv, basketJoinDeps)
 	if gbjErr != nil {
 		slog.Error("glovo basket join disabled", "error", gbjErr)
@@ -1560,15 +1540,6 @@ func main() {
 	// DEPLOY_APPROVAL_UI_ENABLED is true and everything it reads is up.
 	deployApprovalPage := deployApprovalOptions(cfg, deployApprovalUIEnvFromOS(), principalResolver, principalAuthz,
 		oauthFlowStore(oauthServer), workItemsStore != nil, deployPlans != nil)
-	// Connect decide pages: dark unless COLLAB_UI_ENABLED is true, Connect is
-	// ready and everything the pages read is up.
-	var collabPageStore mctlapi.CollabPageStore
-	if collabStore != nil {
-		collabPageStore = collabStore
-	}
-	collabPages := collabPagesOptions(cfg, collabEnvCfg, connectRoutes != nil && connectRoutes.Ready, principalResolver, principalAuthz,
-		oauthFlowStore(oauthServer), collabPageStore)
-	connectRoutes = connectWithPages(connectRoutes, collabPages)
 	releaseGrants := releaseGrantOptions(releaseGrantEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
 	releaseWindows := releaseWindowOptions(releaseWindowEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
 	// Release approval page (mctl-api#1022 S2): dark unless
@@ -1592,7 +1563,7 @@ func main() {
 		slog.Info("glovo access notifications enabled", "owner_card", true, "emails", glovoNotifier.Recipient != nil)
 		go glovoNotifier.Run(rootCtx)
 	}
-	router := mctlapi.NewRouter(mctlapi.Options{
+	options := mctlapi.Options{
 		Signup:                         signup,
 		GlovoC2KillSwitch:              glovoC2Kill,
 		Registry:                       registry,
@@ -1681,9 +1652,6 @@ func main() {
 		GlovoAllowlist:              glovoAllowlist(glovoStore),
 		Glovo:                       glovoRoutes,
 		GlovoBasket:                 glovoBasketRoutes,
-		Connect:                     connectRoutes,
-		CollabStore:                 connectStore,
-		CollabPages:                 collabPages,
 		GlovoControl:                glovoControlRoutes,
 		GlovoJoin:                   glovoJoinRoutes,
 		GlovoBasketJoin:             glovoBasketJoinRoutes,
@@ -1712,7 +1680,9 @@ func main() {
 		GitHubEventNotify:           githubEventNotify(githubEventRelay),
 		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
 		TrustedProxyCIDRs:           trustedProxies,
-	})
+	}
+	connect.apply(&options)
+	router := mctlapi.NewRouter(options)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,

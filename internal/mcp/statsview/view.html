@@ -125,14 +125,14 @@ window.addEventListener("message", function (ev) {
 </script>
 </head>
 <body>
-<script id="mctl-snapshot" type="application/json">{"meta":{"uri":"ui://mctl-stats/view-3.html","mimeType":"text/html;profile=mcp-app","apiBase":"","user":"","admin":false,"teams":[],"namespaces":[],"dataAsOf":"встроенный пустой снимок","dataAsOfIso":"","live":false},"tenants":[],"services":[],"incidents":{"available":false,"active":[],"resolvedSummary":{"count":0,"by_severity":{},"by_type":{},"by_source":{},"by_tenant":{},"by_resolver":{},"daily":[],"recent":[]}},"usage":{"available":false,"totals":{"invocations":0,"success":0,"error":0,"interrupted":0,"calculated_cost":0,"provider_reported_cost":null,"invoice_reconciled_cost":null,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"web_search_requests":0},"byAgent":[],"byModel":[],"byStage":[],"byProvider":[],"byRepo":[]},"agents":{"available":false,"registry":[],"profiles":[],"releases":[],"executions":{"count":0,"by_agent":{},"by_repo":{},"by_phase":{},"oldest_cet":"","newest_cet":""},"ownership":{"count":0,"truncated":false,"as_of_cet":"","by_status":{"terminal":0,"released":0,"stuck":0},"stuck":[]},"skillsCount":0,"recentRuns":{"total":0,"succeeded":0,"failed":0}},"epics":[],"readyItems":[],"platform":{"operations":{"count":0,"by_risk":{},"by_scope":{}},"commerce":{"available":false},"domains":[],"syncWindows":{"available":false,"apps":null,"platform":null,"default":null},"signups":[],"events":{},"dataGaps":["Нет связи с MCP Apps host: показан пустой встроенный снимок. Кнопка «Обновить» запрашивает живые данные через клиент."]}}</script>
+<script id="mctl-snapshot" type="application/json">{"meta":{"uri":"ui://mctl-stats/view-4.html","mimeType":"text/html;profile=mcp-app","apiBase":"","user":"","admin":false,"teams":[],"namespaces":[],"dataAsOf":"встроенный пустой снимок","dataAsOfIso":"","live":false},"tenants":[],"services":[],"incidents":{"available":false,"active":[],"resolvedSummary":{"count":0,"by_severity":{},"by_type":{},"by_source":{},"by_tenant":{},"by_resolver":{},"daily":[],"recent":[]}},"usage":{"available":false,"totals":{"invocations":0,"success":0,"error":0,"interrupted":0,"calculated_cost":0,"provider_reported_cost":null,"invoice_reconciled_cost":null,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"web_search_requests":0},"byAgent":[],"byModel":[],"byStage":[],"byProvider":[],"byRepo":[]},"agents":{"available":false,"registry":[],"profiles":[],"releases":[],"executions":{"count":0,"by_agent":{},"by_repo":{},"by_phase":{},"oldest_cet":"","newest_cet":""},"ownership":{"count":0,"truncated":false,"as_of_cet":"","by_status":{"terminal":0,"released":0,"stuck":0},"stuck":[]},"skillsCount":0,"recentRuns":{"available":false,"total":0,"succeeded":0,"failed":0}},"epics":[],"readyItems":[],"platform":{"operations":{"count":0,"by_risk":{},"by_scope":{}},"commerce":{"available":false},"domains":[],"syncWindows":{"available":false,"apps":null,"platform":null,"default":null},"signups":[],"events":{},"dataGaps":["Нет связи с MCP Apps host: показан пустой встроенный снимок. Кнопка «Обновить» запрашивает живые данные через клиент."]}}</script>
 <header class="header">
   <div class="brand">
     <div class="logo">MC</div>
     <div class="title-block">
       <h1>Консоль статистики платформы MCTL</h1>
       <div class="sub">
-        <span class="mono">ui://mctl-stats/view-3.html</span><span>·</span>
+        <span class="mono">ui://mctl-stats/view-4.html</span><span>·</span>
         <span id="hdr-user" class="mono"></span><span>·</span>
         <span id="hdr-asof"></span>
       </div>
@@ -536,6 +536,11 @@ window.addEventListener("message", function (ev) {
     document.getElementById("usage-repos-table").innerHTML = repos.length ? `<table><thead><tr><th>Репозиторий</th><th class="num">Вызовы</th><th class="num">Output</th><th class="num">Оценка USD</th></tr></thead><tbody>${repos.map((r) => `<tr><td class="mono" style="font-size:11px">${esc(r.key)}</td><td class="num">${fmtInt(r.count)}</td><td class="num">${fmtTokens(r.output)}</td><td class="num">${fmtUsd(r.cost)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty-box">Нет разбивки по репозиториям.</div>`;
   }
 
+  // Counts of a history that was not read would pass for "no runs".
+  function recentRunsText(runs) {
+    return runs.available ? `<strong>${fmtInt(runs.succeeded)} succeeded</strong>, <strong>${fmtInt(runs.failed)} failed</strong> из ${fmtInt(runs.total)}` : `<strong>недоступно</strong>`;
+  }
+
   function renderAgentsTab() {
     const agents = obj(DATA.agents);
     const banner = document.getElementById("agents-banner");
@@ -546,7 +551,7 @@ window.addEventListener("message", function (ev) {
     const own = obj(agents.ownership);
     document.getElementById("own-note").textContent = own.as_of_cet ? ("срез " + own.as_of_cet + (own.truncated ? " · выборка обрезана" : "")) : "";
     const statusItems = pairs(own.by_status).map((i) => ({ ...i, display: String(i.value) }));
-    document.getElementById("ownership-summary").innerHTML = agents.available ? barList(statusItems, (i) => (i.label === "stuck" || i.label === "dead" || i.label === "handoff-stalled") ? "#f43f5e" : i.label === "released" ? "#f59e0b" : "#10b981") + `<div style="font-size:11px;color:var(--text-muted);margin-top:10px">Последние запуски: <strong>${fmtInt(obj(agents.recentRuns).succeeded)} succeeded</strong>, <strong>${fmtInt(obj(agents.recentRuns).failed)} failed</strong> из ${fmtInt(obj(agents.recentRuns).total)}. Навыков платформы: <strong>${fmtInt(agents.skillsCount)}</strong>.</div>` : `<div class="empty-box">Ownership недоступен.</div>`;
+    document.getElementById("ownership-summary").innerHTML = agents.available ? barList(statusItems, (i) => (i.label === "stuck" || i.label === "dead" || i.label === "handoff-stalled") ? "#f43f5e" : i.label === "released" ? "#f59e0b" : "#10b981") + `<div style="font-size:11px;color:var(--text-muted);margin-top:10px">Последние запуски: ${recentRunsText(obj(agents.recentRuns))}. Навыков платформы: <strong>${fmtInt(agents.skillsCount)}</strong>.</div>` : `<div class="empty-box">Ownership недоступен.</div>`;
     const stuck = arr(own.stuck);
     document.getElementById("stuck-note").textContent = stuck.length ? (stuck.length + " записей") : "нет";
     document.getElementById("stuck-table").innerHTML = stuck.length ? `<table><thead><tr><th>Сущность</th><th>Фаза</th><th>Workflow / владелец</th><th>Proposal</th><th>Без прогресса</th><th>Last seen</th></tr></thead><tbody>${stuck.map((s) => `<tr><td class="mono">${esc(s.entity_id)}</td><td>${pill(s.phase || "—", "info")} ${pill(s.status || "", "bad")}</td><td class="mono" style="font-size:11px">${esc(s.workflow_id)}</td><td class="mono" style="font-size:11px">${esc(s.proposal_ref || "—")}</td><td>${pill((s.hours_since_progress ?? "—") + " ч", "bad")}</td><td class="mono" style="font-size:11px">${esc(s.last_seen_cet || "")}</td></tr>`).join("")}</tbody></table>` : `<div class="empty-box">Зависших владений нет.</div>`;

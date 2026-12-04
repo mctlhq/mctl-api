@@ -490,6 +490,8 @@ func collabOperationSentence(operation string) string {
 	return ""
 }
 
+const collabSnapshotsOff = "Published snapshots are not enabled on this server: until they are, there is nothing to list, search or read under this grant."
+
 const collabOperationUnavailable = "This operation is not available on this server, so the grant cannot be confirmed here."
 
 var collabM1Buttons = []collabButton{
@@ -502,9 +504,16 @@ var collabM1Buttons = []collabButton{
 // that of the view alone.
 func (d *collabDecider) record(v collabPageView) collabPageRecord {
 	v.ExpiresAt = v.expires.UTC().Format(time.RFC3339Nano)
+	lines := v.lines()
+	// A fact of this deployment, not of the record: it is printed beside the
+	// fixed sentence of the operation and is no part of the shown digest,
+	// which is that of the view.
+	if v.Kind == collabKindGrant && v.Operation == collab.OperationQuery && d.opts.Publications == nil {
+		lines = append(lines, collabSnapshotsOff)
+	}
 	return collabPageRecord{
 		View: v, viewDigestOnly: true, Apart: collabApart{Before: collabProjectLine, Text: v.ProjectTitle},
-		Title: "Decide this " + v.Kind, Lines: v.lines(), Archived: v.Archived,
+		Title: "Decide this " + v.Kind, Lines: lines, Archived: v.Archived,
 		Allowed: collabAllowed(v, d.now()), Buttons: collabM1Buttons,
 	}
 }

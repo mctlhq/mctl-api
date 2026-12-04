@@ -79,12 +79,13 @@ reverted.
 ## Wiring and readiness (M1e2)
 
 Slice M1e2 (mctl-api#1245) wires the earlier slices together. Everything stays dark
-by default: no environment sets the flags below, and the chart ships both as `"false"`.
+by default: no environment sets the flags below, and the chart ships them as `"false"`.
 
 | Variable | Meaning |
 | --- | --- |
 | `COLLAB_ENABLED` | exactly `true` builds the collaboration store and may open Connect |
 | `COLLAB_UI_ENABLED` | exactly `true` mounts the decide pages (needs Connect ready) |
+| `COLLAB_SNAPSHOTS_ENABLED` | exactly `true` creates the snapshot tables and mounts published snapshots (see below) |
 | `COLLAB_DB_URL` | database of the `collab_*` tables. Required when `COLLAB_ENABLED=true`: there is no fallback to `AUDIT_DB_URL`, an unset or invalid value refuses boot, and so does a value naming the same host, port and database as `AUDIT_DB_URL` |
 | `COLLAB_UI_CLIENT_ID`, `COLLAB_UI_CLIENT_SECRET` | the ZITADEL web client of the decide pages; delivered only through the `envFromSecret` Secret, never as plain chart values |
 | `TENANT_AUTHZ_MODE` | must be `principal` for Connect to open |
@@ -106,6 +107,99 @@ Readiness is derived by `deriveConnectReady` in `cmd/api/connect.go`:
 without a store, so a ready host with a nil collaboration handler cannot be built.
 When `COLLAB_UI_ENABLED=true` but a page dependency is missing, the pages stay
 unmounted and one log line names each missing item (`collab decide pages disabled`).
+
+### Published snapshots wiring (mctl-api#1231)
+
+`wireCollab` in `cmd/api/collab_wiring.go` is the one wiring of Connect, used by
+`main` and by the boot tests: flags, store with the feature options, readiness,
+decide pages, mount decision, feature wiring, and only then the Connect MCP
+handler, whose tool list is fixed when it is built.
+
+Published snapshots are mounted only if `COLLAB_SNAPSHOTS_ENABLED` is exactly
+`true`, Connect is ready and the decide pages are configured. Mounted, the Connect
+host serves 17 tools, 20 REST routes and the publication page. Not mounted while
+Connect is ready (the flag off, or no decide pages), it serves the surface without
+them (11 tools, 14 routes). While Connect is not ready it serves none of this: the
+host answers 503 `connect_unavailable`, whatever the snapshot flag says. With the
+flag on and snapshots not mounted, one log line says why
+(`collab snapshots not mounted`). The two snapshot tables are created whenever the
+store is built with the flag on, mounted or not.
+
+A successful list writes one audit row for every owner whose snapshots it
+released, naming that owner and only their snapshot ids; an empty list writes one
+row that names no owner. The rows of one list are one write under one five second
+bound. As for every collaboration operation, a failed audit write is counted
+(`mctl_audit_write_failures_total`) and logged, and does not withhold the answer. The
+client address, user agent and request id of a collaboration row, and whether a
+list was truncated, are served to its caller and to platform admins only, not to
+the other principals it names.
+
+Collaboration rows a reader may not see take no place in the newest 50 rows of
+`GET /api/v1/audit`, and none takes one in the workflow and agent-run lists. Each
+of the three reads the audit log newest first and applies that rule before the
+limit, so a very long run of rows it leaves out, newer than the rows it returns,
+makes the read slow; it is cut off after five seconds. On `GET /api/v1/audit`
+those are the collaboration rows hidden from the reader, none for a platform
+admin. The workflow and agent-run lists leave out every collaboration row for
+every caller, platform admins included. The audit and workflow lists answer
+503 if the audit log cannot be read. The agent-run list has a second source, the
+cluster. It reads both at once, each under a 20 second bound, answers with the
+history it could read and names the other in `operatorHistoryError` or
+`cronHistoryError`, and answers 503 if it could read neither.
+
+Whenever the collaboration store was built, whatever the other flags and
+readiness say, a purge runs at start and then hourly. It deletes the documents of
+expired stages, of publications past retention and of archived projects. A store
+that never had the snapshot tables has nothing to purge. A failed run is logged
+(`collab snapshot purge failed`) and tried again at the next one. With
+`COLLAB_ENABLED` not `true` nothing is purged.
+
+A grant page for `agent.context.query` says when published snapshots are not
+enabled. `/openapi.yaml` is the static contract of the server: it lists the
+snapshot operations whether or not they are mounted, and each says when it is
+served.
+
+### Rollback of published snapshots
+
+1. Set `COLLAB_SNAPSHOTS_ENABLED` to `"false"` and change `ROLLOUT_MARKER` in the
+   same gitops values, so that the pods restart. The tools, routes and the
+   publication page vanish and stored content is unreadable. The purge goes on.
+2. An owner who needs their content deleted before its retention ends archives
+   the project (`PATCH /api/v1/collab/projects/{id}` with `{"archived": true}` on
+   the Connect host, while Connect is ready). The next purge run, at start or
+   within an hour, deletes its documents. Archiving cannot be undone.
+3. With `COLLAB_ENABLED` not `"true"`, or with an image that has no snapshot purge,
+   nothing is purged and retention is not enforced. Before the first retention
+   ends (at most 30 days after a publication, 24 hours after a stage), restore a
+   configuration and image that purge, or delete the content by hand.
+4. A manual delete needs the owner's approval. In the collaboration database, for
+   each approved project:
+
+```sql
+BEGIN;
+SELECT id FROM collab_projects WHERE id = 'cprj_REPLACE_ME' FOR UPDATE;
+DELETE FROM collab_snapshot_documents d USING collab_snapshots s
+  WHERE d.snapshot_id = s.id AND s.project_id = 'cprj_REPLACE_ME';
+UPDATE collab_snapshots
+  SET state = CASE state WHEN 'published' THEN 'unshared' ELSE 'discarded' END, ended_at = now()
+  WHERE project_id = 'cprj_REPLACE_ME' AND state IN ('staged', 'published') AND ended_at IS NULL;
+DO $$
+BEGIN
+  IF to_regclass('collab_requests') IS NOT NULL THEN
+    UPDATE collab_requests
+      SET state = 'authority_lost', ended_at = now(), lease_expires_at = NULL, claim_key = NULL,
+          question = NULL, reply_outcome = NULL, reply_text = NULL, reply_citations = NULL, reply_digest = NULL
+      WHERE project_id = 'cprj_REPLACE_ME'
+        AND state IN ('pending', 'claimed', 'running', 'awaiting_approval', 'completed');
+  END IF;
+END $$;
+COMMIT;
+```
+
+   It leaves the tombstones, which hold no path and no content. On a database that
+   has the inbox table it also ends, as `authority_lost`, every request pinned to a
+   publication of the project, completed ones included, and deletes its question
+   and reply. It writes no project event, so record who approved it and when.
 
 ## Tools and scopes
 

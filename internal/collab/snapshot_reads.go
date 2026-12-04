@@ -155,9 +155,9 @@ func grantHeld(ev AccessEvidence, now time.Time) error {
 //
 // A release linearizes at the commit of its fence, and the deadlines it was
 // decided under, the end of the grant, of the retention and of each stage, are
-// compared again with the clock once that has returned. What the project lock protects cannot
-// have changed meanwhile; the owner role is outside the database and stands as
-// decided (contract C8).
+// compared again with the clock once that has returned. What the project lock
+// protects cannot have changed meanwhile; the owner role is outside the
+// database and stands as decided (contract C8).
 func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, wait time.Duration, stages bool) (SnapshotRead, error) {
 	var (
 		evidence    AccessEvidence
@@ -254,8 +254,9 @@ func liveStages(ctx context.Context, tx pgx.Tx, projectID string, now time.Time)
 // nothing published the owner's Snapshot is zero.
 //
 // A caller who is neither owner nor member is ErrNotFound, as for an unknown
-// id, without waiting for anything of the project. A member needs a live query grant (DeniedError) and has to be in the
-// audience (ErrSnapshotNotFound). An archived project is ErrArchived.
+// id, without waiting for anything of the project. A member needs a live query
+// grant (DeniedError) and has to be in the audience (ErrSnapshotNotFound). An
+// archived project is ErrArchived.
 func (s *Store) GetSnapshot(ctx context.Context, projectID, caller string) (SnapshotRead, error) {
 	if !projectRe.MatchString(projectID) || !validPrincipal(caller) {
 		return SnapshotRead{}, ErrInvalid
@@ -412,6 +413,8 @@ type contentRead struct {
 	row      snapshotRow
 	docs     []storedDocument
 	evidence AccessEvidence
+	// owner is the project's stored owner, as the fence read it.
+	owner string
 }
 
 func (c contentRead) ref() SnapshotRef {
@@ -432,7 +435,7 @@ func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin strin
 	}
 	var out contentRead
 	err := s.fenced(ctx, projectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		out = contentRead{}
+		out = contentRead{owner: p.OwnerPrincipal}
 		var err error
 		if out.evidence, err = s.authorizeRead(ctx, tx, p, caller, now); err != nil {
 			return err
@@ -511,7 +514,7 @@ func (s *Store) ReadSource(ctx context.Context, in ReadInput) (SourceRead, error
 		return SourceRead{}, readRefusal("line_range")
 	}
 	return SourceRead{
-		Ref: read.ref(), Evidence: read.evidence, Source: d.Source,
+		Ref: read.ref(), Evidence: read.evidence, OwnerPrincipal: read.owner, Source: d.Source,
 		PublishedAt: *read.row.PublishedAt, RetainUntil: *read.row.RetainUntil,
 		StartLine: start, EndLine: end, Complete: start == 1 && end == d.Lines,
 		Content: string(linesOf(d.Content, start, end)),

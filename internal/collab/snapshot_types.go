@@ -185,8 +185,11 @@ type SearchMatch struct {
 
 // SearchResult is the answer of a search.
 type SearchResult struct {
-	Ref                  SnapshotRef
-	Evidence             AccessEvidence
+	Ref      SnapshotRef
+	Evidence AccessEvidence
+	// OwnerPrincipal is the project's owner. It names the owner in the audit
+	// record of the release (contract C15).
+	OwnerPrincipal       string
 	Matches              []SearchMatch
 	Truncated            bool
 	InsufficientEvidence bool
@@ -204,15 +207,17 @@ type ReadInput struct {
 
 // SourceRead is released document content.
 type SourceRead struct {
-	Ref         SnapshotRef
-	Evidence    AccessEvidence
-	Source      Source
-	PublishedAt time.Time
-	RetainUntil time.Time
-	StartLine   int
-	EndLine     int
-	Complete    bool
-	Content     string
+	Ref      SnapshotRef
+	Evidence AccessEvidence
+	// OwnerPrincipal is the project's owner, as in SearchResult.
+	OwnerPrincipal string
+	Source         Source
+	PublishedAt    time.Time
+	RetainUntil    time.Time
+	StartLine      int
+	EndLine        int
+	Complete       bool
+	Content        string
 }
 
 // SnapshotPreview is what the publication decide page shows the owner.

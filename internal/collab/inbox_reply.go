@@ -195,8 +195,8 @@ func screenReply(text string) error {
 // question or the reply.
 //
 // The same fence and the same reply replay while the draft waits and after it
-// was approved, as long as the stored reply still matches its digest; another reply under that fence, while it waits, is
-// ErrIdempotencyConflict.
+// was approved, as long as the stored reply still matches its digest; another
+// reply under that fence, while it waits, is ErrIdempotencyConflict.
 func (s *Store) StageReply(ctx context.Context, in ReplyInput) (Request, error) {
 	if err := replyShape(in); err != nil {
 		return Request{}, err

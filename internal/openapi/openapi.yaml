@@ -3403,7 +3403,11 @@ paths:
         Returns the most recent 50 audit log entries — who ran what operation,
         when, and which workflow was triggered. Collaboration entries
         (operation collab.*) are returned to platform admins and to the
-        principals the entry names as caller, owner or recipient only.
+        principals the entry names as caller, owner or recipient only; those a
+        caller may not read do not count towards the 50. The client address, user
+        agent and request id of a collaboration entry, and whether a shared
+        snapshot list was truncated, are returned to its caller and to platform
+        admins only.
       tags: [Audit]
       responses:
         '200':
@@ -3419,6 +3423,8 @@ paths:
                       $ref: '#/components/schemas/AuditEntry'
                   count:
                     type: integer
+        '503':
+          description: The audit log could not be read
 
   /api/v1/audit/support:
     get:

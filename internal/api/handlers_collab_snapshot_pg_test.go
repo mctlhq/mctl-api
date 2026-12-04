@@ -158,7 +158,17 @@ func TestCollabPGSnapshotRoutesOverTheService(t *testing.T) {
 	if list := p.mustStatus(p.do(p.b, http.MethodGet, "/snapshots", ""), http.StatusOK); len(list["snapshots"].([]any)) != 1 {
 		t.Fatalf("list: %v", list)
 	}
+	// The rows of a grantee's search and read name the owner too, as the real
+	// service reports it, so that the owner may read them.
+	namesOwner := func(op string) {
+		t.Helper()
+		e := p.lastAudit()
+		if e.Operation != op || e.Parameters["caller_principal"] != p.b || e.Parameters["owner_principal"] != p.a {
+			t.Fatalf("audit %s = %s %v, want caller %s and owner %s", op, e.Operation, e.Parameters, p.b, p.a)
+		}
+	}
 	found := p.mustStatus(p.do(p.b, http.MethodPost, base+"/snapshot/search", `{"query":"alpha"}`), http.StatusOK)
+	namesOwner("collab.snapshot.search")
 	matches, _ := found["matches"].([]any)
 	if len(matches) != 1 {
 		t.Fatalf("search: %v", found)
@@ -168,6 +178,7 @@ func TestCollabPGSnapshotRoutesOverTheService(t *testing.T) {
 	if read := p.mustStatus(p.do(p.b, http.MethodGet, sources+source, ""), http.StatusOK); read["content"] != "alpha\n" {
 		t.Fatalf("read: %v", read)
 	}
+	namesOwner("collab.snapshot.read")
 
 	refused(p.b, http.MethodGet, sources+source+"?start_line=2&end_line=2", "", http.StatusBadRequest, "collab_invalid")
 	refused(p.b, http.MethodGet, sources+"src_"+strings.Repeat("0", 32), "", http.StatusNotFound, "collab_snapshot_not_found")

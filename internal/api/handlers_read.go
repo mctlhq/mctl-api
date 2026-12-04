@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -368,10 +369,42 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The two histories are read at once and independently, each under
+	// agentRunsReadBudget, so that a stalled one neither delays the other nor
+	// takes the time left to answer. What one of them cannot answer is named,
+	// never shown as a history with no runs.
+	readCtx, cancel := context.WithTimeout(r.Context(), agentRunsReadBudget)
+	defer cancel()
+
+	// Cron-driven runs from Argo Workflow API. The audit log only
+	// records operator triggers (REST POST → Append), so without
+	// this the response misses every scheduled mctl-agents-daily /
+	// mctl-agents-shepherd firing. Limit to 14d so the merge stays
+	// bounded.
+	since := time.Now().Add(-14 * 24 * time.Hour)
+	var cronItems []map[string]interface{}
+	var cronErr error
+	cronRead := make(chan struct{})
+	go func() {
+		defer close(cronRead)
+		// middleware.Recoverer covers only the handler goroutine: a panic
+		// left alone here would end the process. It is a history that could
+		// not be read.
+		defer func() {
+			if p := recover(); p != nil {
+				slog.Error("ListCronAgentRuns panicked", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+				cronErr = errors.New("cluster read panicked")
+			}
+		}()
+		cronItems, cronErr = h.opts.Executor.ListCronAgentRuns(readCtx, cronWorkflowNamespace, "mctl-agents-", since)
+	}()
+
 	// Operator-initiated runs from the audit log. Don't cap here —
 	// merge with cron-driven runs first, then sort+truncate so the
 	// response shows the actual most-recent activity.
-	entries := h.opts.AuditLog.List(50)
+	// No collaboration row is a run, so none takes a place among the 50.
+	entries, auditErr := h.readAuditFeed(readCtx, audit.CollabReader{})
+	<-cronRead
 	items := []map[string]interface{}{}
 	for i := range entries {
 		e := &entries[i]
@@ -403,20 +436,14 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Cron-driven runs from Argo Workflow API. The audit log only
-	// records operator triggers (REST POST → Append), so without
-	// this the response misses every scheduled mctl-agents-daily /
-	// mctl-agents-shepherd firing. Limit to 14d so the merge stays
-	// bounded; degrade gracefully on lookup errors instead of
-	// failing the whole response — the operator panel still wants
-	// audit-log data even if the cluster API is briefly unreachable.
-	since := time.Now().Add(-14 * 24 * time.Hour)
-	cronItems, err := h.opts.Executor.ListCronAgentRuns(r.Context(), cronWorkflowNamespace, "mctl-agents-", since)
-	if err != nil {
-		slog.Warn("ListCronAgentRuns failed; returning audit-only view",
-			"error", err)
+	if cronErr != nil {
+		slog.Warn("ListCronAgentRuns failed; scheduled runs are not listed", "error", cronErr)
 	} else {
 		items = append(items, cronItems...)
+	}
+	if auditErr != nil && cronErr != nil {
+		writeError(w, http.StatusServiceUnavailable, "audit log unavailable")
+		return
 	}
 
 	// Sort by timestamp descending (newest first), then cap at 10.
@@ -433,11 +460,29 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 		items = items[:10]
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	body := map[string]interface{}{
 		"items": items,
 		"count": len(items),
-	})
+	}
+	if auditErr != nil {
+		body[agentRunsOperatorError] = "audit log unavailable: operator-initiated runs are not listed"
+	}
+	if cronErr != nil {
+		body[agentRunsCronError] = "cluster unavailable: scheduled runs are not listed"
+	}
+	writeJSON(w, http.StatusOK, body)
 }
+
+// agentRunsReadBudget bounds each read of the agent-run list. It ends well
+// before ServerWriteTimeout and the request timeout, which leaves the time to
+// answer with the history that was read. Tests shorten it.
+var agentRunsReadBudget = ServerWriteTimeout - 10*time.Second
+
+// The keys of the agent-run list that name a history it could not read.
+const (
+	agentRunsOperatorError = "operatorHistoryError"
+	agentRunsCronError     = "cronHistoryError"
+)
 
 // workflowRowVisible: rows of a tenant need access to that tenant; rows
 // without a readable tenant are platform rows and need platform read.
@@ -476,7 +521,12 @@ func (h *Handlers) ListWorkflows(w http.ResponseWriter, r *http.Request) {
 	teamFilter := r.URL.Query().Get("team")
 
 	// Get workflows from audit log, filtered by team access.
-	entries := h.opts.AuditLog.List(50)
+	// No collaboration row starts a workflow, so none takes a place among
+	// the 50.
+	entries, ok := h.auditFeed(w, r, audit.CollabReader{})
+	if !ok {
+		return
+	}
 	var items []map[string]interface{}
 	for i := range entries {
 		e := &entries[i]
@@ -1012,7 +1062,10 @@ func (h *Handlers) ListAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	entries := h.opts.AuditLog.List(50)
+	entries, ok := h.auditFeed(w, r, collabAuditReader(user))
+	if !ok {
+		return
+	}
 	var items []interface{}
 	for i := range entries {
 		team := auditEntryTenant(&entries[i])
@@ -1020,14 +1073,11 @@ func (h *Handlers) ListAudit(w http.ResponseWriter, r *http.Request) {
 			// An unreadable row's empty team is "unknown", not "platform".
 			continue
 		}
-		if collabAuditHidden(user, &entries[i]) {
-			continue
-		}
 		// Redact at read-time so historical entries persisted before the
 		// audit/redact module landed are also protected. See
 		// internal/audit/redact.go for the heuristic.
 		items = append(items, auditListItem{
-			Entry:                audit.RedactEntry(entries[i]),
+			Entry:                audit.RedactEntry(collabServedEntry(user, entries[i])),
 			ParametersUnreadable: entries[i].ParametersUnreadable,
 		})
 	}
@@ -1056,6 +1106,27 @@ func (h *Handlers) GetOperation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, op)
+}
+
+// readAuditFeed reads the newest 50 audit rows a reader with collab may be
+// served. It logs a failed read.
+func (h *Handlers) readAuditFeed(ctx context.Context, collab audit.CollabReader) ([]audit.Entry, error) {
+	entries, err := h.opts.AuditLog.ListFeed(ctx, 50, collab)
+	if err != nil {
+		slog.Error("audit feed read failed", "error", err)
+	}
+	return entries, err
+}
+
+// auditFeed is readAuditFeed for a list that has no other source: it answers a
+// failed read itself, which is not an empty feed.
+func (h *Handlers) auditFeed(w http.ResponseWriter, r *http.Request, collab audit.CollabReader) ([]audit.Entry, bool) {
+	entries, err := h.readAuditFeed(r.Context(), collab)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "audit log unavailable")
+		return nil, false
+	}
+	return entries, true
 }
 
 // auditEntryTenant extracts the tenant/team from an audit entry's parameters.
