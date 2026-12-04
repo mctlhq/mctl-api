@@ -47,7 +47,8 @@ type collabPageKind struct {
 	// the record was never read.
 	Identify func(f *collabAuditFields, id string)
 	// Withdraw, if set, applies a decision that only takes content away when
-	// the record can no longer be read at confirmation: one the offered record
+	// the record can no longer be read at confirmation, or no longer digests as
+	// shown: one the offered record
 	// named in its Withdraw, on the token stored with the page. The service
 	// binds it to signer and token. The record returned is for the audit row
 	// and, on an error, names it.
@@ -61,7 +62,8 @@ type collabPageKind struct {
 type collabPageRecord struct {
 	// View and, for every kind but invitation and grant, Lines and Blocks are
 	// what the shown digest covers: a decision applies only to a record that
-	// still digests as shown. Lines do not greet the signer; the page does.
+	// still digests as shown, those of Withdraw apart. Lines do not greet the
+	// signer; the page does.
 	View   any
 	Title  string // of the page that offers the decision
 	Lines  []string

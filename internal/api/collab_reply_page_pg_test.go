@@ -436,6 +436,39 @@ func TestCollabPGReplyRejectWithAnUnreadableSnapshot(t *testing.T) {
 	})
 }
 
+// A rejection is bound to the draft that was shown, not to the rest of the page:
+// something else that changed refuses an approval and not a rejection.
+func TestCollabPGReplyRejectAfterAnUnrelatedChange(t *testing.T) {
+	e := newRealReplies(t)
+	ctx := context.Background()
+	e.draft("first", "reply-sentinel: first draft")
+	ck, form, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+	ck2, approve, _ := e.shown(http.StatusOK, []string{"approve", "reject"}, "first draft")
+	if _, err := e.db.Exec(ctx, `UPDATE collab_projects SET title = 'Renamed' WHERE id = $1`, e.request.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	got := e.confirm(ck2, approve, "approve")
+	if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "What you were shown changed; nothing was decided.") {
+		t.Fatalf("approve = %d %s", got.Code, got.Body.String())
+	}
+	got = e.confirm(ck, form, "reject")
+	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), "Done: reject") {
+		t.Fatalf("reject = %d %s", got.Code, got.Body.String())
+	}
+	var state, digest string
+	if err := e.db.QueryRow(ctx, `SELECT state, COALESCE(reply_digest, '') FROM collab_requests WHERE id = $1`, e.request.ID).
+		Scan(&state, &digest); err != nil {
+		t.Fatal(err)
+	}
+	if state != collab.RequestStatePending || digest != "" {
+		t.Fatalf("after: %s %s", state, digest)
+	}
+	// The page decides once.
+	if got = e.confirm(ck, form, "reject"); got.Code != http.StatusBadRequest {
+		t.Fatalf("again = %d %s", got.Code, got.Body.String())
+	}
+}
+
 // Contract C14 lets a recipient reject a draft in an archived project, and the
 // store does. The page never has one to offer: archiving raises the authority
 // revision, so reading the draft for the page voids the request and deletes it.
@@ -455,9 +488,12 @@ func TestCollabPGReplyPageOfAnArchivedProject(t *testing.T) {
 			}
 			if form != nil {
 				got := e.confirm(ck, form, "reject")
-				if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "What you were shown changed") {
+				// The read for the decision has voided the request, which the
+				// rejection then finds closed.
+				if got.Code != http.StatusConflict || strings.Contains(got.Body.String(), "was recorded") {
 					t.Fatalf("reject = %d %s", got.Code, got.Body.String())
 				}
+				replyNoSentinel(t, "the refusal", got.Body.String())
 			}
 			_, _, body := e.shown(http.StatusOK, nil, collabReplyLost, "State: "+collab.RequestStateAuthorityLost)
 			replyNoSentinel(t, "the page", body)

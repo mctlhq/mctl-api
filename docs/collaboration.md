@@ -524,7 +524,10 @@ Before the ceiling the manual procedure under "Rollback of published snapshots"
 deletes the content. Unsharing, refusing and cancelling still work on such a row.
 Discarding a stage is offered only by the publication page, which has to read the
 stage first, so for a stage that contradicts its record the remedy is unsharing
-the project. Rejecting a draft is offered only by the reply page: without a
+the project. Rejecting on an opened reply page is held to the digest of the draft
+that was shown, not to the rest of the page: a renamed project or a changed record
+around the same draft does not refuse it, and a newer draft is kept.
+Rejecting a draft is offered only by the reply page: without a
 readable snapshot it works only on a page that was opened before the damage, and
 deletes the draft that was shown and no other.
 

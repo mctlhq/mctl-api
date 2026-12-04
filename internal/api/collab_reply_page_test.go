@@ -470,10 +470,21 @@ func TestCollabReplyPageChangedSinceShown(t *testing.T) {
 	for name, change := range changes {
 		for _, decision := range []string{"approve", "reject"} {
 			t.Run(name+"/"+decision, func(t *testing.T) {
-				e := newReplyEnv(t, rpPreview(t))
+				p := rpPreview(t)
+				shown := p.Request.ReplyDigest
+				e := newReplyEnv(t, p)
 				ck, form := e.offer()
 				e.svc.change(func(f *fakeReplies) { change(t, &f.preview) })
 				got := e.confirm(ck, form, decision)
+				// A rejection only takes content away: it goes to the service
+				// with the digest of the draft that was shown, which decides.
+				if decision == "reject" {
+					want := []string{"reject " + rpID + " " + cpOwner + " " + shown}
+					if calls := e.svc.decided(); !slices.Equal(calls, want) {
+						t.Fatalf("calls = %q, want %q", calls, want)
+					}
+					return
+				}
 				if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), "What you were shown changed; nothing was decided.") {
 					t.Fatalf("confirm = %d %s", got.Code, got.Body.String())
 				}

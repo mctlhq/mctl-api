@@ -916,6 +916,13 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(digest), []byte(c.ShownDigest)) != 1 {
+		// A decision that only takes content away is bound to its token, not to
+		// the page: something else that changed, a project title for one, must
+		// not refuse it. The kind refuses it if what the token names changed.
+		if token, ok := c.Withdraw[decision]; ok && k.Withdraw != nil {
+			d.withdraw(w, r, user, id, op, k, c.ID, decision, token)
+			return
+		}
 		d.auditPage(r, user, id, op, "denied", k, c.ID, rec, "collab_changed_since_shown")
 		d.failed(w, http.StatusConflict, "What you were shown changed; nothing was decided.")
 		return
@@ -957,8 +964,8 @@ func (d *collabDecider) decided(w http.ResponseWriter, r *http.Request, user *au
 }
 
 // withdraw applies a decision on what the one-time entry of the page stored for
-// it, without the record, which could not be read. readCollab has refused a
-// signer who is not a human principal as not found.
+// it, without the record, which could not be read or no longer is as shown.
+// readCollab has refused a signer who is not a human principal as not found.
 func (d *collabDecider) withdraw(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, k collabPageKind, rid, decision, token string) {
 	rec, err := k.Withdraw(r.Context(), rid, user.PrincipalID(), decision, token)
 	if err != nil {
