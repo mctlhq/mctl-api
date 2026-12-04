@@ -37,6 +37,7 @@ const (
 const (
 	causeAuthority     = "authority_check"
 	causeSnapshotEnded = "snapshot_ended"
+	causeRetention     = "retention_ceiling"
 )
 
 // requestAuthority evaluates R for a stored request under the lock of its

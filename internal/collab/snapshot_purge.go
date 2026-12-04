@@ -48,8 +48,9 @@ func duePredicate(archived string) string {
 //
 // Nothing is deleted by time on a row that contradicts itself (checkRecord), nor
 // by retention on a publication that no longer matches its manifest, which
-// covers retain_days: such a row keeps its documents and is reported. A project
-// is archived only if its history says so.
+// covers retain_days: such a row keeps its documents and is reported, until it
+// is older than any snapshot may hold content (purgeOverdue). A project is
+// archived only if its history says so.
 //
 // It runs whatever features the store was built with. If the snapshot tables
 // were never created there is nothing to do. Any read or write that fails is
@@ -72,6 +73,11 @@ func (s *Store) PurgeSnapshotContent(ctx context.Context) (int64, error) {
 			failed = append(failed, fmt.Errorf("collab: purge: %w", ctx.Err()))
 			break
 		}
+	}
+	if ctx.Err() == nil {
+		n, err := s.purgeOverdue(ctx)
+		total += n
+		failed = append(failed, err)
 	}
 	return total, errors.Join(failed...)
 }
@@ -153,12 +159,12 @@ type purgedBatch struct {
 }
 
 // dueRow reads the due rows of the project after id after.
-func dueRows(ctx context.Context, tx pgx.Tx, p *Project, now time.Time, after string, limit int) ([]snapshotRow, error) {
+func dueRows(ctx context.Context, tx pgx.Tx, p *Project, archived bool, now time.Time, after string, limit int) ([]snapshotRow, error) {
 	// Not scanSnapshot: an audience that cannot be read must not keep a stage
 	// or the content of an archived project past its end.
 	rows, err := tx.Query(ctx, `SELECT s.id, s.state, s.retain_days, s.created_at, s.stage_expires_at, s.published_at, s.retain_until
 		FROM collab_snapshots s WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 AND s.id > $4 ORDER BY s.id LIMIT $5`,
-		now, p.ID, p.ArchivedAt != nil, after, limit)
+		now, p.ID, archived, after, limit)
 	if err != nil {
 		return nil, fmt.Errorf("collab: due snapshots: %w", err)
 	}
@@ -218,14 +224,22 @@ func (s *Store) purgeProjectBatch(ctx context.Context, projectID, after string, 
 	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		b = purgedBatch{}
 		archived := p.ArchivedAt != nil
-		due, err := dueRows(ctx, tx, p, now, after, limit)
-		if err != nil {
-			return err
-		}
-		if archived && len(due) != 0 {
-			if err := archiveRecorded(ctx, tx, p.ID); err != nil {
+		// An archive the history does not account for deletes nothing, and
+		// costs the project nothing else: what is due by its own expiry goes.
+		if archived {
+			err := archiveRecorded(ctx, tx, p.ID)
+			if errors.Is(err, ErrDigestMismatch) {
+				archived = false
+				if after == "" {
+					b.contradicting = err
+				}
+			} else if err != nil {
 				return err
 			}
+		}
+		due, err := dueRows(ctx, tx, p, archived, now, after, limit)
+		if err != nil {
+			return err
 		}
 		var ends []snapshotEnd
 		var events []snapshotEvent
@@ -266,4 +280,130 @@ func (s *Store) purgeProjectBatch(ctx context.Context, projectID, after string, 
 		return purgedBatch{committing: b.committing}, err
 	}
 	return b, nil
+}
+
+// snapshotContentCeiling is the longest any snapshot may hold content after it
+// was staged: the whole stage and the longest retention.
+const snapshotContentCeiling = SnapshotStageTTL + MaxSnapshotRetainDays*24*time.Hour
+
+// overdueSQL selects the snapshots s that still hold documents although they
+// were staged at or before $1. The age is taken from the staging event, so that
+// no value of the row can put it off; only where there is no event, from the
+// latest time of the row.
+const overdueSQL = `SELECT s.project_id, s.id FROM collab_snapshots s
+	WHERE s.id IN (SELECT snapshot_id FROM collab_snapshot_documents)
+	AND COALESCE((SELECT min(e.created_at) FROM collab_events e
+			WHERE e.project_id = s.project_id AND e.kind = 'snapshot_staged' AND e.detail->>'snapshot_id' = s.id),
+		GREATEST(s.created_at, s.stage_expires_at, s.published_at, s.retain_until, s.ended_at)) <= $1
+	ORDER BY s.project_id, s.id`
+
+// purgeOverdue is the ceiling on content that damage would otherwise keep for
+// ever: a row older than snapshotContentCeiling that contradicts its record, or
+// that is ended and still holds documents, loses them and is reported. It runs
+// after the ordinary purge, which has taken whatever was due by an agreeing
+// record. A row that agrees with itself and says it is not yet due keeps its
+// content, so that a damaged event alone deletes nothing, and is reported too.
+func (s *Store) purgeOverdue(ctx context.Context) (int64, error) {
+	var refs [][2]string
+	wait := fenceSlotWait
+	err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT to_regclass('collab_snapshots') IS NOT NULL`).Scan(&exists); err != nil {
+			return fmt.Errorf("collab: purge tables: %w", err)
+		}
+		if !exists {
+			return nil
+		}
+		rows, err := s.pool.Query(ctx, overdueSQL, s.now().Add(-snapshotContentCeiling))
+		if err != nil {
+			return fmt.Errorf("collab: overdue snapshots: %w", err)
+		}
+		refs, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (ref [2]string, err error) {
+			err = row.Scan(&ref[0], &ref[1])
+			return ref, err
+		})
+		if err != nil {
+			return fmt.Errorf("collab: overdue snapshots: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	var failed []error
+	// One fence each: these are damaged rows, not a backlog.
+	for _, ref := range refs {
+		ended, report, err := s.purgeOverdueSnapshot(ctx, ref[0], ref[1])
+		if err != nil {
+			failed = append(failed, fmt.Errorf("collab: purge overdue snapshot %s: %w", ref[1], err))
+		} else {
+			failed = append(failed, report)
+			if ended {
+				total++
+			}
+		}
+		if ctx.Err() != nil {
+			failed = append(failed, fmt.Errorf("collab: purge: %w", ctx.Err()))
+			break
+		}
+	}
+	return total, errors.Join(failed...)
+}
+
+// purgeOverdueSnapshot decides one overdue snapshot under the project lock.
+// report is what the operator has to be told once the fence has committed.
+func (s *Store) purgeOverdueSnapshot(ctx context.Context, projectID, id string) (ended bool, report, err error) {
+	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		ended, report = false, nil
+		// As dueRows: without the audience.
+		r := snapshotRow{ID: id, ProjectID: p.ID}
+		err := tx.QueryRow(ctx, `SELECT s.state, s.retain_days, s.created_at, s.stage_expires_at, s.published_at, s.retain_until, s.ended_at
+			FROM collab_snapshots s WHERE s.id = $1 AND s.project_id = $2
+			AND EXISTS (SELECT 1 FROM collab_snapshot_documents d WHERE d.snapshot_id = s.id)`, id, p.ID).
+			Scan(&r.State, &r.RetainDays, &r.CreatedAt, &r.StageExpiresAt, &r.PublishedAt, &r.RetainUntil, &r.EndedAt)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("collab: overdue snapshot: %w", err)
+		}
+		state, contradicts := r.State, true
+		live := r.State == SnapshotStateStaged || r.State == SnapshotStatePublished
+		if live && r.EndedAt == nil {
+			switch err := checkExpiry(ctx, tx, &r); {
+			case err == nil && r.effectiveState(now) != StateExpired:
+				report = fmt.Errorf("collab: purge: snapshot %s is older than any retention by its history but not by its record, and keeps its content: %w",
+					id, ErrDigestMismatch)
+				return nil
+			case err == nil:
+				contradicts = false
+			case !errors.Is(err, ErrDigestMismatch):
+				return err
+			}
+		}
+		switch r.State {
+		case SnapshotStatePublished:
+			state = SnapshotStateUnshared
+		case SnapshotStateStaged:
+			state = SnapshotStateDiscarded
+		}
+		if err := s.endSnapshots(ctx, tx, p, []snapshotEnd{{id, r.State, state}}, now); err != nil {
+			return err
+		}
+		if err := s.appendSnapshotEvents(ctx, tx, p, purgeActor, []snapshotEvent{{eventSnapshotPurged,
+			map[string]any{"snapshot_id": id, "state": state, "overdue": true}}}); err != nil {
+			return err
+		}
+		ended = true
+		if contradicts {
+			report = fmt.Errorf("collab: purge: snapshot %s contradicted its record past any retention; its content was deleted: %w",
+				id, ErrDigestMismatch)
+		}
+		return nil
+	})
+	if err != nil {
+		return false, nil, err
+	}
+	return ended, report, nil
 }

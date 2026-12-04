@@ -261,14 +261,21 @@ func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, w
 	return out, nil
 }
 
+// liveStagesSQL reads the stages that can still be published, and those not yet
+// emptied whose expiry contradicts their creation, so that they are refused
+// rather than missing. It stays within the stages not yet ended, which
+// collab_snapshots_live_stages indexes.
+const liveStagesSQL = `SELECT ` + snapshotCols + ` FROM collab_snapshots s
+	WHERE project_id = $1 AND state = 'staged' AND ended_at IS NULL
+		AND (stage_expires_at > $2 OR stage_expires_at <> created_at + interval '24 hours')
+	ORDER BY created_at, id`
+
 // liveStages reads the stages of a project that can still be published, oldest
-// first. Expired rows the purge has not reached, and the emptied ones, which stay
-// "staged" until an unshare, are left in the database: their number has no bound
-// and the project lock is held.
+// first. Expired rows the purge has not reached are left in the database, and so
+// are the emptied ones, which stay "staged" until an unshare: their number has no
+// bound and the project lock is held.
 func liveStages(ctx context.Context, tx pgx.Tx, projectID string, now time.Time) ([]snapshotRow, error) {
-	rows, err := tx.Query(ctx, `SELECT `+snapshotCols+` FROM collab_snapshots s
-		WHERE project_id = $1 AND state = 'staged' AND ((ended_at IS NULL AND stage_expires_at > $2) OR `+recordContradictsSQL+`)
-		ORDER BY created_at, id`, projectID, now)
+	rows, err := tx.Query(ctx, liveStagesSQL, projectID, now)
 	if err != nil {
 		return nil, fmt.Errorf("collab: live stages: %w", err)
 	}

@@ -40,14 +40,17 @@ const requestClocksAgreeSQL = `COALESCE(
 
 // PurgeRequestContent deletes the question, draft and reply of requests: 30
 // days after they ended, or after their deadline if they never did, unless their
-// record contradicts itself (requestClocksAgreeSQL), which is reported; and for any
-// request on which R now fails definitively, which becomes authority_lost. It
-// returns how many requests lost content.
+// record contradicts itself (requestClocksAgreeSQL), which is reported, until
+// they are older than any request may hold content (purgeOverdueRequests); and
+// for any request on which R now fails definitively, which becomes
+// authority_lost. It returns how many requests lost content.
 //
 // A store that does not allow OperationAsk evaluates no R. Besides deleting by
 // time it only deletes the content of requests in archived projects: that a
 // project is archived is stored, and archiving is how an owner deletes content
-// while the inbox is off. No state changes with it.
+// while the inbox is off. No state changes with it. A store that runs R deletes
+// in archived projects what R does not look at: content on a request in a state
+// that should hold none.
 //
 // Where the table was never created there is nothing to do. Anything that cannot
 // be read is an error; the purge goes on with what it can and reports both.
@@ -56,15 +59,18 @@ func (s *Store) PurgeRequestContent(ctx context.Context) (int64, error) {
 	if err != nil || !exists {
 		return 0, err
 	}
-	total, err := s.purgeAged(ctx)
+	overdue, overdueErr := s.purgeOverdueRequests(ctx)
+	aged, agedErr := s.purgeAged(ctx)
+	total, err := overdue+aged, errors.Join(overdueErr, agedErr)
 	if !s.operationAllowed(OperationAsk) {
-		archived, archivedErr := s.purgeArchived(ctx)
+		archived, archivedErr := s.purgeArchived(ctx, `TRUE`)
 		return total + archived, errors.Join(err, archivedErr)
 	}
 	// Where R runs, an archived project fails it, and the request then
 	// becomes authority_lost as it loses its content.
 	lost, lostErr := s.purgeLost(ctx)
-	return total + lost, errors.Join(err, lostErr)
+	ended, endedErr := s.purgeArchived(ctx, `state IN ('refused','cancelled','authority_lost')`)
+	return total + lost + ended, errors.Join(err, lostErr, endedErr)
 }
 
 func (s *Store) requestsExist(ctx context.Context) (exists bool, err error) {
@@ -116,9 +122,62 @@ func (s *Store) purgeAged(ctx context.Context) (int64, error) {
 	return total, err
 }
 
-// purgeArchived deletes the content of every request in an archived project.
-func (s *Store) purgeArchived(ctx context.Context) (int64, error) {
-	projects, err := s.requestProjects(ctx, requestHasContentSQL+
+// requestContentCeiling is the longest any request may hold content after it was
+// asked: the longest deadline and the retention after it.
+const requestContentCeiling = MaxRequestDeadline + RequestContentRetention
+
+// overdueRequestSQL holds for a request that still holds content although it was
+// asked at or before $1, and whose state and times its writers do not produce.
+// The age is taken from the event of the ask, so that no value of the row can put
+// it off; only where there is no event, from the latest time of the row. A row
+// that agrees with itself is left to the deletion by age, so that a damaged event
+// alone deletes nothing early.
+const overdueRequestSQL = requestHasContentSQL + ` AND NOT ` + requestClocksAgreeSQL + `
+	AND COALESCE((SELECT min(e.created_at) FROM collab_events e WHERE e.project_id = collab_requests.project_id
+			AND e.kind = 'request_asked' AND e.detail->>'request_id' = collab_requests.id),
+		GREATEST(collab_requests.created_at + interval '72 hours', deadline, ended_at, reply_approved_at)) <= $1`
+
+// purgeOverdueRequests is the ceiling on content that damage would otherwise keep
+// for ever: it deletes it and reports how many requests that was. One in a state
+// that may hold content becomes authority_lost; another keeps its state.
+func (s *Store) purgeOverdueRequests(ctx context.Context) (int64, error) {
+	cutoff := s.now().Add(-requestContentCeiling)
+	projects, err := s.requestProjects(ctx, overdueRequestSQL, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	total, err := s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) (int64, error) {
+		rows, err := tx.Query(ctx, `SELECT id FROM collab_requests WHERE `+overdueRequestSQL+
+			` AND project_id = $2 AND state = ANY($3) ORDER BY id`, cutoff, p.ID, voidableRequestStates)
+		if err != nil {
+			return 0, fmt.Errorf("collab: overdue requests: %w", err)
+		}
+		ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return 0, fmt.Errorf("collab: overdue requests: %w", err)
+		}
+		if err := voidRequests(ctx, tx, p, ids, purgeActor, causeRetention, now); err != nil {
+			return 0, err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+
+			` WHERE `+overdueRequestSQL+` AND project_id = $2`, cutoff, p.ID)
+		if err != nil {
+			return 0, fmt.Errorf("collab: purge overdue requests: %w", err)
+		}
+		return int64(len(ids)) + tag.RowsAffected(), nil
+	})
+	if total != 0 {
+		err = errors.Join(err, fmt.Errorf("collab: purge: %d requests contradicted their record past any retention; their content was deleted: %w",
+			total, ErrDigestMismatch))
+	}
+	return total, err
+}
+
+// purgeArchived deletes, in archived projects, the content of the requests for
+// which the condition which holds.
+func (s *Store) purgeArchived(ctx context.Context, which string) (int64, error) {
+	content := requestHasContentSQL + ` AND ` + which
+	projects, err := s.requestProjects(ctx, content+
 		` AND project_id IN (SELECT id FROM collab_projects WHERE archived_at IS NOT NULL)`)
 	if err != nil {
 		return 0, err
@@ -131,7 +190,7 @@ func (s *Store) purgeArchived(ctx context.Context) (int64, error) {
 			return 0, err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+`
-			WHERE `+requestHasContentSQL+` AND project_id = $1`, p.ID)
+			WHERE `+content+` AND project_id = $1`, p.ID)
 		if err != nil {
 			return 0, fmt.Errorf("collab: purge archived requests: %w", err)
 		}

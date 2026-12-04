@@ -160,10 +160,10 @@ func (r snapshotRow) checkRecord() error {
 }
 
 // recordContradictsSQL holds for a live row of collab_snapshots s whose times
-// checkRecord refuses and that a filter on those times could leave out. Reads
-// that select by time take such rows along, so that they are refused rather
-// than missing from an answer. The intervals are in hours, which no time zone
-// stretches.
+// checkRecord refuses and that a filter on those times could leave out. The list
+// of shared snapshots, which selects by time, takes such rows along, so that they
+// are refused rather than missing from an answer (see also liveStagesSQL). The
+// intervals are in hours, which no time zone stretches.
 const recordContradictsSQL = `(s.stage_expires_at <> s.created_at + interval '24 hours'
 	OR s.retain_until <> s.published_at + make_interval(hours => s.retain_days * 24)
 	OR s.ended_at < COALESCE(s.retain_until, s.stage_expires_at))`

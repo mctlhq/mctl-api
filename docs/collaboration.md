@@ -160,7 +160,7 @@ readiness say, a purge runs at start and then hourly. It deletes the documents o
 expired stages, of publications past retention and of archived projects, so
 deletion follows the due time by up to one interval, except for a row that
 contradicts its record (see "Stored rows that contradict their record"), which
-keeps its documents and fails the run. A store that never had the
+keeps its documents until the ceiling given there. A store that never had the
 snapshot tables has nothing to purge. A failed run is logged
 (`collab snapshot purge failed`) and tried again at the next one. With
 `COLLAB_ENABLED` not `true` nothing is purged. Publishing a new version,
@@ -209,6 +209,12 @@ BEGIN
           question = NULL, reply_outcome = NULL, reply_text = NULL, reply_citations = NULL, reply_digest = NULL
       WHERE project_id = 'cprj_REPLACE_ME'
         AND state IN ('pending', 'claimed', 'running', 'awaiting_approval', 'completed');
+    -- Content on a request in any other state is damage; its state is kept.
+    UPDATE collab_requests
+      SET question = NULL, reply_outcome = NULL, reply_text = NULL, reply_citations = NULL, reply_digest = NULL
+      WHERE project_id = 'cprj_REPLACE_ME'
+        AND (question IS NOT NULL OR reply_outcome IS NOT NULL OR reply_text IS NOT NULL
+          OR reply_citations IS NOT NULL OR reply_digest IS NOT NULL);
   END IF;
 END $$;
 COMMIT;
@@ -372,9 +378,9 @@ whenever the store is built with the flag on, mounted or not; with the flag off 
 fresh database never gets it.
 
 The schema step of the inbox runs after, and apart from, that of Connect and the
-snapshots, within half of what is left of the start budget. If it fails, the
-store still starts: Connect and published snapshots are served, the inbox is not
-mounted, and two lines say so (`collab inbox schema failed` with the error, and
+snapshots, and is retried within what is left of the start budget, short of a
+margin. If it still fails, the store still starts: Connect and published
+snapshots are served, the inbox is not mounted, and two lines say so (`collab inbox schema failed` with the error, and
 `collab inbox not mounted`). It is tried again at the next start. The request
 purge then deletes by age and archive only. If a `collab_requests` table exists
 that cannot be read, that purge fails (`collab request purge failed`), and so
@@ -494,14 +500,33 @@ failed read, `collab_digest_mismatch`: nothing is released, voided or deleted.
 | a request due for deletion by age | deadline 5 minutes to 72 hours after creation; open and not ended, or completed and ended at its approval, before the deadline |
 
 The snapshot purge deletes by retention only a publication that also matches its
-manifest. A row it or the request purge leaves alone keeps its content past its
-retention and fails every run (`collab snapshot purge failed`,
-`collab request purge failed`, with the snapshot or a count of requests) until
-someone repairs it, or deletes the content by the manual procedure under
-"Rollback of published snapshots". Discarding, unsharing, refusing, cancelling
-and rejecting still work on such a row. Rejecting a draft on the reply page does
-not need the snapshot to be readable: it deletes the draft that was shown and no
-other.
+manifest. A row it or the request purge finds due and leaves alone keeps its
+content past its retention and fails the run (`collab snapshot purge failed`,
+`collab request purge failed`, with the snapshot or a count of requests). A row
+whose times were moved forward is not found due, and the purge says nothing of it
+until the ceiling.
+
+Damage keeps content only up to a ceiling no agreeing row reaches: 31 days after
+a snapshot was staged (the stage and the longest retention) and 33 days after a
+request was asked (the longest deadline and the retention). The age is taken from
+the `snapshot_staged` or `request_asked` event, or without one from the latest
+time of the row. Past it the content of a row that contradicts its record, or of
+an ended snapshot that still has documents, is deleted, and that run reports it.
+A request in a state that may hold content becomes `authority_lost` with cause
+`retention_ceiling`; any other keeps its state. A row that agrees with itself and
+disagrees only with the age of its event is not deleted early: a snapshot like
+that keeps its documents and fails every run.
+
+An archive without its event deletes nothing and fails the run; what is due in
+that project by its own expiry is still deleted.
+
+Before the ceiling the manual procedure under "Rollback of published snapshots"
+deletes the content. Unsharing, refusing and cancelling still work on such a row.
+Discarding a stage is offered only by the publication page, which has to read the
+stage first, so for a stage that contradicts its record the remedy is unsharing
+the project. Rejecting a draft is offered only by the reply page: without a
+readable snapshot it works only on a page that was opened before the damage, and
+deletes the draft that was shown and no other.
 
 Not detected: a rewrite that keeps all of the above consistent; the state, expiry
 and operation of a grant, the state of a membership, the owner and authority
@@ -539,9 +564,9 @@ a recipient-side agent are gates of a separate, later pilot.
 Question, draft and reply are deleted 30 days after a request ended, or after its
 deadline if it never did. Refusing and cancelling delete the question and draft
 at once. The hourly purge that runs whenever the collaboration store was built
-also deletes request content: by age (except rows that contradict their record,
-above); for requests in archived projects; and, where the inbox is mounted, for every request whose authority is
-definitively gone. A failed run is logged (`collab request purge failed`) and
+also deletes request content: by age (rows that contradict their record only at
+the ceiling above); for requests in archived projects; and, where the inbox is
+mounted, for every request whose authority is definitively gone. A failed run is logged (`collab request purge failed`) and
 tried again; a run that deleted something logs
 `collab request purge deleted content`.
 
