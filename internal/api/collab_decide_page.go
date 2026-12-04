@@ -213,7 +213,7 @@ func setCollabCookie(w http.ResponseWriter, value string, maxAge int) {
 
 // The newline after <pre> is deliberate: an HTML parser drops the first one,
 // which would otherwise be the first newline of the content.
-var collabPage = shellPage("collab-decide", `{{range .Blocks}}<section class="block"><h2>{{.Heading}}</h2>
+var collabPage = shellPage("collab-decide", `{{range .Blocks}}<section class="block"><h2>{{range .HeadingSegments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</h2>
 <p>{{.CountLine}}</p>
 <pre>
 {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</pre></section>

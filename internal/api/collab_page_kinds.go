@@ -154,34 +154,47 @@ type collabSegment struct {
 	Marker bool
 }
 
-// collabMarked reports whether r is shown as a marker: every C0 control but
-// newline and tab (carriage return included), DEL, every C1 control, every
-// format character (bidirectional and zero-width ones among them), and the
-// line and paragraph separators.
+// collabMarked reports whether r is shown as a marker, because a page would
+// hide, reorder or alter it: every C0 control but newline and tab (carriage
+// return included), DEL, every C1 control, every format character
+// (bidirectional and zero-width ones among them), the line and paragraph
+// separators, and whatever can draw as nothing or as blank: the default
+// ignorable code points (the Hangul fillers, U+034F and the variation
+// selectors among them), the blank braille pattern U+2800, private use code
+// points, and unassigned code points and noncharacters.
 func collabMarked(r rune) bool {
-	switch {
-	case r == '\n' || r == '\t':
+	switch r {
+	case '\n', '\t':
 		return false
-	case unicode.Is(unicode.Cc, r), unicode.Is(unicode.Cf, r):
+	case '\u2028', '\u2029', '\u2800':
 		return true
 	}
-	return r == '\u2028' || r == '\u2029'
+	// Default_Ignorable_Code_Point is Cf, which is marked whole, together
+	// with the two properties below.
+	return unicode.In(r, unicode.Cc, unicode.Cf, unicode.Co, unicode.Cn,
+		unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
 }
 
-// newCollabPageBlock splits text into runs and markers. A byte that is not
-// valid UTF-8 is marked as itself, not replaced.
+// newCollabPageBlock holds text as runs and markers. The heading is marked by
+// the same rule when the page is drawn.
 func newCollabPageBlock(heading, text string) collabPageBlock {
-	b := collabPageBlock{Heading: heading}
+	return collabPageBlock{Heading: heading, Segments: collabSegments(text)}
+}
+
+// collabSegments splits text into runs and markers. A byte that is not valid
+// UTF-8 is marked as itself, not replaced.
+func collabSegments(text string) []collabSegment {
+	var out []collabSegment
 	var run strings.Builder
 	flush := func() {
 		if run.Len() > 0 {
-			b.Segments = append(b.Segments, collabSegment{Text: run.String()})
+			out = append(out, collabSegment{Text: run.String()})
 			run.Reset()
 		}
 	}
 	mark := func(s string) {
 		flush()
-		b.Segments = append(b.Segments, collabSegment{Text: s, Marker: true})
+		out = append(out, collabSegment{Text: s, Marker: true})
 	}
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
@@ -196,15 +209,22 @@ func newCollabPageBlock(heading, text string) collabPageBlock {
 		i += size
 	}
 	flush()
-	return b
+	return out
 }
 
-// CountLine says how many characters of the block are shown as markers.
+// HeadingSegments is the heading as it is drawn. A heading may carry stored
+// data, such as the path of a document, so it hides nothing either.
+func (b collabPageBlock) HeadingSegments() []collabSegment { return collabSegments(b.Heading) }
+
+// CountLine says how many characters of the block, its heading included, are
+// shown as markers.
 func (b collabPageBlock) CountLine() string {
 	n := 0
-	for _, s := range b.Segments {
-		if s.Marker {
-			n++
+	for _, segments := range [][]collabSegment{b.HeadingSegments(), b.Segments} {
+		for _, s := range segments {
+			if s.Marker {
+				n++
+			}
 		}
 	}
 	return "Characters shown as markers in this block: " + strconv.Itoa(n) + "."

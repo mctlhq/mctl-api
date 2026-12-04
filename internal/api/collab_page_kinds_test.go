@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -149,67 +148,36 @@ func newNoteEnv(t *testing.T, n *noteKind) (*collabPageEnv, *audit.Logger) {
 	return e, log
 }
 
+// defaultIgnorable is Default_Ignorable_Code_Point of the Unicode
+// DerivedCoreProperties.txt, written out.
+var defaultIgnorable = [][2]rune{
+	{0x00ad, 0x00ad}, {0x034f, 0x034f}, {0x061c, 0x061c}, {0x115f, 0x1160}, {0x17b4, 0x17b5}, {0x180b, 0x180f},
+	{0x200b, 0x200f}, {0x202a, 0x202e}, {0x2060, 0x206f}, {0x3164, 0x3164}, {0xfe00, 0xfe0f}, {0xfeff, 0xfeff},
+	{0xffa0, 0xffa0}, {0xfff0, 0xfff8}, {0x1bca0, 0x1bca3}, {0x1d173, 0x1d17a}, {0xe0000, 0xe0fff},
+}
+
 // mustMark is the rule of the contract written out on its own, so that the
 // tests do not take the page's word for it.
 func mustMark(r rune) bool {
-	return (r < 0x20 && r != '\n' && r != '\t') || (r >= 0x7f && r <= 0x9f) ||
-		r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r)
-}
-
-// preBlocks parses body as a browser does and returns, for each <pre>, the
-// text it shows with every marker turned back into what it stands for, and the
-// number of markers. Anything but text and <mark> inside a <pre> fails.
-func preBlocks(t *testing.T, body string) (texts []string, markers []int) {
-	t.Helper()
-	doc, err := html.Parse(strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
+	switch {
+	case r == '\n' || r == '\t':
+		return false
+	case r < 0x20 || (r >= 0x7f && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r):
+		return true
+	case r == 0x2800: // blank braille pattern
+		return true
+	case (r >= 0xe000 && r <= 0xf8ff) || (r >= 0xf0000 && r <= 0xffffd) || (r >= 0x100000 && r <= 0x10fffd): // private use
+		return true
+	case (r >= 0xfdd0 && r <= 0xfdef) || r&0xfffe == 0xfffe: // noncharacters
+		return true
 	}
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type != html.ElementNode || n.Data != "pre" {
-			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				walk(c)
-			}
-			return
+	for _, d := range defaultIgnorable {
+		if r >= d[0] && r <= d[1] {
+			return true
 		}
-		var b strings.Builder
-		count := 0
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			switch {
-			case c.Type == html.TextNode:
-				for _, r := range c.Data {
-					if mustMark(r) {
-						t.Fatalf("U+%04X is in the page as it is", r)
-					}
-				}
-				b.WriteString(c.Data)
-			case c.Type == html.ElementNode && c.Data == "mark" && c.FirstChild != nil &&
-				c.FirstChild == c.LastChild && c.FirstChild.Type == html.TextNode:
-				count++
-				label := c.FirstChild.Data
-				if hexa, ok := strings.CutPrefix(label, "byte 0x"); ok {
-					v, err := strconv.ParseUint(hexa, 16, 8)
-					if err != nil {
-						t.Fatalf("marker %q", label)
-					}
-					b.WriteByte(byte(v))
-					continue
-				}
-				hexa, ok := strings.CutPrefix(label, "U+")
-				v, err := strconv.ParseUint(hexa, 16, 32)
-				if !ok || err != nil || len(hexa) < 4 || v > utf8.MaxRune {
-					t.Fatalf("marker %q", label)
-				}
-				b.WriteRune(rune(v)) //nolint:gosec // G115: bounded by utf8.MaxRune above
-			default:
-				t.Fatalf("unexpected node in <pre>: %q", c.Data)
-			}
-		}
-		texts, markers = append(texts, b.String()), append(markers, count)
 	}
-	walk(doc)
-	return texts, markers
+	// Unassigned: in no other general category.
+	return !unicode.In(r, unicode.L, unicode.M, unicode.N, unicode.P, unicode.S, unicode.Z, unicode.Cc, unicode.Cf, unicode.Co)
 }
 
 // showNote signs in and returns the decide page of a note holding text.
@@ -263,31 +231,201 @@ func TestCollabPageBlockFidelity(t *testing.T) {
 }
 
 // Every character there is reads back from the parsed page: none is dropped,
-// replaced or left unmarked when it should be marked.
+// replaced or left unmarked when it should be marked. One page per plane keeps
+// the parsed document small enough to hold.
 func TestCollabPageBlockEveryRune(t *testing.T) {
-	var b strings.Builder
-	want := 0
-	for r := rune(0); r <= utf8.MaxRune; r++ {
-		if !utf8.ValidRune(r) {
-			continue
+	e := newCollabPageEnv(t)
+	d := newCollabDecider(e.h, e.opts)
+	for plane := rune(0); plane <= utf8.MaxRune>>16; plane++ {
+		var b strings.Builder
+		want := 0
+		for r := plane << 16; r <= plane<<16|0xffff; r++ {
+			if !utf8.ValidRune(r) {
+				continue
+			}
+			b.WriteRune(r)
+			if mustMark(r) {
+				want++
+			}
+			if got := collabMarked(r); got != mustMark(r) {
+				t.Fatalf("U+%04X: marked = %v", r, got)
+			}
 		}
-		b.WriteRune(r)
-		if mustMark(r) {
-			want++
+		w := httptest.NewRecorder()
+		d.render(w, http.StatusOK, "All", nil, collabPageData{Blocks: []collabPageBlock{newCollabPageBlock("All", b.String())}})
+		texts, markers := preBlocks(t, w.Body.String())
+		if len(texts) != 1 || texts[0] != b.String() || markers[0] != want {
+			t.Fatalf("plane %d: %d blocks, %v markers (want %d), equal %v", plane, len(texts), markers, want, len(texts) == 1 && texts[0] == b.String())
 		}
 	}
-	rec := collabPageRecord{Blocks: []collabPageBlock{newCollabPageBlock("All", b.String())}}
+}
+
+// Contract amendment v2.4: code points that can draw as nothing or as blank
+// are marked, in the text of a block and in its heading; ordinary text, its
+// neighbours included, is not.
+func TestCollabPageBlockBlankRunes(t *testing.T) {
+	marked := map[string][]rune{
+		"combining grapheme joiner": {0x034f},
+		"hangul fillers":            {0x115f, 0x1160, 0x3164, 0xffa0},
+		"khmer inherent vowels":     {0x17b4, 0x17b5},
+		"variation selectors":       {0x180b, 0x180d, 0x180f, 0xfe00, 0xfe0f, 0xe0100, 0xe01ef},
+		"reserved ignorable":        {0x2065, 0xfff0, 0xfff8, 0xe0000, 0xe0080, 0xe0fff},
+		"blank braille":             {0x2800},
+		"private use":               {0xe000, 0xf8ff, 0xf0000, 0xffffd, 0x100000, 0x10fffd},
+		"unassigned":                {0x0378, 0x0e00, 0xffef, 0xe1000},
+		"noncharacters":             {0xfdd0, 0xfdef, 0xfffe, 0xffff, 0x1fffe, 0x10ffff},
+	}
+	ordinary := map[string]string{
+		"latin":              "A plain sentence, with punctuation: 0-9!",
+		"accents":            "\u00e9 e\u0301 \u00fc",
+		"cyrillic and greek": "\u043f\u0440\u0438\u043c\u0435\u0440 \u03bb",
+		"cjk":                "\u4e2d\u6587 \u3000 \uf900",
+		"hangul":             "\ud55c\uae00 \u1100\u1161 \u3131 \u3163 \u3165 \uffa1",
+		"khmer":              "\u1780\u17b6",
+		"mongolian":          "\u1820",
+		"braille":            "\u2801\u28ff",
+		"emoji":              "\U0001f600",
+		"spaces":             "a \u00a0 \u2009 \u202f b",
+		"neighbours":         "\u034e \u0350 \u115e \ufe10 \ufffc \ufffd \u27ff",
+		"newline and tab":    "a\n\tb",
+	}
 	e := newCollabPageEnv(t)
-	w := httptest.NewRecorder()
-	newCollabDecider(e.h, e.opts).render(w, http.StatusOK, "All", nil, collabPageData{Blocks: rec.Blocks})
-	body, err := io.ReadAll(w.Body)
+	d := newCollabDecider(e.h, e.opts)
+	show := func(heading, text string) (body string) {
+		w := httptest.NewRecorder()
+		d.render(w, http.StatusOK, "Blocks", nil, collabPageData{Blocks: []collabPageBlock{newCollabPageBlock(heading, text)}})
+		return w.Body.String()
+	}
+	check := func(t *testing.T, text string, want int) {
+		t.Helper()
+		// The text of a heading is one line.
+		heading := "h:" + strings.NewReplacer("\n", " ", "\t", " ").Replace(text)
+		body := show(heading, text)
+		blocks := pageBlocks(t, body)
+		if len(blocks) != 1 || blocks[0].heading != heading || blocks[0].text != text ||
+			blocks[0].headingMarkers != want || blocks[0].textMarkers != want {
+			t.Fatalf("shown %#v, want %q with %d markers in each", blocks, text, want)
+		}
+		if !strings.Contains(body, fmt.Sprintf("Characters shown as markers in this block: %d.", 2*want)) {
+			t.Fatal("count line")
+		}
+	}
+	for name, runes := range marked {
+		for _, r := range runes {
+			t.Run(fmt.Sprintf("%s/U+%04X", name, r), func(t *testing.T) { check(t, "a"+string(r)+"b", 1) })
+		}
+	}
+	for name, text := range ordinary {
+		t.Run("ordinary/"+name, func(t *testing.T) { check(t, text, 0) })
+	}
+}
+
+// pageBlock is one block as a browser shows it, markers turned back into what
+// they stand for.
+type pageBlock struct {
+	heading, text               string
+	headingMarkers, textMarkers int
+}
+
+// shownRun reads the text of an element that holds only text and markers.
+func shownRun(t *testing.T, n *html.Node) (string, int) {
+	t.Helper()
+	var b strings.Builder
+	count := 0
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		switch {
+		case c.Type == html.TextNode:
+			for _, r := range c.Data {
+				if mustMark(r) {
+					t.Fatalf("U+%04X is in the page as it is", r)
+				}
+			}
+			b.WriteString(c.Data)
+		case c.Type == html.ElementNode && c.Data == "mark" && c.FirstChild != nil &&
+			c.FirstChild == c.LastChild && c.FirstChild.Type == html.TextNode:
+			count++
+			label := c.FirstChild.Data
+			if hexa, ok := strings.CutPrefix(label, "byte 0x"); ok {
+				v, err := strconv.ParseUint(hexa, 16, 8)
+				if err != nil {
+					t.Fatalf("marker %q", label)
+				}
+				b.WriteByte(byte(v))
+				continue
+			}
+			hexa, ok := strings.CutPrefix(label, "U+")
+			v, err := strconv.ParseUint(hexa, 16, 32)
+			if !ok || err != nil || len(hexa) < 4 || v > utf8.MaxRune {
+				t.Fatalf("marker %q", label)
+			}
+			b.WriteRune(rune(v)) //nolint:gosec // G115: bounded by utf8.MaxRune above
+		default:
+			t.Fatalf("unexpected node in <%s>: %q", n.Data, c.Data)
+		}
+	}
+	return b.String(), count
+}
+
+// elements are the elements of body, parsed as a browser does, with one of the
+// names, in document order.
+func elements(t *testing.T, body string, names ...string) []*html.Node {
+	t.Helper()
+	doc, err := html.Parse(strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	texts, markers := preBlocks(t, string(body))
-	if len(texts) != 1 || texts[0] != b.String() || markers[0] != want {
-		t.Fatalf("%d blocks, %v markers (want %d), equal %v", len(texts), markers, want, len(texts) == 1 && texts[0] == b.String())
+	var out []*html.Node
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && slices.Contains(names, n.Data) {
+			out = append(out, n)
+			return
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
 	}
+	walk(doc)
+	return out
+}
+
+// pageBlocks are the blocks of a page.
+func pageBlocks(t *testing.T, body string) []pageBlock {
+	t.Helper()
+	var out []pageBlock
+	for _, section := range elements(t, body, "section") {
+		var b pageBlock
+		seen := map[string]int{}
+		for c := section.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type != html.ElementNode {
+				continue
+			}
+			seen[c.Data]++
+			switch c.Data {
+			case "h2":
+				b.heading, b.headingMarkers = shownRun(t, c)
+			case "pre":
+				b.text, b.textMarkers = shownRun(t, c)
+			}
+		}
+		if seen["h2"] != 1 || seen["pre"] != 1 {
+			t.Fatalf("section holds %v", seen)
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// preBlocks returns, for each <pre> of body, the text it shows with every
+// marker turned back into what it stands for, and the number of markers.
+// Anything but text and <mark> inside a <pre> fails.
+func preBlocks(t *testing.T, body string) (texts []string, markers []int) {
+	t.Helper()
+	for _, pre := range elements(t, body, "pre") {
+		text, count := shownRun(t, pre)
+		texts, markers = append(texts, text), append(markers, count)
+	}
+	return texts, markers
 }
 
 func TestCollabPageKindDecides(t *testing.T) {
