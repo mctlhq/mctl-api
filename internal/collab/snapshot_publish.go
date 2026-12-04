@@ -103,8 +103,9 @@ func documentsOf(in StageInput) []storedDocument {
 //
 // A replay of (actor, key) with the same arguments returns the stored record in
 // its current state; with other arguments it is ErrIdempotencyConflict. Like
-// the preview, a replay releases Sources only of a live stage or publication,
-// and only if every stored byte still matches the digests. A non-owner is
+// the preview, a replay releases Sources only of a stage or publication that is
+// still live once its fence has committed, and only if every stored byte still
+// matches the digests. A non-owner is
 // ErrNotOwner if an active member and ErrNotFound otherwise.
 func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, error) {
 	if in.RetainDays == 0 {
@@ -137,12 +138,13 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 
 	var (
 		out      Snapshot
+		project  Project
 		replayed snapshotRow
 		stored   []storedDocument
 		release  bool // the stored sources of a replay
 	)
 	err = s.fenced(ctx, in.ProjectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		out, replayed, stored, release = Snapshot{}, snapshotRow{}, nil, false
+		out, project, replayed, stored, release = Snapshot{}, *p, snapshotRow{}, nil, false
 		if err := s.requireOwnerInTx(p, in.Actor, true); err != nil {
 			return err
 		}
@@ -175,6 +177,14 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 		return Snapshot{}, err
 	}
 	if release {
+		// As releaseMetadata: an end that passed before the commit returned
+		// releases nothing, and the record is answered as it now is.
+		committed := s.now()
+		if !releasable(replayed.effectiveState(committed)) {
+			out = replayed.ownerSnapshot(&project, nil, committed)
+			out.Replayed = true
+			return out, nil
+		}
 		if err := replayed.verify(stored); err != nil {
 			return Snapshot{}, err
 		}
@@ -313,8 +323,10 @@ func (s *Store) projectOfSnapshot(ctx context.Context, id, signer string, wait *
 
 // GetSnapshotPreviewFor is what the publication page shows the project owner,
 // who needs no tenant role to look. Archived is reported as data. Sources and
-// Contents are released only for a live stage or publication of a live project,
-// and only if every stored byte still matches the digests.
+// Contents are released only for a stage or publication of a live project that
+// is still live once the fence has committed (contract C8), and only if every
+// stored byte still matches the digests. One that ended meanwhile is answered as
+// the expired record, without them.
 func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer string) (SnapshotPreview, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -327,11 +339,12 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		row      snapshotRow
 		docs     []storedDocument
 		out      SnapshotPreview
+		project  Project
 		live     bool
 		replaced *metadataRecord // the publication a stage would replace
 	)
 	err = s.fenced(ctx, projectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		docs, out, live, replaced = nil, SnapshotPreview{}, false, nil
+		docs, out, project, live, replaced = nil, SnapshotPreview{}, *p, false, nil
 		var err error
 		if row, err = getSnapshot(ctx, tx, p.ID, snapshotID); err != nil {
 			return err
@@ -363,6 +376,11 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		}
 	}
 	if !live {
+		return out, nil
+	}
+	// As releaseMetadata.
+	if committed := s.now(); !releasable(row.effectiveState(committed)) {
+		out.Snapshot = row.ownerSnapshot(&project, nil, committed)
 		return out, nil
 	}
 	if err := row.verify(docs); err != nil {
@@ -441,7 +459,8 @@ func (s *Store) audienceGrants(ctx context.Context, tx pgx.Tx, projectID string,
 //
 // A stage past its expiry is ErrExpired, another state or a newer publication
 // ErrStateConflict, a changed audience member ErrNotMember. A replay succeeds
-// only while the snapshot is still effectively published with that digest.
+// only while the snapshot is still effectively published with that digest, also
+// once its fence has committed.
 func (s *Store) PublishSnapshot(ctx context.Context, snapshotID, signer, expectedManifestDigest string) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -491,6 +510,12 @@ func (s *Store) PublishSnapshot(ctx context.Context, snapshotID, signer, expecte
 	})
 	if err != nil {
 		return Snapshot{}, err
+	}
+	// A replay only releases, so a retention that passed before the commit
+	// returned is refused as one that had passed before the call. A publication
+	// made by this call is a change that has been applied, and is answered.
+	if out.Replayed && !out.RetainUntil.After(s.now()) {
+		return Snapshot{}, ErrStateConflict
 	}
 	return out, nil
 }
