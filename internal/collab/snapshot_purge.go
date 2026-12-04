@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // purgeActor is the actor of the events the purge appends: no principal acts.
@@ -170,13 +171,39 @@ func dueRows(ctx context.Context, tx pgx.Tx, p *Project, archived bool, now time
 	}
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (snapshotRow, error) {
 		r := snapshotRow{ProjectID: p.ID}
-		err := row.Scan(&r.ID, &r.State, &r.RetainDays, &r.CreatedAt, &r.StageExpiresAt, &r.PublishedAt, &r.RetainUntil)
+		var created, expires, published, retain pgtype.Timestamptz
+		err := row.Scan(&r.ID, &r.State, &r.RetainDays, &created, &expires, &published, &retain)
+		r.setPurgeTimes(created, expires, published, retain, pgtype.Timestamptz{})
 		return r, err
 	})
 	if err != nil {
 		return nil, fmt.Errorf("collab: due snapshots: %w", err)
 	}
 	return out, nil
+}
+
+// setPurgeTimes takes the times of a row as stored. The column types admit
+// -infinity and infinity, which no writer produces and a time.Time cannot hold:
+// such a value is left unset and marks the row as contradicting its record, so
+// that it fails neither the scan nor, with it, the deletion of other rows.
+func (r *snapshotRow) setPurgeTimes(created, expires, published, retain, ended pgtype.Timestamptz) {
+	value := func(t pgtype.Timestamptz) *time.Time {
+		if !t.Valid {
+			return nil
+		}
+		if t.InfinityModifier != pgtype.Finite {
+			r.nonFinite = true
+			return nil
+		}
+		return &t.Time
+	}
+	if t := value(created); t != nil {
+		r.CreatedAt = *t
+	}
+	if t := value(expires); t != nil {
+		r.StageExpiresAt = *t
+	}
+	r.PublishedAt, r.RetainUntil, r.EndedAt = value(published), value(retain), value(ended)
 }
 
 // checkExpiry holds a row that is due by time to its record and, for a
@@ -286,15 +313,17 @@ func (s *Store) purgeProjectBatch(ctx context.Context, projectID, after string, 
 // was staged: the whole stage and the longest retention.
 const snapshotContentCeiling = SnapshotStageTTL + MaxSnapshotRetainDays*24*time.Hour
 
-// overdueSQL selects the snapshots s that still hold documents although they
-// were staged at or before $1. The age is taken from the staging event, so that
-// no value of the row can put it off; only where there is no event, from the
-// latest time of the row.
+// overdueAgeSQL holds for a snapshot s that was staged at or before $1. The age
+// is taken from the staging event, so that no value of the row can put it off;
+// only where there is no event, from the latest time of the row.
+const overdueAgeSQL = `COALESCE((SELECT min(e.created_at) FROM collab_events e
+			WHERE e.project_id = s.project_id AND e.kind = 'snapshot_staged' AND e.detail->>'snapshot_id' = s.id),
+		GREATEST(s.created_at, s.stage_expires_at, s.published_at, s.retain_until, s.ended_at)) <= $1`
+
+// overdueSQL selects the snapshots that still hold documents at that age.
 const overdueSQL = `SELECT s.project_id, s.id FROM collab_snapshots s
 	WHERE s.id IN (SELECT snapshot_id FROM collab_snapshot_documents)
-	AND COALESCE((SELECT min(e.created_at) FROM collab_events e
-			WHERE e.project_id = s.project_id AND e.kind = 'snapshot_staged' AND e.detail->>'snapshot_id' = s.id),
-		GREATEST(s.created_at, s.stage_expires_at, s.published_at, s.retain_until, s.ended_at)) <= $1
+	AND ` + overdueAgeSQL + `
 	ORDER BY s.project_id, s.id`
 
 // purgeOverdue is the ceiling on content that damage would otherwise keep for
@@ -358,10 +387,15 @@ func (s *Store) purgeOverdueSnapshot(ctx context.Context, projectID, id string) 
 		ended, report = false, nil
 		// As dueRows: without the audience.
 		r := snapshotRow{ID: id, ProjectID: p.ID}
+		var created, expires, published, retain, endedAt pgtype.Timestamptz
+		// The age again, by the clock of the fence: the one that selected the
+		// candidate may have been wrong.
 		err := tx.QueryRow(ctx, `SELECT s.state, s.retain_days, s.created_at, s.stage_expires_at, s.published_at, s.retain_until, s.ended_at
-			FROM collab_snapshots s WHERE s.id = $1 AND s.project_id = $2
-			AND EXISTS (SELECT 1 FROM collab_snapshot_documents d WHERE d.snapshot_id = s.id)`, id, p.ID).
-			Scan(&r.State, &r.RetainDays, &r.CreatedAt, &r.StageExpiresAt, &r.PublishedAt, &r.RetainUntil, &r.EndedAt)
+			FROM collab_snapshots s WHERE `+overdueAgeSQL+` AND s.id = $2 AND s.project_id = $3
+			AND EXISTS (SELECT 1 FROM collab_snapshot_documents d WHERE d.snapshot_id = s.id)`,
+			now.Add(-snapshotContentCeiling), id, p.ID).
+			Scan(&r.State, &r.RetainDays, &created, &expires, &published, &retain, &endedAt)
+		r.setPurgeTimes(created, expires, published, retain, endedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}

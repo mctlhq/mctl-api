@@ -17,6 +17,7 @@ package collab
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,5 +217,140 @@ func TestPGArchiveDeletesContentOfAnEndedRequest(t *testing.T) {
 	}
 	if got := a.scalar(`SELECT state || ' ' || `+requestHasContentSQL+`::text FROM collab_requests WHERE id = $1`, a.completed.ID); got != "cancelled false" {
 		t.Fatalf("after the purge: %s", got)
+	}
+}
+
+// jumpOnce makes the next reading of the clock of s run ahead, and no other: a
+// clock that was wrong while a purge selected its candidates.
+func jumpOnce(s *Store, ahead time.Duration) {
+	clock := s.clock
+	var jumped atomic.Bool
+	s.clock = func() time.Time {
+		if jumped.CompareAndSwap(false, true) {
+			return clock().Add(ahead)
+		}
+		return clock()
+	}
+}
+
+// The ceiling is judged again by the clock of the fence that deletes.
+func TestPGCeilingIsJudgedByTheClockOfTheFence(t *testing.T) {
+	ctx := context.Background()
+	t.Run("a snapshot", func(t *testing.T) {
+		e := newSnapEnv(t)
+		_, _, snap := e.shared()
+		e.exec(`UPDATE collab_snapshots SET retain_until = retain_until + interval '10 years' WHERE id = $1`, snap.ID)
+		e.advance(24 * time.Hour)
+		jumpOnce(e.s, snapshotContentCeiling)
+		if n, err := e.s.purgeOverdue(ctx); n != 0 || err != nil || e.documents(snap.ID) != "2" {
+			t.Fatalf("purge: %d %v, documents %s", n, err, e.documents(snap.ID))
+		}
+	})
+	t.Run("a request", func(t *testing.T) {
+		a := newAnswered(t)
+		a.exec(`UPDATE collab_requests SET ended_at = ended_at + interval '10 years' WHERE id = $1`, a.completed.ID)
+		a.advance(24 * time.Hour)
+		before := a.in.dump()
+		jumpOnce(a.s, requestContentCeiling)
+		if n, err := a.s.purgeOverdueRequests(ctx); n != 0 || err != nil || a.in.dump() != before {
+			t.Fatalf("purge: %d %v", n, err)
+		}
+	})
+}
+
+// A stored time that is infinite, or so late that nothing can be added to it,
+// fails neither the ceiling nor the deletion by age of what is beside it, and the
+// ceiling takes its row too.
+func TestPGUnboundedSnapshotTimes(t *testing.T) {
+	for name, set := range map[string]string{
+		"retention without end":   `retain_until = 'infinity'`,
+		"publication without end": `published_at = 'infinity'`,
+		"expiry before all time":  `stage_expires_at = '-infinity'`,
+		"creation without end":    `created_at = 'infinity'`,
+		"creation at the end":     `created_at = '294276-12-31 00:00:00+00'`,
+		"ended without end":       `ended_at = 'infinity'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSnapEnv(t)
+			ctx := context.Background()
+			p, m, snap := e.shared()
+			stage := e.stage(p, m)
+			e.exec(`UPDATE collab_snapshots SET `+set+` WHERE id = $1`, snap.ID)
+			// Due for the ordinary purge, in the same project and run.
+			e.advance(snapshotContentCeiling - time.Hour)
+			_, _ = e.s.PurgeSnapshotContent(ctx)
+			if e.documents(stage.ID) != "0" || e.documents(snap.ID) != "2" {
+				t.Fatalf("before the ceiling: documents %s and %s", e.documents(stage.ID), e.documents(snap.ID))
+			}
+			e.advance(2 * time.Hour)
+			n, err := e.s.PurgeSnapshotContent(ctx)
+			wantErr(t, err, ErrDigestMismatch)
+			if n != 1 || e.documents(snap.ID) != "0" || e.state(snap.ID) != SnapshotStateUnshared {
+				t.Fatalf("past the ceiling: %d %v, documents %s", n, err, e.documents(snap.ID))
+			}
+		})
+	}
+}
+
+// As TestPGUnboundedSnapshotTimes, for requests: the damaged one is the
+// completed request, and the pending one beside it is aged out as usual.
+func TestPGUnboundedRequestTimes(t *testing.T) {
+	for name, set := range map[string]string{
+		"creation at the end":   `created_at = '294276-12-31 00:00:00+00'`,
+		"creation without end":  `created_at = 'infinity', deadline = 'infinity', state = 'pending', ended_at = NULL, reply_approved_at = NULL`,
+		"all before all time":   `created_at = '-infinity', deadline = '-infinity', state = 'pending', ended_at = NULL, reply_approved_at = NULL`,
+		"ended before all time": `ended_at = '-infinity', reply_approved_at = '-infinity'`,
+		"ended without end":     `ended_at = 'infinity'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newAnswered(t)
+			ctx := context.Background()
+			// Without R, so that only the deletion by time is asked.
+			s := a.store(a.params, WithSnapshots(), WithInbox())
+			a.exec(`UPDATE collab_requests SET `+set+` WHERE id = $1`, a.completed.ID)
+			has := func(id string) string {
+				return a.scalar(`SELECT count(*) FROM collab_requests WHERE id = $1 AND `+requestHasContentSQL, id)
+			}
+			// The pending request is aged out, the ceiling not reached.
+			a.advance(requestContentCeiling - time.Minute - a.s.now().Sub(a.completed.CreatedAt))
+			a.exec(`UPDATE collab_requests SET created_at = created_at - interval '40 days', deadline = deadline - interval '40 days'
+				WHERE id = $1`, a.pending.ID)
+			_, _ = s.PurgeRequestContent(ctx)
+			if has(a.pending.ID) != "0" || has(a.completed.ID) != "1" {
+				t.Fatalf("before the ceiling: content %s and %s", has(a.pending.ID), has(a.completed.ID))
+			}
+			a.advance(time.Hour)
+			n, err := s.PurgeRequestContent(ctx)
+			wantErr(t, err, ErrDigestMismatch)
+			if n != 1 || has(a.completed.ID) != "0" {
+				t.Fatalf("past the ceiling: %d %v", n, err)
+			}
+		})
+	}
+}
+
+// A pinned request whose times cannot be read does not keep its snapshot from
+// ending.
+func TestPGUnreadableRequestTimeDoesNotKeepASnapshot(t *testing.T) {
+	a := newAnswered(t)
+	a.exec(`UPDATE collab_requests SET created_at = 'infinity' WHERE id = $1`, a.completed.ID)
+	a.advance(25 * time.Hour)
+	_, err := a.s.PurgeSnapshotContent(context.Background())
+	if err != nil || a.documents(a.snap.ID) != "0" {
+		t.Fatalf("purge: %v, documents %s", err, a.documents(a.snap.ID))
+	}
+	if got := a.scalar(`SELECT state FROM collab_requests WHERE id = $1`, a.completed.ID); got != RequestStateAuthorityLost {
+		t.Errorf("the pinned request is %s", got)
+	}
+}
+
+// Without its event the age of a request comes from the row, and a creation time
+// nothing can be added to fails that for no request.
+func TestPGUnboundedRequestWithoutItsEvent(t *testing.T) {
+	a := newAnswered(t)
+	a.exec(`UPDATE collab_requests SET created_at = '294276-12-31 00:00:00+00' WHERE id = $1`, a.completed.ID)
+	a.exec(`DELETE FROM collab_events WHERE kind = 'request_asked' AND detail->>'request_id' = $1`, a.completed.ID)
+	if n, err := a.s.purgeOverdueRequests(context.Background()); n != 0 || err != nil {
+		t.Fatalf("purge: %d %v", n, err)
 	}
 }

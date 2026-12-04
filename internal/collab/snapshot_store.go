@@ -48,6 +48,9 @@ type snapshotRow struct {
 	RetainDays                          int
 	CreatedAt, StageExpiresAt           time.Time
 	PublishedAt, RetainUntil, EndedAt   *time.Time
+	// nonFinite says that a stored time is infinite and was left unset; only
+	// the reads of the purge produce such a row, see setPurgeTimes.
+	nonFinite bool
 }
 
 // errStoredAudience says that the stored audience of a snapshot is no audience.
@@ -135,7 +138,7 @@ func (r snapshotRow) principals() []string {
 // compared as the writer compared them, so the clocks of replicas do not enter.
 // retain_days is in the manifest; a deletion by retention verifies that too.
 func (r snapshotRow) checkRecord() error {
-	if !r.StageExpiresAt.Equal(r.CreatedAt.Add(SnapshotStageTTL)) {
+	if r.nonFinite || !r.StageExpiresAt.Equal(r.CreatedAt.Add(SnapshotStageTTL)) {
 		return ErrDigestMismatch
 	}
 	if r.PublishedAt != nil && (r.RetainUntil == nil || !r.PublishedAt.Before(r.StageExpiresAt) ||

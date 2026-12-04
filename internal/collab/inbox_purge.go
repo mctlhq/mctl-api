@@ -32,11 +32,15 @@ const requestPurgeBatch = 50
 // creation (less the microsecond the database may drop), and either open and not
 // ended, or completed, ended when its reply was approved and before the
 // deadline. A request that holds content in any other shape is damaged, and its
-// age says nothing.
-const requestClocksAgreeSQL = `COALESCE(
+// age says nothing. The CASE comes first so that nothing is added to a creation
+// time near the end of the range of the column, which would fail the whole
+// statement; it also refuses the infinities.
+const requestClocksAgreeSQL = `CASE WHEN created_at >= '0001-01-01 00:00:00+00' AND created_at < '10000-01-01 00:00:00+00'
+		AND (ended_at IS NULL OR isfinite(ended_at)) THEN COALESCE(
 	deadline >= created_at + interval '5 minutes' - interval '1 microsecond' AND deadline <= created_at + interval '72 hours'
 	AND ((state IN ('pending','claimed','running','awaiting_approval') AND ended_at IS NULL)
-		OR (state = 'completed' AND ended_at = reply_approved_at AND ended_at < deadline)), false)`
+		OR (state = 'completed' AND ended_at = reply_approved_at AND ended_at < deadline)), false)
+	ELSE false END`
 
 // PurgeRequestContent deletes the question, draft and reply of requests: 30
 // days after they ended, or after their deadline if they never did, unless their
@@ -135,18 +139,21 @@ const requestContentCeiling = MaxRequestDeadline + RequestContentRetention
 const overdueRequestSQL = requestHasContentSQL + ` AND NOT ` + requestClocksAgreeSQL + `
 	AND COALESCE((SELECT min(e.created_at) FROM collab_events e WHERE e.project_id = collab_requests.project_id
 			AND e.kind = 'request_asked' AND e.detail->>'request_id' = collab_requests.id),
-		GREATEST(collab_requests.created_at + interval '72 hours', deadline, ended_at, reply_approved_at)) <= $1`
+		GREATEST(CASE WHEN collab_requests.created_at < '10000-01-01 00:00:00+00' THEN collab_requests.created_at + interval '72 hours'
+			ELSE collab_requests.created_at END, deadline, ended_at, reply_approved_at)) <= $1`
 
 // purgeOverdueRequests is the ceiling on content that damage would otherwise keep
 // for ever: it deletes it and reports how many requests that was. One in a state
 // that may hold content becomes authority_lost; another keeps its state.
 func (s *Store) purgeOverdueRequests(ctx context.Context) (int64, error) {
-	cutoff := s.now().Add(-requestContentCeiling)
-	projects, err := s.requestProjects(ctx, overdueRequestSQL, cutoff)
+	projects, err := s.requestProjects(ctx, overdueRequestSQL, s.now().Add(-requestContentCeiling))
 	if err != nil {
 		return 0, err
 	}
 	total, err := s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) (int64, error) {
+		// The age again, by the clock of the fence: the one that selected the
+		// project may have been wrong.
+		cutoff := now.Add(-requestContentCeiling)
 		rows, err := tx.Query(ctx, `SELECT id FROM collab_requests WHERE `+overdueRequestSQL+
 			` AND project_id = $2 AND state = ANY($3) ORDER BY id`, cutoff, p.ID, voidableRequestStates)
 		if err != nil {
