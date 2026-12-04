@@ -201,10 +201,23 @@ func (r snapshotRow) verify(docs []storedDocument) error {
 	return r.verifySources(sourcesOf(docs))
 }
 
-// verifySources is the part of verify that needs no content: the manifest
-// digest recomputed from the document metadata. A release of metadata alone
-// needs no more.
+// verifyVersion checks the version of a row that has one. The manifest binds it
+// through base_version only: publishing numbers a snapshot base_version + 1
+// (contract C4). Any other number is ErrDigestMismatch.
+func (r snapshotRow) verifyVersion() error {
+	if r.Version != nil && *r.Version != r.BaseVersion+1 {
+		return ErrDigestMismatch
+	}
+	return nil
+}
+
+// verifySources is the part of verify that needs no content: the version, and
+// the manifest digest recomputed from the document metadata. A release of
+// metadata alone needs no more.
 func (r snapshotRow) verifySources(sources []Source) error {
+	if err := r.verifyVersion(); err != nil {
+		return err
+	}
 	digest, err := ManifestDigest(ManifestInput{
 		ProjectID: r.ProjectID, Salt: r.Salt, BaseVersion: r.BaseVersion, RetainDays: r.RetainDays,
 		Audience: r.principals(), Documents: sources,

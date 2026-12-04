@@ -65,7 +65,9 @@ func currentSnapshot(ctx context.Context, tx pgx.Tx, projectID string, now time.
 // ErrSnapshotNotFound; every other error is a failed read.
 //
 // It checks no grant, archive or owner role: the caller decides those in the
-// same fence. The owner is never in an audience.
+// same fence. The owner is never in an audience. Of the digests it checks only
+// what needs no documents, the version, since a SnapshotRef built from the row
+// carries it; a version that does not match is ErrDigestMismatch.
 func currentForReader(ctx context.Context, tx pgx.Tx, p *Project, reader string, now time.Time) (snapshotRow, error) {
 	r, err := currentSnapshot(ctx, tx, p.ID, now)
 	if err != nil {
@@ -81,6 +83,9 @@ func currentForReader(ctx context.Context, tx pgx.Tx, p *Project, reader string,
 	}
 	if invitation, ok := invitations[reader]; !ok || invitation != r.Audience[i].InvitationID {
 		return snapshotRow{}, ErrSnapshotNotFound
+	}
+	if err := r.verifyVersion(); err != nil {
+		return snapshotRow{}, err
 	}
 	return r, nil
 }
@@ -269,14 +274,21 @@ func unreadable(err error) bool {
 
 // snapshotCandidates names the projects whose publication might be readable by
 // caller. It takes no lock and decides nothing; a fence does. It leaves out
-// only what can never become readable again.
+// only what can never become readable again: an ended publication, an archived
+// project and, for anyone but the owner, an audience entry whose membership is
+// gone. A removal is final for that entry, since a rejoin comes under a new
+// invitation. A membership without an invitation cannot be judged here, so its
+// fence gets it.
 func (s *Store) snapshotCandidates(ctx context.Context, caller string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
 	rows, err := s.pool.Query(ctx, `SELECT s.project_id FROM collab_snapshots s
 		JOIN collab_projects p ON p.id = s.project_id
-		WHERE s.state = 'published' AND s.ended_at IS NULL
-		AND (p.owner_principal = $1 OR s.audience @> jsonb_build_array(jsonb_build_object('principal_id', $1::text)))
+		WHERE s.state = 'published' AND s.ended_at IS NULL AND p.archived_at IS NULL
+		AND (p.owner_principal = $1 OR EXISTS (SELECT 1 FROM collab_memberships m
+			WHERE m.project_id = s.project_id AND m.principal_id = $1 AND m.state = 'active'
+			AND (m.invitation_id IS NULL OR s.audience @> jsonb_build_array(
+				jsonb_build_object('principal_id', m.principal_id, 'invitation_id', m.invitation_id)))))
 		ORDER BY s.published_at DESC, s.id DESC`, caller)
 	if err != nil {
 		return nil, fmt.Errorf("collab: snapshot candidates: %w", err)

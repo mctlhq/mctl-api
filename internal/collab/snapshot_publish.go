@@ -324,12 +324,8 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		if row.State != SnapshotStateStaged {
 			return nil
 		}
-		err = tx.QueryRow(ctx, `SELECT version FROM collab_snapshots WHERE project_id = $1 AND state = 'published'`,
-			p.ID).Scan(&out.ReplacesVersion)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("collab: replaced version: %w", err)
-		}
-		return nil
+		out.ReplacesVersion, err = replacedVersion(ctx, tx, p.ID)
+		return err
 	})
 	if err != nil {
 		return SnapshotPreview{}, err
@@ -346,6 +342,25 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		out.Contents[docs[i].SourceID] = string(docs[i].Content)
 	}
 	return out, nil
+}
+
+// replacedVersion is the version of the project's published row, 0 without one.
+// A version that does not match its row is ErrDigestMismatch.
+func replacedVersion(ctx context.Context, tx pgx.Tx, projectID string) (int64, error) {
+	var r snapshotRow
+	err := tx.QueryRow(ctx, `SELECT version, base_version FROM collab_snapshots WHERE project_id = $1 AND state = 'published'`,
+		projectID).Scan(&r.Version, &r.BaseVersion)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("collab: replaced version: %w", err)
+	}
+	if err := r.verifyVersion(); err != nil {
+		return 0, err
+	}
+	// A published row always has a version; the table requires it.
+	return *r.Version, nil
 }
 
 // audienceGrants reports the query grant of each audience principal.

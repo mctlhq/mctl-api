@@ -499,6 +499,15 @@ func TestPGSnapshotCurrentForReader(t *testing.T) {
 	}
 	none(outsider)
 	none(e.owner)
+	// The gate builds a SnapshotRef from this row without reading documents.
+	e.exec(`UPDATE collab_snapshots SET version = version + 1 WHERE id = $1`, snap.ID)
+	id, err := current(ungranted)
+	wantErr(t, err, ErrDigestMismatch)
+	if id != "" {
+		t.Fatalf("row %s", id)
+	}
+	none(outsider)
+	e.exec(`UPDATE collab_snapshots SET version = version - 1 WHERE id = $1`, snap.ID)
 	// A membership that ended without anything else changing.
 	e.exec(`UPDATE collab_memberships SET state = 'removed' WHERE project_id = $1 AND principal_id = $2`, p.ID, ungranted)
 	none(ungranted)
@@ -791,6 +800,44 @@ func TestPGSnapshotReadDigests(t *testing.T) {
 			}
 		})
 	}
+	// The manifest binds the version through base_version only, so every
+	// release of it has to check the two against each other.
+	t.Run("version", func(t *testing.T) {
+		e := newSnapEnv(t)
+		ctx := context.Background()
+		p := e.project(e.owner)
+		m := e.reader(p)
+		in := stageInput(p, m)
+		staged, err := e.s.StageSnapshot(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap := e.publish(staged)
+		next := e.stage(p, m)
+		e.exec(`UPDATE collab_snapshots SET version = version + 1 WHERE id = $1`, snap.ID)
+		for _, caller := range []string{m, e.owner} {
+			wantNothingButDigest(t, e.s, snap, caller)
+		}
+		replayed, err := e.s.StageSnapshot(ctx, in)
+		wantErr(t, err, ErrDigestMismatch)
+		published, perr := e.s.PublishSnapshot(ctx, snap.ID, e.owner, snap.ManifestDigest)
+		wantErr(t, perr, ErrDigestMismatch)
+		preview, verr := e.s.GetSnapshotPreviewFor(ctx, snap.ID, e.owner)
+		wantErr(t, verr, ErrDigestMismatch)
+		// The preview of a stage names the version it would replace.
+		replacing, rerr := e.s.GetSnapshotPreviewFor(ctx, next.ID, e.owner)
+		wantErr(t, rerr, ErrDigestMismatch)
+		for _, got := range []any{replayed, published, preview, replacing} {
+			if released(got) {
+				t.Fatalf("released: %+v", got)
+			}
+		}
+		e.exec(`UPDATE collab_snapshots SET version = version - 1 WHERE id = $1`, snap.ID)
+		wantReadable(t, e.s, snap, m)
+		if replacing, err = e.s.GetSnapshotPreviewFor(ctx, next.ID, e.owner); err != nil || replacing.ReplacesVersion != snap.Version {
+			t.Fatalf("preview: %+v %v", replacing, err)
+		}
+	})
 	t.Run("missing document", func(t *testing.T) {
 		e := newSnapEnv(t)
 		_, m, snap := e.shared()
@@ -1049,6 +1096,60 @@ func TestPGSnapshotList(t *testing.T) {
 	e.exec(`ALTER TABLE collab_snapshot_documents ALTER COLUMN revision DROP NOT NULL`)
 	e.exec(`UPDATE collab_snapshot_documents SET revision = NULL WHERE snapshot_id = $1`, oldest.ID)
 	whole("failed read", func(err error) bool { return err != nil && !unreadable(err) })
+}
+
+// A publication that can never become readable to the caller again is no
+// candidate: its project, busy or not, cannot fail their list.
+func TestPGSnapshotListCandidatesGone(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	kept, m, current := e.shared()
+	former := e.project(e.owner)
+	e.join(former, m)
+	e.grantFor(former, m, OperationQuery, MaxGrantTTL)
+	e.advance(time.Second)
+	old := e.publish(e.stage(former, m))
+	want := func(what, caller string, projects ...string) {
+		t.Helper()
+		got, err := e.s.snapshotCandidates(ctx, caller)
+		if err != nil || !slices.Equal(got, projects) {
+			t.Fatalf("%s: candidates %v %v, want %v", what, got, err, projects)
+		}
+	}
+	want("both", m, former.ID, kept.ID)
+	// listsWhileBusy lists while another transaction holds the former project.
+	listsWhileBusy := func(what string) {
+		t.Helper()
+		tx := e.lockRow(former.ID)
+		defer func() { _ = tx.Rollback(ctx) }()
+		list, err := e.s.ListSnapshots(ctx, m)
+		if err != nil || len(list.Items) != 1 || list.Items[0].Snapshot.ID != current.ID {
+			t.Fatalf("%s: %+v %v", what, list, err)
+		}
+	}
+
+	if _, err := e.s.RemoveMember(ctx, former.ID, m, e.owner); err != nil {
+		t.Fatal(err)
+	}
+	want("removed", m, kept.ID)
+	listsWhileBusy("removed")
+	e.join(former, m)
+	e.grantFor(former, m, OperationQuery, MaxGrantTTL)
+	want("rejoined", m, kept.ID)
+	listsWhileBusy("rejoined")
+	wantNothing(t, e.s, old, m, isErr(ErrSnapshotNotFound))
+
+	// Named again, the project is a candidate again; the owner always was.
+	e.advance(time.Second)
+	e.publish(e.stage(former, m))
+	want("named again", m, former.ID, kept.ID)
+	want("owner", e.owner, former.ID, kept.ID)
+	if _, err := e.s.ArchiveProject(ctx, former.ID, e.owner); err != nil {
+		t.Fatal(err)
+	}
+	want("archived", m, kept.ID)
+	want("archived, owner", e.owner, kept.ID)
+	listsWhileBusy("archived")
 }
 
 // An emptied or expired publication is no longer a candidate or, before the
