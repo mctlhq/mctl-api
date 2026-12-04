@@ -1002,13 +1002,23 @@ func (e *testEnv) tables(schemaName string) string {
 
 const baseTables = "collab_events,collab_grants,collab_invitations,collab_memberships,collab_projects"
 
+const baseAndSnapshotTables = "collab_events,collab_grants,collab_invitations,collab_memberships,collab_projects,collab_snapshot_documents,collab_snapshots"
+
 func TestPGFreshSchemaHasOnlyBaseTables(t *testing.T) {
 	e := newEnv(t)
-	for i, opts := range [][]Option{nil, {WithSnapshots()}, {WithInbox()}, {WithSnapshots(), WithInbox()}} {
+	for i, c := range []struct {
+		opts []Option
+		want string
+	}{
+		{nil, baseTables},
+		{[]Option{WithSnapshots()}, baseAndSnapshotTables},
+		{[]Option{WithInbox()}, baseTables},
+		{[]Option{WithSnapshots(), WithInbox()}, baseAndSnapshotTables},
+	} {
 		name, params := e.freshSchema()
-		e.store(params, opts...)
-		e.store(params, opts...) // a second replica over the same schema
-		if got := e.tables(name); got != baseTables {
+		e.store(params, c.opts...)
+		e.store(params, c.opts...) // a second replica over the same schema
+		if got := e.tables(name); got != c.want {
 			t.Errorf("variant %d: tables = %s", i, got)
 		}
 	}
