@@ -27,8 +27,9 @@
 // project row with SELECT ... FOR UPDATE, then changes child rows with one
 // compare-and-set UPDATE. Lock order is: the per-owner advisory lock (project
 // creation only), or the ask principal advisory locks in sorted order (asks
-// only), then one project row, then its child rows. Nothing takes two project
-// locks.
+// only), then one project row, then the ask admission advisory lock (asks
+// exclusive, steps on a running request shared), then child rows of that
+// project (see fence.go). Nothing takes two project locks.
 //
 // Revision rule: authority_revision starts at 1 and is incremented by exactly
 // one, in the same transaction, by a grant revoke, a member removal or leave,

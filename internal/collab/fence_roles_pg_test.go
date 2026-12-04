@@ -50,6 +50,7 @@ type fileRoles struct {
 	broken      atomic.Bool // a load no longer makes anything readable
 	loads, live atomic.Int32
 	onLoad      func()
+	answer      [][]string // nil is the owner
 }
 
 func (r *fileRoles) MemberRolesForPrincipal(string, string) ([][]string, error) {
@@ -68,6 +69,9 @@ func (r *fileRoles) LoadPrincipalMembership() {
 func (r *fileRoles) LoadedMemberRolesForPrincipal(string, string) ([][]string, error) {
 	if !r.loaded.Load() {
 		return nil, missError{}
+	}
+	if r.answer != nil {
+		return r.answer, nil
 	}
 	return [][]string{{"owner"}}, nil
 }

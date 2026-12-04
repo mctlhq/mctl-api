@@ -22,9 +22,28 @@ import (
 )
 
 // snapshotEnded runs in the transaction that ends a published snapshot
-// (supersede, unshare, purge), under the project lock, so that whatever is
-// pinned to the snapshot ends with it. There is nothing pinned until the inbox
-// exists (mctl-api#1232), so it does nothing.
-func (s *Store) snapshotEnded(_ context.Context, _ pgx.Tx, _ *Project, _ string, _ time.Time) error {
-	return nil
+// (supersede, unshare, purge), under the project lock. Every request pinned to
+// the snapshot, completed ones included, becomes authority_lost and loses its
+// content with it. A store that never had the inbox has no table and nothing
+// pinned; a table that cannot be looked for is an error, which fails the
+// transaction.
+//
+// It does not depend on this store allowing OperationAsk: the snapshot is over
+// for every replica.
+func (s *Store) snapshotEnded(ctx context.Context, tx pgx.Tx, p *Project, snapshotID string, now time.Time) error {
+	exists, err := requestTableExists(ctx, tx)
+	if err != nil || !exists {
+		return err
+	}
+	pinned, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND snapshot_id = $2 AND state = ANY($3) ORDER BY id`,
+		p.ID, snapshotID, voidableRequestStates)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, len(pinned))
+	for i := range pinned {
+		ids[i] = pinned[i].id
+	}
+	// The ending has no caller of its own here; it is the owner's project.
+	return voidRequests(ctx, tx, p, ids, p.OwnerPrincipal, causeSnapshotEnded, now)
 }
