@@ -400,7 +400,41 @@ func replyPageKinds(_ *collabDecider, svc collab.ReplyApprovalService) []collabP
 			}
 			return collabReplyRecord(svc, signer, v, c), nil
 		},
+		// Rejecting deletes a draft: it needs the digest of the one that was
+		// shown and nothing of the snapshot it cites (contract C14).
+		Withdraw: func(ctx context.Context, id, signer, decision, digest string) (collabPageRecord, error) {
+			return collabReplyReject(ctx, svc, id, signer, decision, digest)
+		},
 	}}
+}
+
+// collabReplyReject rejects the draft with digest for signer, without a
+// preview. The record it returns is for the audit row and the naming of a
+// refusal; it states what the service answered and nothing on a failure.
+func collabReplyReject(ctx context.Context, svc collab.ReplyApprovalService, id, signer, decision, digest string) (collabPageRecord, error) {
+	rec := collabPageRecord{Failure: collabReplyDecisionFailure}
+	if decision != collabDecisionReject {
+		return rec, errCollabNoSuchDecision
+	}
+	out, err := svc.RejectReply(ctx, id, signer, digest)
+	switch {
+	case err != nil:
+		return rec, err
+	case inboxAuthorityLost(out):
+		return rec, collab.ErrAuthorityLost
+	// Only the record the decision leaves is a success (contract C9).
+	case out.ID != id || inboxState(out) != collab.RequestStatePending:
+		return rec, errors.New("collab page: unexpected answer to a reply decision")
+	}
+	rec.Audit = func(f *collabAuditFields) {
+		f.ProjectID, f.OwnerPrincipal, f.RecipientPrincipal = out.ProjectID, out.RecipientPrincipal, out.RecipientPrincipal
+		f.Extra["sender_principal"] = out.SenderPrincipal
+		f.Extra["snapshot_id"] = out.Snapshot.SnapshotID
+		f.Extra["snapshot_version"] = strconv.FormatInt(out.Snapshot.Version, 10)
+		f.Extra["state"] = collab.RequestStatePending
+		f.Extra["claim_fence"] = strconv.FormatInt(out.ClaimFence, 10)
+	}
+	return rec, nil
 }
 
 // collabReplyLostRecord is the page of a request without authority. It takes
@@ -433,6 +467,10 @@ func collabReplyLostRecord(p collab.ReplyPreview) collabPageRecord {
 func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabReplyPageView, c collabReplyContent) collabPageRecord {
 	// The audit entry of an applied decision states what the service answered.
 	state, fence := v.EffectiveState, v.ClaimFence
+	var withdraw map[string]string
+	if slices.Contains(v.allowed(), collabDecisionReject) {
+		withdraw = map[string]string{collabDecisionReject: v.ReplyDigest}
+	}
 	return collabPageRecord{
 		View: v, Title: "Approve or reject this reply", Lines: v.lines(c), Blocks: v.blocks(c), Wide: true,
 		Archived: v.Archived, Allowed: v.allowed(), Buttons: collabReplyButtons,
@@ -452,6 +490,7 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 				f.Extra["citation_count"] = strconv.Itoa(len(v.Citations))
 			}
 		},
+		Withdraw: withdraw,
 		Apply: func(ctx context.Context, decision string) error {
 			var out collab.Request
 			var err error

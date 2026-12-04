@@ -46,6 +46,12 @@ type collabPageKind struct {
 	// Identify names the record in an audit entry, which is written even when
 	// the record was never read.
 	Identify func(f *collabAuditFields, id string)
+	// Withdraw, if set, applies a decision that only takes content away when
+	// the record can no longer be read at confirmation: one the offered record
+	// named in its Withdraw, on the token stored with the page. The service
+	// binds it to signer and token. The record returned is for the audit row
+	// and, on an error, names it.
+	Withdraw func(ctx context.Context, id, signer, decision, token string) (collabPageRecord, error)
 	// Large marks a kind whose record holds whole documents in memory. The
 	// work on such a page is admitted per process, see admit.
 	Large bool
@@ -71,6 +77,9 @@ type collabPageRecord struct {
 	Buttons []collabButton
 	// Audit adds the facts of the record to an audit entry.
 	Audit func(f *collabAuditFields)
+	// Withdraw holds, for each decision the Withdraw of the kind may take, the
+	// token that binds it to what is shown.
+	Withdraw map[string]string
 	// Apply takes one decision on the record as read.
 	Apply func(ctx context.Context, decision string) error
 	// Failure names a refusal of Apply. False means err is not one, and the
