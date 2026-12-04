@@ -44,3 +44,6 @@ func (s *Server) ConnectTimeout() time.Duration { return s.connectTimeout }
 
 // CollabRequestNote exposes the fixed must-open reminder to the external tests.
 const CollabRequestNote = collabRequestNote
+
+// CollabStageNote exposes the must-open block of a stage answer.
+const CollabStageNote = collabStageNote
