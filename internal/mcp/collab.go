@@ -15,8 +15,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -88,8 +91,9 @@ type collabDecidePage struct {
 }
 
 // collabDecidePages lists the tools whose record a person decides on a page.
-// Such a tool's response must carry a decide_url of its own page; no other
-// tool may return one. The host is fixed.
+// Such a tool's response must carry a decide_url of its own page, at its top
+// level; no other tool, whatever its route class, may return one anywhere. The
+// host is fixed.
 var collabDecidePages = map[string]collabDecidePage{
 	"mctl_request_collab_invitation": {"/collab/invitations/", collabInvitationIDRe},
 	"mctl_request_collab_grant":      {"/collab/grants/", collabGrantIDRe},
@@ -182,22 +186,76 @@ func collabDecideURLValid(raw, tool string) bool {
 	return ok && page.id.MatchString(id)
 }
 
-// collabCheckDecideURL refuses a REST body whose decide_url is not the decide
-// page of a record of the kind the tool creates. needURL also refuses a body
-// without one.
-func collabCheckDecideURL(body []byte, tool string, needURL bool) *mcplib.CallToolResult {
-	var v struct {
-		DecideURL *string `json:"decide_url"`
+// collabDecideURLs reads every member of a REST body that is named decide_url,
+// in any spelling of the case, a repeated one included: top holds the values of
+// the top-level object, nested reports one anywhere deeper. An empty body has
+// none. A body that is not exactly one JSON value is an error: what it carries
+// was not observed.
+func collabDecideURLs(body []byte) (top []any, nested bool, err error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, false, nil
 	}
-	_ = json.Unmarshal(body, &v)
-	if v.DecideURL == nil {
-		if needURL {
-			return mcplib.NewToolResultError("collab_decide_url_untrusted: the response carries no decide_url")
+	if !json.Valid(body) {
+		return nil, false, errors.New("not one JSON value")
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber() // no number is out of range here
+	// object[i] tells whether the i-th open container is an object; wantKey
+	// whether the next token of the innermost object is a member name.
+	var object []bool
+	wantKey := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return top, nested, nil
 		}
-		return nil
+		if err != nil {
+			return nil, false, err
+		}
+		if name, ok := tok.(string); ok && wantKey {
+			wantKey = false
+			if !strings.EqualFold(name, "decide_url") {
+				continue
+			}
+			var v any
+			if err := dec.Decode(&v); err != nil {
+				return nil, false, err
+			}
+			if len(object) == 1 {
+				top = append(top, v)
+			} else {
+				nested = true
+			}
+		} else if d, ok := tok.(json.Delim); ok && (d == '{' || d == '[') {
+			object = append(object, d == '{')
+			wantKey = d == '{'
+			continue
+		} else if ok {
+			object = object[:len(object)-1]
+		}
+		wantKey = len(object) > 0 && object[len(object)-1]
 	}
-	if !collabDecideURLValid(*v.DecideURL, tool) {
+}
+
+// collabCheckDecideURL refuses a REST body with a decide_url that is not, at the
+// top level, the decide page of a record of the kind the tool creates, and one
+// that cannot be read for it. A tool without a page therefore relays none.
+// needURL also refuses a body without one.
+func collabCheckDecideURL(body []byte, tool string, needURL bool) *mcplib.CallToolResult {
+	top, nested, err := collabDecideURLs(body)
+	if err != nil {
+		return mcplib.NewToolResultError("collab_decide_url_untrusted: the response could not be read for a decide_url")
+	}
+	untrusted := nested
+	for _, v := range top {
+		s, ok := v.(string)
+		untrusted = untrusted || !ok || !collabDecideURLValid(s, tool)
+	}
+	if untrusted {
 		return mcplib.NewToolResultError("collab_decide_url_untrusted: the response decide_url is not a Connect decide page")
+	}
+	if needURL && len(top) == 0 {
+		return mcplib.NewToolResultError("collab_decide_url_untrusted: the response carries no decide_url")
 	}
 	return nil
 }
@@ -213,10 +271,8 @@ func (s *Server) collabCall(ctx context.Context, rt collabRoute, vars map[string
 		return mcplib.NewToolResultError(err.Error()), nil
 	}
 	_, needURL := collabDecidePages[rt.tool]
-	if needURL || rt.class == collabClassRequest {
-		if errRes := collabCheckDecideURL(out, rt.tool, needURL); errRes != nil {
-			return errRes, nil
-		}
+	if errRes := collabCheckDecideURL(out, rt.tool, needURL); errRes != nil {
+		return errRes, nil
 	}
 	if needURL {
 		// The first block is the REST body unchanged; the second is a fixed

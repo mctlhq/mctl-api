@@ -111,9 +111,48 @@ func TestCollabDecideURLRequiredByTable(t *testing.T) {
 	if res := call("mctl_ask_collab_question", collabClassRequest); res.IsError || len(res.Content) != 1 {
 		t.Errorf("a tool without a page: error=%v blocks=%d", res.IsError, len(res.Content))
 	}
-	body = `{"id":"x","decide_url":"` + collabTestPages["mctl_stage_collab_reply"] + `"}`
-	if res := call("mctl_ask_collab_question", collabClassRequest); !res.IsError {
-		t.Error("a tool without a page relayed a decide_url")
+	// No tool without a page relays one, whatever its class, wherever it is.
+	own := `"decide_url":"` + collabTestPages["mctl_stage_collab_reply"] + `"`
+	for _, class := range []string{collabClassRequest, collabClassRead, collabClassDeescalate} {
+		for _, b := range []string{
+			`{"id":"x",` + own + `}`,
+			`{"decide_url":"https://evil.example/x"}`,
+			`{"Decide_URL":"https://evil.example/x"}`,
+			`{"items":[{"id":"x",` + own + `}]}`,
+			`[{` + own + `}]`,
+			`{"decide_url":7}`,
+			`{"decide_url":null}`,
+			// What cannot be read is not known to carry none.
+			`{"decide_url":"https://evil.example/x"`,
+			`{} {"decide_url":"https://evil.example/x"}`,
+			`not json`,
+		} {
+			body = b
+			if res := call("mctl_ask_collab_question", class); !res.IsError {
+				t.Errorf("a tool without a page (%s) relayed %s", class, b)
+			}
+		}
+		// A value that only mentions the name is not a member of that name.
+		for _, b := range []string{``, `[]`, `{"title":"decide_url","a":["decide_url",{"b":"decide_url"}],"n":1e999}`} {
+			body = b
+			if res := call("mctl_ask_collab_question", class); res.IsError || len(res.Content) != 1 {
+				t.Errorf("a tool without a page (%s) refused %q", class, b)
+			}
+		}
+	}
+	// A tool with a page takes its own page at the top level and nothing else:
+	// not a second member of the name, not one deeper.
+	for _, b := range []string{
+		`{"decide_url":"https://evil.example/x",` + own + `}`,
+		`{` + own + `,"decide_url":"https://evil.example/x"}`,
+		`{` + own + `,"item":{` + own + `}}`,
+		`{"item":{` + own + `}}`,
+		``,
+	} {
+		body = b
+		if res := call("mctl_stage_collab_reply", collabClassRequest); !res.IsError {
+			t.Errorf("a tool with a page accepted %q", b)
+		}
 	}
 }
 
