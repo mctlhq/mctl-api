@@ -102,8 +102,10 @@ func documentsOf(in StageInput) []storedDocument {
 // releases nothing to anyone else. RetainDays zero means the maximum, 30.
 //
 // A replay of (actor, key) with the same arguments returns the stored record in
-// its current state; with other arguments it is ErrIdempotencyConflict. A
-// non-owner is ErrNotOwner if an active member and ErrNotFound otherwise.
+// its current state; with other arguments it is ErrIdempotencyConflict. Like
+// the preview, a replay releases Sources only of a live stage or publication,
+// and only if every stored byte still matches the digests. A non-owner is
+// ErrNotOwner if an active member and ErrNotFound otherwise.
 func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, error) {
 	if in.RetainDays == 0 {
 		in.RetainDays = MaxSnapshotRetainDays
@@ -121,9 +123,14 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 	docs := documentsOf(in)
 	slices.SortFunc(docs, func(a, b storedDocument) int { return compareSources(a.Source, b.Source) })
 
-	var out Snapshot
+	var (
+		out      Snapshot
+		replayed snapshotRow
+		stored   []storedDocument
+		release  bool // the stored sources of a replay
+	)
 	err = s.withFence(ctx, in.ProjectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		out = Snapshot{}
+		out, replayed, stored, release = Snapshot{}, snapshotRow{}, nil, false
 		if err := projectRelation(ctx, tx, p, in.Actor); err != nil {
 			return err
 		}
@@ -137,13 +144,14 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 			if prev.RequestDigest != request {
 				return ErrIdempotencyConflict
 			}
-			sources, err := listSources(ctx, tx, prev.ID)
-			if err != nil {
-				return err
-			}
-			out = prev.ownerSnapshot(p, sources, now)
+			out = prev.ownerSnapshot(p, nil, now)
 			out.Replayed = true
-			return nil
+			if !releasable(out.EffectiveState) {
+				return nil
+			}
+			replayed, release = prev, true
+			stored, err = readDocuments(ctx, tx, prev.ID)
+			return err
 		case !errors.Is(err, pgx.ErrNoRows):
 			return fmt.Errorf("collab: idempotency lookup: %w", err)
 		}
@@ -156,6 +164,12 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 	})
 	if err != nil {
 		return Snapshot{}, err
+	}
+	if release {
+		if err := replayed.verify(stored); err != nil {
+			return Snapshot{}, err
+		}
+		out.Sources = sourcesOf(stored)
 	}
 	return out, nil
 }
@@ -251,13 +265,12 @@ func compareSources(a, b Source) int {
 // projectOfSnapshot binds a record-addressed call of the owner without taking
 // a lock: a project's owner and a snapshot's project never change. A malformed
 // or unknown id is ErrNotFound and any other signer ErrWrongSigner; the pages
-// answer both with the one not-found page.
+// answer both with the one not-found page. ctx carries the budget of the whole
+// call, which the fence that follows shares.
 func (s *Store) projectOfSnapshot(ctx context.Context, id, signer string) (string, error) {
 	if !csnRe.MatchString(id) || !validPrincipal(signer) {
 		return "", ErrNotFound
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
 	var projectID, owner string
 	err := s.pool.QueryRow(ctx, `SELECT p.id, p.owner_principal FROM collab_snapshots s
 		JOIN collab_projects p ON p.id = s.project_id WHERE s.id = $1`, id).Scan(&projectID, &owner)
@@ -278,6 +291,8 @@ func (s *Store) projectOfSnapshot(ctx context.Context, id, signer string) (strin
 // Contents are released only for a live stage or publication of a live project,
 // and only if every stored byte still matches the digests.
 func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer string) (SnapshotPreview, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer)
 	if err != nil {
 		return SnapshotPreview{}, err
@@ -294,8 +309,7 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		if row, err = getSnapshot(ctx, tx, p.ID, snapshotID); err != nil {
 			return err
 		}
-		state := row.effectiveState(now)
-		live = p.ArchivedAt == nil && (state == SnapshotStateStaged || state == SnapshotStatePublished)
+		live = p.ArchivedAt == nil && releasable(row.effectiveState(now))
 		if live {
 			if docs, err = readDocuments(ctx, tx, row.ID); err != nil {
 				return err
@@ -368,6 +382,8 @@ func (s *Store) audienceGrants(ctx context.Context, tx pgx.Tx, projectID string,
 // ErrStateConflict, a changed audience member ErrNotMember. A replay succeeds
 // only while the snapshot is still effectively published with that digest.
 func (s *Store) PublishSnapshot(ctx context.Context, snapshotID, signer, expectedManifestDigest string) (Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer)
 	if err != nil {
 		return Snapshot{}, err
@@ -442,7 +458,7 @@ func (s *Store) publishStage(ctx context.Context, tx pgx.Tx, p *Project, row *sn
 		return err
 	}
 	for _, ref := range current {
-		if err := s.endSnapshot(ctx, tx, p, ref, SnapshotStateSuperseded, now); err != nil {
+		if err := s.endSnapshots(ctx, tx, p, []snapshotEnd{{ref.ID, ref.State, SnapshotStateSuperseded}}, now); err != nil {
 			return err
 		}
 		if err := s.appendEvent(ctx, tx, p, eventSnapshotSuperseded, signer, "",
@@ -470,6 +486,8 @@ func (s *Store) publishStage(ctx context.Context, tx pgx.Tx, p *Project, row *sn
 // stage can be discarded too. A repeat returns the record as replayed; any
 // other state is ErrStateConflict.
 func (s *Store) DiscardSnapshot(ctx context.Context, snapshotID, signer string) (Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer)
 	if err != nil {
 		return Snapshot{}, err
@@ -490,7 +508,7 @@ func (s *Store) DiscardSnapshot(ctx context.Context, snapshotID, signer string) 
 		default:
 			return ErrStateConflict
 		}
-		if err := s.endSnapshot(ctx, tx, p, snapshotStateRef{ID: row.ID, State: row.State}, SnapshotStateDiscarded, now); err != nil {
+		if err := s.endSnapshots(ctx, tx, p, []snapshotEnd{{row.ID, row.State, SnapshotStateDiscarded}}, now); err != nil {
 			return err
 		}
 		if row, err = getSnapshot(ctx, tx, p.ID, snapshotID); err != nil {
@@ -506,14 +524,15 @@ func (s *Store) DiscardSnapshot(ctx context.Context, snapshotID, signer string) 
 }
 
 // UnshareProject withdraws the published snapshot and discards every stage of
-// the project that still holds content, in one transaction. When it returns,
-// nothing in the project is published or publishable as of that commit. Only
-// the owner may call it; it needs neither the owner role nor a live project. A
-// repeat returns an empty result. Content already delivered cannot be recalled.
+// the project, those the purge has already emptied included, in one
+// transaction. When it returns, nothing in the project is published or
+// publishable as of that commit. Only the owner may call it; it needs neither
+// the owner role nor a live project. A repeat returns an empty result. Content
+// already delivered cannot be recalled.
 //
-// A stage the purge has already emptied stays as it is: it can never be
-// published, and such rows accumulate for ever, so touching them would in time
-// push the call past its budget and leave the publication in place.
+// Emptied stages accumulate until an unshare discards them, so the number of
+// statements must not grow with the number of rows: otherwise the history would
+// in time push the call past its budget and leave the publication in place.
 func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (UnshareResult, error) {
 	if !projectRe.MatchString(projectID) || !validPrincipal(actor) {
 		return UnshareResult{}, ErrInvalid
@@ -525,12 +544,13 @@ func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (Un
 			return err
 		}
 		refs, err := collectStateRefs(tx.Query(ctx, `SELECT id, state FROM collab_snapshots
-			WHERE project_id = $1 AND (state = 'published' OR (state = 'staged' AND ended_at IS NULL))
-			ORDER BY id`, p.ID))
+			WHERE project_id = $1 AND state IN ('staged','published') ORDER BY id`, p.ID))
 		if err != nil {
 			return err
 		}
-		for _, ref := range refs {
+		ends := make([]snapshotEnd, len(refs))
+		events := make([]snapshotEvent, len(refs))
+		for i, ref := range refs {
 			state, kind := SnapshotStateDiscarded, eventSnapshotDiscarded
 			if ref.State == SnapshotStatePublished {
 				state, kind = SnapshotStateUnshared, eventSnapshotUnshared
@@ -538,14 +558,13 @@ func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (Un
 			} else {
 				out.Discarded = append(out.Discarded, ref.ID)
 			}
-			if err := s.endSnapshot(ctx, tx, p, ref, state, now); err != nil {
-				return err
-			}
-			if err := s.appendEvent(ctx, tx, p, kind, actor, "", map[string]any{"snapshot_id": ref.ID}); err != nil {
-				return err
-			}
+			ends[i] = snapshotEnd{ref.ID, ref.State, state}
+			events[i] = snapshotEvent{kind, map[string]any{"snapshot_id": ref.ID}}
 		}
-		return nil
+		if err := s.endSnapshots(ctx, tx, p, ends, now); err != nil {
+			return err
+		}
+		return s.appendSnapshotEvents(ctx, tx, p, actor, events)
 	})
 	if err != nil {
 		return UnshareResult{}, err

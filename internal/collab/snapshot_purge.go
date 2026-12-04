@@ -26,9 +26,9 @@ import (
 // purgeActor is the actor of the events the purge appends: no principal acts.
 const purgeActor = "system:purge"
 
-// purgeBatch is how many snapshots of a project one fence of the purge ends.
-// Each costs several statements and the fence has the budget of one call, so a
-// backlog ended in one transaction could outgrow it and never shrink.
+// purgeBatch is the most snapshots of a project one fence of the purge ends.
+// The fence has the budget of one call, so a backlog ended in one transaction
+// could outgrow it and never shrink.
 const purgeBatch = 100
 
 // duePredicate selects the snapshots of a project whose content must go: all
@@ -96,33 +96,43 @@ func (s *Store) purgeCandidates(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// purgeProject ends everything due in a project, a batch at a time. The count
-// covers the committed batches, also when a later one fails.
+// purgeProject ends everything due in a project, a batch at a time. A batch
+// that runs out of the call budget is tried again at a tenth of its size, down
+// to one snapshot, so that a slow database still lets the backlog shrink. The
+// count covers the batches known to be committed, also when a later one fails.
 func (s *Store) purgeProject(ctx context.Context, projectID string) (int64, error) {
 	var total int64
+	limit := purgeBatch
 	for {
-		n, err := s.purgeProjectBatch(ctx, projectID)
+		n, err := s.purgeProjectBatch(ctx, projectID, limit)
 		total += n
+		switch {
+		case err == nil && n < int64(limit):
+			return total, nil
 		// An ended row is no longer due, so every full batch makes progress.
-		if err != nil || n < purgeBatch {
+		case err == nil:
+		case limit > 1 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
+			limit = max(1, limit/10)
+		default:
 			return total, err
 		}
 	}
 }
 
-// purgeProjectBatch ends up to purgeBatch due snapshots of a project in one
-// fence.
-func (s *Store) purgeProjectBatch(ctx context.Context, projectID string) (int64, error) {
+// purgeProjectBatch ends up to limit due snapshots of a project in one fence.
+func (s *Store) purgeProjectBatch(ctx context.Context, projectID string, limit int) (int64, error) {
 	var n int64
 	err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		n = 0
 		archived := p.ArchivedAt != nil
 		refs, err := collectStateRefs(tx.Query(ctx, `SELECT s.id, s.state FROM collab_snapshots s
-			WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 ORDER BY s.id LIMIT $4`, now, p.ID, archived, purgeBatch))
+			WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 ORDER BY s.id LIMIT $4`, now, p.ID, archived, limit))
 		if err != nil {
 			return err
 		}
-		for _, ref := range refs {
+		ends := make([]snapshotEnd, len(refs))
+		events := make([]snapshotEvent, len(refs))
+		for i, ref := range refs {
 			state := ref.State
 			switch {
 			case archived && ref.State == SnapshotStatePublished:
@@ -130,16 +140,14 @@ func (s *Store) purgeProjectBatch(ctx context.Context, projectID string) (int64,
 			case archived:
 				state = SnapshotStateDiscarded
 			}
-			if err := s.endSnapshot(ctx, tx, p, ref, state, now); err != nil {
-				return err
-			}
-			if err := s.appendEvent(ctx, tx, p, eventSnapshotPurged, purgeActor, "",
-				map[string]any{"snapshot_id": ref.ID, "state": state, "archived": archived}); err != nil {
-				return err
-			}
-			n++
+			ends[i] = snapshotEnd{ref.ID, ref.State, state}
+			events[i] = snapshotEvent{eventSnapshotPurged, map[string]any{"snapshot_id": ref.ID, "state": state, "archived": archived}}
 		}
-		return nil
+		if err := s.endSnapshots(ctx, tx, p, ends, now); err != nil {
+			return err
+		}
+		n = int64(len(refs))
+		return s.appendSnapshotEvents(ctx, tx, p, purgeActor, events)
 	})
 	if err != nil {
 		return 0, err

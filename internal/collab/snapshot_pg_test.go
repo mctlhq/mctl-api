@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1554,9 +1555,9 @@ func TestPGSnapshotPurge(t *testing.T) {
 	}
 }
 
-// A stage whose content the purge removed is history: unshare leaves it alone,
-// so its cost does not grow with every stage that ever expired.
-func TestPGSnapshotUnshareLeavesPurgedStages(t *testing.T) {
+// Unshare discards every stage, those the purge has emptied too, and however
+// many of them there are it still fits the budget of the call.
+func TestPGSnapshotUnshareDiscardsPurgedStages(t *testing.T) {
 	e := newSnapEnv(t)
 	ctx := context.Background()
 	p, m := e.setup()
@@ -1567,6 +1568,9 @@ func TestPGSnapshotUnshareLeavesPurgedStages(t *testing.T) {
 	if n, err := e.s.PurgeSnapshotContent(ctx); err != nil || n != 3 {
 		t.Fatalf("purge: %d %v", n, err)
 	}
+	// Years of expired and purged stages.
+	const history = 4000
+	e.backlog(purged[0].ID, history)
 	endedAt := func(id string) string { return e.scalar(`SELECT ended_at FROM collab_snapshots WHERE id = $1`, id) }
 	stamps := []string{endedAt(purged[0].ID), endedAt(purged[1].ID)}
 	expired := e.stage(p, m)
@@ -1575,27 +1579,34 @@ func TestPGSnapshotUnshareLeavesPurgedStages(t *testing.T) {
 	live := e.stage(p, m)
 	events := e.eventCount(p.ID)
 
-	got, err := e.s.UnshareProject(ctx, p.ID, e.owner)
+	s := e.store(e.params, WithSnapshots(), WithTimeout(defaultTimeout))
+	got, err := s.UnshareProject(ctx, p.ID, e.owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{expired.ID, live.ID}
-	slices.Sort(want)
-	if !slices.Equal(got.Unshared, []string{published.ID}) || !slices.Equal(got.Discarded, want) {
-		t.Fatalf("result: %+v", got)
+	if !slices.Equal(got.Unshared, []string{published.ID}) || len(got.Discarded) != history+4 {
+		t.Fatalf("result: %v, %d discarded", got.Unshared, len(got.Discarded))
 	}
-	if e.allDocuments(p.ID) != "0" || e.eventCount(p.ID) != events+3 {
+	for _, id := range []string{purged[0].ID, purged[1].ID, expired.ID, live.ID} {
+		if !slices.Contains(got.Discarded, id) {
+			t.Fatalf("not discarded: %s", id)
+		}
+	}
+	if e.allDocuments(p.ID) != "0" || e.eventCount(p.ID) != events+history+5 ||
+		e.scalar(`SELECT count(*) FROM collab_snapshots WHERE project_id = $1 AND (state IN ('staged','published') OR ended_at IS NULL)`, p.ID) != "0" {
 		t.Fatalf("documents %s, events %d", e.allDocuments(p.ID), e.eventCount(p.ID)-events)
 	}
-	for i, s := range purged {
-		if e.state(s.ID) != SnapshotStateStaged || endedAt(s.ID) != stamps[i] {
-			t.Fatalf("purged stage touched: %s %s", e.state(s.ID), endedAt(s.ID))
+	for i, snap := range purged {
+		// The content went when the purge removed it.
+		if e.state(snap.ID) != SnapshotStateDiscarded || endedAt(snap.ID) != stamps[i] {
+			t.Fatalf("purged stage: %s %s", e.state(snap.ID), endedAt(snap.ID))
 		}
-		// Not publishable, even by a replica whose clock lags.
-		e.advance(-9 * 24 * time.Hour)
-		_, err := tryPublish(e.s, s)
-		wantErr(t, err, ErrExpired)
-		e.advance(9 * 24 * time.Hour)
+		_, err := tryPublish(e.s, snap)
+		wantErr(t, err, ErrStateConflict)
+	}
+	again, err := s.UnshareProject(ctx, p.ID, e.owner)
+	if err != nil || again.Unshared != nil || again.Discarded != nil || e.eventCount(p.ID) != events+history+5 {
+		t.Fatalf("repeat: %+v %v", again, err)
 	}
 	// A purged publication is still the published row, so unshare withdraws it.
 	got, err = e.s.UnshareProject(ctx, q.ID, e.owner)
@@ -1847,4 +1858,323 @@ func TestPGSnapshotStageKeyShape(t *testing.T) {
 	if got := e.snapshotRows(p.ID); got != "0" {
 		t.Fatalf("a refused key stored a row: %q", got)
 	}
+}
+
+// A stage replay releases what the preview releases: sources only of a live
+// record, and only if the stored rows still match its manifest.
+func TestPGSnapshotStageReplaySources(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	in := stageInput(p, m)
+	first, err := e.s.StageSnapshot(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := func(in StageInput) (Snapshot, error) { return e.s.StageSnapshot(ctx, in) }
+	tombstone := func(what string, in StageInput, id, state string) {
+		t.Helper()
+		got, err := replay(in)
+		if err != nil || !got.Replayed || got.ID != id || got.State != state || got.EffectiveState != StateExpired ||
+			got.Sources != nil || got.ManifestDigest == "" || got.AudienceCount != 1 || got.Owner == nil {
+			t.Fatalf("%s: sources %+v, %+v %v", what, got.Sources, got, err)
+		}
+	}
+	// A live record whose stored rows no longer match releases nothing.
+	broken := func(what string, in StageInput) {
+		t.Helper()
+		got, err := replay(in)
+		if !errors.Is(err, ErrDigestMismatch) || !isZeroSnapshot(got) {
+			t.Fatalf("%s: sources %+v, %v", what, got.Sources, err)
+		}
+	}
+	tamper := []struct{ name, sql, undo string }{
+		{"content", `UPDATE collab_snapshot_documents SET content = convert_to('omega', 'UTF8') WHERE snapshot_id = $1 AND path = 'docs/b.md'`,
+			`UPDATE collab_snapshot_documents SET content = convert_to('beta', 'UTF8') WHERE snapshot_id = $1 AND path = 'docs/b.md'`},
+		{"path", `UPDATE collab_snapshot_documents SET path = 'docs/c.md' WHERE snapshot_id = $1 AND path = 'docs/b.md'`,
+			`UPDATE collab_snapshot_documents SET path = 'docs/b.md' WHERE snapshot_id = $1 AND path = 'docs/c.md'`},
+		{"missing document", `CREATE TABLE kept AS SELECT * FROM collab_snapshot_documents WHERE path = 'docs/b.md';
+			DELETE FROM collab_snapshot_documents WHERE path = 'docs/b.md'`,
+			`INSERT INTO collab_snapshot_documents SELECT * FROM kept; DROP TABLE kept`},
+	}
+	for _, published := range []bool{false, true} {
+		if published {
+			e.publish(first)
+		}
+		for _, c := range tamper {
+			if c.name == "missing document" {
+				e.exec(c.sql)
+			} else {
+				e.exec(c.sql, first.ID)
+			}
+			broken(fmt.Sprintf("%s, published %v", c.name, published), in)
+			if c.name == "missing document" {
+				e.exec(c.undo)
+			} else {
+				e.exec(c.undo, first.ID)
+			}
+			if got, err := replay(in); err != nil || !slices.Equal(got.Sources, first.Sources) {
+				t.Fatalf("restored %s: %+v %v", c.name, got.Sources, err)
+			}
+		}
+	}
+
+	// Past its time the record still replays, as a tombstone: before the
+	// purge as after it.
+	other := stageInput(p, m)
+	staged, err := replay(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.advance(SnapshotStageTTL)
+	tombstone("expired stage", other, staged.ID, SnapshotStateStaged)
+	e.advance(7 * 24 * time.Hour)
+	tombstone("retired publication", in, first.ID, SnapshotStatePublished)
+	if e.documents(staged.ID) != "2" || e.documents(first.ID) != "2" {
+		t.Fatal("a replay deleted")
+	}
+	if n, err := e.s.PurgeSnapshotContent(ctx); err != nil || n != 2 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	tombstone("purged stage", other, staged.ID, SnapshotStateStaged)
+	tombstone("purged publication", in, first.ID, SnapshotStatePublished)
+}
+
+// backlog adds n copies of the stage id, documents included, that sort after it.
+func (e *snapEnv) backlog(id string, n int) {
+	e.t.Helper()
+	e.exec(`INSERT INTO collab_snapshots (id, project_id, created_by, state, base_version, salt, manifest_digest, request_digest,
+		idempotency_key, audience, retain_days, document_count, total_bytes, created_at, stage_expires_at, ended_at)
+		SELECT id || '-' || to_char(g, 'FM000000'), project_id, created_by, state, base_version, salt, manifest_digest, request_digest,
+		idempotency_key || '-' || g, audience, retain_days, document_count, total_bytes, created_at, stage_expires_at, ended_at
+		FROM collab_snapshots, generate_series(1, $2::int) g WHERE id = $1`, id, n)
+	e.exec(`INSERT INTO collab_snapshot_documents (snapshot_id, source_id, path, section, revision, kind, classification, size, lines, content_sha256, content)
+		SELECT snapshot_id || '-' || to_char(g, 'FM000000'), source_id, path, section, revision, kind, classification, size, lines, content_sha256, content
+		FROM collab_snapshot_documents, generate_series(1, $2::int) g WHERE snapshot_id = $1`, id, n)
+}
+
+// slow makes every statement, or every row, of the writes that end a snapshot
+// take d.
+func (e *snapEnv) slow(level string, d time.Duration, events ...string) {
+	e.t.Helper()
+	e.exec(fmt.Sprintf(`CREATE OR REPLACE FUNCTION %s.slow() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN PERFORM pg_sleep(%f); RETURN COALESCE(NEW, OLD); END $$`, e.schema, d.Seconds()))
+	for i, event := range events {
+		e.exec(fmt.Sprintf(`CREATE TRIGGER slow_%d BEFORE %s FOR EACH %s EXECUTE FUNCTION %s.slow()`, i, event, level, e.schema))
+	}
+}
+
+// Ending many snapshots takes a number of statements that does not grow with
+// them. Each write statement costs 60ms here, as a distant database would: one
+// kind of write issued per row would alone take a full batch past the call
+// budget.
+func TestPGSnapshotBacklogFitsTheCallBudget(t *testing.T) {
+	for _, call := range []string{"unshare", "purge"} {
+		t.Run(call, func(t *testing.T) {
+			e := newSnapEnv(t)
+			ctx := context.Background()
+			p, m := e.setup()
+			published := e.publish(e.stage(p, m))
+			first := e.stage(p, m)
+			e.backlog(first.ID, purgeBatch-1)
+			e.advance(8 * 24 * time.Hour) // all of it is due, none purged
+			s := e.store(e.params, WithSnapshots(), WithTimeout(defaultTimeout))
+			e.slow("STATEMENT", 60*time.Millisecond, "UPDATE ON collab_snapshots", "DELETE ON collab_snapshot_documents", "INSERT ON collab_events")
+			events := e.eventCount(p.ID)
+			calls := watchEnded(t, nil)
+			var fences atomic.Int32
+			s.fenceHook = func(point string) {
+				if point == fencePointLocked {
+					fences.Add(1)
+				}
+			}
+			// The purge needs its two batches and no retry at a smaller size.
+			want := int32(1)
+			if call == "purge" {
+				want = 2
+			}
+			if call == "unshare" {
+				got, err := s.UnshareProject(ctx, p.ID, e.owner)
+				if err != nil || !slices.Equal(got.Unshared, []string{published.ID}) || len(got.Discarded) != purgeBatch ||
+					!slices.IsSorted(got.Discarded) {
+					t.Fatalf("unshare: %d %v", len(got.Discarded), err)
+				}
+			} else if n, err := s.PurgeSnapshotContent(ctx); err != nil || n != purgeBatch+1 {
+				t.Fatalf("purge: %d %v", n, err)
+			}
+			if e.allDocuments(p.ID) != "0" || e.eventCount(p.ID) != events+purgeBatch+1 || len(calls()) != 1 || fences.Load() != want {
+				t.Fatalf("documents %s, events %d, calls %d, fences %d", e.allDocuments(p.ID), e.eventCount(p.ID)-events, len(calls()), fences.Load())
+			}
+			// One event each, numbered without gaps.
+			if got := e.scalar(`SELECT (count(DISTINCT detail->>'snapshot_id') FILTER (WHERE kind IN ('snapshot_discarded','snapshot_unshared','snapshot_purged'))) || ' ' || (MAX(seq) - count(*))
+				FROM collab_events WHERE project_id = $1`, p.ID); got != fmt.Sprintf("%d 0", purgeBatch+1) {
+				t.Fatalf("events: %s", got)
+			}
+		})
+	}
+}
+
+// A database too slow for a full batch is purged in smaller ones. Unshare stays
+// one transaction: it fails as a whole and changes nothing.
+func TestPGSnapshotPurgeShrinksTimedOutBatches(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	published := e.publish(e.stage(p, m))
+	first := e.stage(p, m)
+	e.backlog(first.ID, purgeBatch-1)
+	e.advance(8 * 24 * time.Hour)
+	s := e.store(e.params, WithSnapshots(), WithTimeout(time.Second))
+	e.slow("ROW", 20*time.Millisecond, "UPDATE ON collab_snapshots")
+	events := e.eventCount(p.ID)
+
+	got, err := s.UnshareProject(ctx, p.ID, e.owner)
+	if !errors.Is(err, context.DeadlineExceeded) || got.Unshared != nil || got.Discarded != nil {
+		t.Fatalf("unshare: %+v %v", got, err)
+	}
+	if e.published(p.ID) != published.ID || e.allDocuments(p.ID) != fmt.Sprint(2*(purgeBatch+1)) || e.eventCount(p.ID) != events {
+		t.Fatalf("a failed unshare changed something: %s", e.allDocuments(p.ID))
+	}
+
+	n, err := s.PurgeSnapshotContent(ctx)
+	if err != nil || n != purgeBatch+1 || e.allDocuments(p.ID) != "0" || e.eventCount(p.ID) != events+purgeBatch+1 {
+		t.Fatalf("purge: %d %v, documents %s", n, err, e.allDocuments(p.ID))
+	}
+}
+
+// A database too slow even for one snapshot is a failure of the purge, which
+// gives up on the project.
+func TestPGSnapshotPurgeGivesUpOnATimeout(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	snap := e.stage(p, m)
+	e.advance(SnapshotStageTTL)
+	s := e.store(e.params, WithSnapshots(), WithTimeout(300*time.Millisecond))
+	e.slow("ROW", time.Second, "UPDATE ON collab_snapshots")
+	done := make(chan error, 1)
+	var n int64
+	go func() {
+		var err error
+		n, err = s.PurgeSnapshotContent(ctx)
+		done <- err
+	}()
+	err := recv(t, done)
+	if !errors.Is(err, context.DeadlineExceeded) || n != 0 || e.ended(snap.ID) || e.documents(snap.ID) != "2" {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+}
+
+// A record-addressed call has one budget: what looking the record up took is
+// gone for the fence.
+func TestPGSnapshotRecordCallsHaveOneBudget(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p, m := e.setup()
+	// The lookup uses most of the budget; the project row is freed only after
+	// all of it, but before a fence with a budget of its own would give up.
+	const budget, lookup, held = 3 * time.Second, 2400 * time.Millisecond, 3500 * time.Millisecond
+	s := e.store(e.params, WithSnapshots(), WithTimeout(budget))
+	for _, c := range []struct {
+		name string
+		call func(Snapshot) error
+	}{
+		{"preview", func(snap Snapshot) error { _, err := s.GetSnapshotPreviewFor(ctx, snap.ID, e.owner); return err }},
+		{"publish", func(snap Snapshot) error { _, err := tryPublish(s, snap); return err }},
+		{"discard", func(snap Snapshot) error { _, err := s.DiscardSnapshot(ctx, snap.ID, e.owner); return err }},
+	} {
+		snap := e.stage(p, m)
+		row := e.lockRow(p.ID)
+		table, err := e.s.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = table.Rollback(context.Background()) })
+		if _, err := table.Exec(ctx, `LOCK TABLE collab_snapshots IN ACCESS EXCLUSIVE MODE`); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() { done <- c.call(snap) }()
+		e.waitForLockWaiter()
+		time.Sleep(time.Until(start.Add(lookup)))
+		if err := table.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Until(start.Add(held)))
+		if err := row.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := recv(t, done); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if e.state(snap.ID) != SnapshotStateStaged || e.documents(snap.ID) != "2" {
+			t.Errorf("%s out of budget changed the stage: %s", c.name, e.state(snap.ID))
+		}
+		if _, err := e.s.UnshareProject(ctx, p.ID, e.owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A replay is the owner's own record: who of the audience has since left or
+// rejoined changes what can be published and read, not what a replay answers
+// (contract C13). Nobody but the owner gets one.
+func TestPGSnapshotReplayAfterAudienceChange(t *testing.T) {
+	e := newSnapEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	kept, leaver := e.member(p), e.member(p)
+	publishedIn := stageInput(p, kept, leaver)
+	published, err := e.s.StageSnapshot(ctx, publishedIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.publish(published)
+	stagedIn := stageInput(p, kept, leaver)
+	staged, err := e.s.StageSnapshot(ctx, stagedIn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		events := e.eventCount(p.ID)
+		for in, want := range map[*StageInput]Snapshot{&publishedIn: published, &stagedIn: staged} {
+			got, err := e.s.StageSnapshot(ctx, *in)
+			if err != nil || !got.Replayed || got.ID != want.ID || !slices.Equal(got.Sources, want.Sources) {
+				t.Fatalf("%s: stage replay: %+v %v", when, got, err)
+			}
+			preview, err := e.s.GetSnapshotPreviewFor(ctx, want.ID, e.owner)
+			if err != nil || !slices.Equal(preview.Snapshot.Sources, want.Sources) {
+				t.Fatalf("%s: preview: %+v %v", when, preview, err)
+			}
+		}
+		// The publication happened; its replay says so.
+		if got := e.publish(published); !got.Replayed || got.Version != 1 || !slices.Equal(got.Sources, published.Sources) {
+			t.Fatalf("%s: publish replay: %+v", when, got)
+		}
+		// The stage names a membership that no longer exists.
+		_, err := tryPublish(e.s, staged)
+		wantErr(t, err, ErrNotMember)
+		// No member, current or rejoined, gets a replay.
+		in := stagedIn
+		in.Actor = leaver
+		got, err := e.s.StageSnapshot(ctx, in)
+		if err == nil || !isZeroSnapshot(got) {
+			t.Fatalf("%s: replayed to a non-owner: %+v", when, got)
+		}
+		got, err = e.s.PublishSnapshot(ctx, published.ID, leaver, published.ManifestDigest)
+		if !errors.Is(err, ErrWrongSigner) || !isZeroSnapshot(got) {
+			t.Fatalf("%s: publish replay to a non-owner: %+v %v", when, got, err)
+		}
+		if e.eventCount(p.ID) != events || e.published(p.ID) != published.ID {
+			t.Fatalf("%s: a replay wrote", when)
+		}
+	}
+	if _, err := e.s.RemoveMember(ctx, p.ID, leaver, e.owner); err != nil {
+		t.Fatal(err)
+	}
+	check("removed")
+	e.join(p, leaver)
+	check("rejoined")
 }

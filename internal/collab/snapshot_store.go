@@ -24,7 +24,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// Rows of the snapshot tables and the one transition that ends a snapshot.
+// Rows of the snapshot tables and the one transition that ends snapshots.
 // Every function that takes a pgx.Tx runs under the project row lock.
 
 const snapshotCols = `id, project_id, created_by, state, version, base_version, salt, manifest_digest, request_digest,
@@ -110,6 +110,13 @@ func (r snapshotRow) principals() []string {
 	return out
 }
 
+// releasable reports whether a snapshot in the effective state may show its
+// sources. An ended or expired one is shown as metadata only, whether or not
+// its documents are already deleted.
+func releasable(effectiveState string) bool {
+	return effectiveState == SnapshotStateStaged || effectiveState == SnapshotStatePublished
+}
+
 // snapshot is the view of the row without the owner facts: what any reader of
 // it may see.
 func (r snapshotRow) snapshot(p *Project, sources []Source, now time.Time) Snapshot {
@@ -142,23 +149,6 @@ const sourceCols = `source_id, path, section, revision, kind, classification, si
 
 // sourceOrder lists documents the way a person reads them.
 const sourceOrder = ` ORDER BY path COLLATE "C", section COLLATE "C"`
-
-// listSources reads the metadata of a snapshot's documents.
-func listSources(ctx context.Context, tx pgx.Tx, snapshotID string) ([]Source, error) {
-	rows, err := tx.Query(ctx, `SELECT `+sourceCols+` FROM collab_snapshot_documents WHERE snapshot_id = $1`+sourceOrder, snapshotID)
-	if err != nil {
-		return nil, fmt.Errorf("collab: list sources: %w", err)
-	}
-	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (Source, error) {
-		var d Source
-		err := row.Scan(&d.SourceID, &d.Path, &d.Section, &d.Revision, &d.Kind, &d.Classification, &d.Size, &d.Lines, &d.ContentSHA256)
-		return d, err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("collab: list sources: %w", err)
-	}
-	return out, nil
-}
 
 // readDocuments reads a snapshot's documents with their content.
 func readDocuments(ctx context.Context, tx pgx.Tx, snapshotID string) ([]storedDocument, error) {
@@ -234,26 +224,78 @@ func collectStateRefs(rows pgx.Rows, err error) ([]snapshotStateRef, error) {
 // calls, which until the inbox exists have no effect of their own.
 var onSnapshotEnded = (*Store).snapshotEnded
 
-// endSnapshot ends the snapshot ref: it moves the row to state, stamps it,
-// deletes its documents and, for a published row, ends whatever is pinned to
-// it. state equals ref.State when only the content goes (an expired row).
-// Every end of a row goes through here.
-func (s *Store) endSnapshot(ctx context.Context, tx pgx.Tx, p *Project, ref snapshotStateRef, state string, now time.Time) error {
-	tag, err := tx.Exec(ctx, `UPDATE collab_snapshots SET state = $4, ended_at = COALESCE(ended_at, $5)
-		WHERE id = $1 AND project_id = $2 AND state = $3`, ref.ID, p.ID, ref.State, state, now)
-	if err != nil {
-		return fmt.Errorf("collab: end snapshot: %w", err)
-	}
-	if tag.RowsAffected() != 1 {
-		return ErrStateConflict
-	}
-	if _, err := tx.Exec(ctx, `DELETE FROM collab_snapshot_documents WHERE snapshot_id = $1`, ref.ID); err != nil {
-		return fmt.Errorf("collab: delete documents: %w", err)
-	}
-	if ref.State != SnapshotStatePublished {
+// snapshotEnd is one transition of endSnapshots: the snapshot, the state it has
+// and the one it gets. The two are equal when only the content goes (an expired
+// row).
+type snapshotEnd struct{ ID, From, To string }
+
+// endSnapshots ends snapshots of the project: it moves each row to its new
+// state, stamps it, deletes its documents and, for a published row, ends
+// whatever is pinned to it. Every end of a row goes through here.
+//
+// The rows are written set based: the caller has the budget of one call, which
+// a round trip per row would exhaust. There is at most one published row among
+// them.
+func (s *Store) endSnapshots(ctx context.Context, tx pgx.Tx, p *Project, ends []snapshotEnd, now time.Time) error {
+	if len(ends) == 0 {
 		return nil
 	}
-	return onSnapshotEnded(s, ctx, tx, p, ref.ID, now)
+	ids, from, to := make([]string, len(ends)), make([]string, len(ends)), make([]string, len(ends))
+	for i, e := range ends {
+		ids[i], from[i], to[i] = e.ID, e.From, e.To
+	}
+	tag, err := tx.Exec(ctx, `UPDATE collab_snapshots s SET state = e.to_state, ended_at = COALESCE(s.ended_at, $5)
+		FROM unnest($2::text[], $3::text[], $4::text[]) AS e(id, from_state, to_state)
+		WHERE s.id = e.id AND s.project_id = $1 AND s.state = e.from_state`, p.ID, ids, from, to, now)
+	if err != nil {
+		return fmt.Errorf("collab: end snapshots: %w", err)
+	}
+	if tag.RowsAffected() != int64(len(ends)) {
+		return ErrStateConflict
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM collab_snapshot_documents WHERE snapshot_id = ANY($1)`, ids); err != nil {
+		return fmt.Errorf("collab: delete documents: %w", err)
+	}
+	for _, e := range ends {
+		if e.From != SnapshotStatePublished {
+			continue
+		}
+		if err := onSnapshotEnded(s, ctx, tx, p, e.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// snapshotEvent is one event of appendSnapshotEvents.
+type snapshotEvent struct {
+	Kind   string
+	Detail map[string]any
+}
+
+// appendSnapshotEvents is appendEvent for several events of one actor, without
+// a recipient, in one statement. They are numbered in the order given.
+func (s *Store) appendSnapshotEvents(ctx context.Context, tx pgx.Tx, p *Project, actor string, events []snapshotEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	kinds, details := make([]string, len(events)), make([]string, len(events))
+	for i, e := range events {
+		b, err := json.Marshal(e.Detail)
+		if err != nil {
+			return fmt.Errorf("collab: event detail: %w", err)
+		}
+		kinds[i], details[i] = e.Kind, string(b)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO collab_events
+		(project_id, seq, kind, actor_principal, owner_principal, recipient_principal, revision_after, detail, created_at)
+		SELECT $1, (SELECT COALESCE(MAX(seq), 0) FROM collab_events WHERE project_id = $1) + e.n,
+			e.kind, $2, $3, NULL, $4, e.detail::jsonb, $5
+		FROM unnest($6::text[], $7::text[]) WITH ORDINALITY AS e(kind, detail, n)`,
+		p.ID, actor, p.OwnerPrincipal, p.AuthorityRevision, s.now(), kinds, details); err != nil {
+		return fmt.Errorf("collab: append events: %w", err)
+	}
+	return nil
 }
 
 // projectRelation answers a caller of a project-addressed owner operation who
