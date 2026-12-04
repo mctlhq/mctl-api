@@ -1020,6 +1020,9 @@ func (h *Handlers) ListAudit(w http.ResponseWriter, r *http.Request) {
 			// An unreadable row's empty team is "unknown", not "platform".
 			continue
 		}
+		if collabAuditHidden(user, &entries[i]) {
+			continue
+		}
 		// Redact at read-time so historical entries persisted before the
 		// audit/redact module landed are also protected. See
 		// internal/audit/redact.go for the heuristic.
