@@ -34,6 +34,10 @@ type collabEnv struct {
 	Enabled bool
 	// UIEnabled is COLLAB_UI_ENABLED: mounts the decide pages.
 	UIEnabled bool
+	// Snapshots is COLLAB_SNAPSHOTS_ENABLED: creates the snapshot tables and,
+	// with Connect ready and the decide pages configured, mounts published
+	// snapshots (mctl-api#1231).
+	Snapshots bool
 	// DBURL is COLLAB_DB_URL and nothing else. It is empty when the variable
 	// is unset or does not parse as a TLS-enforceable postgres URL. There is
 	// deliberately no fallback to AUDIT_DB_URL: an explicit but invalid DSN that
@@ -59,6 +63,7 @@ func collabEnvFromLookup(lookup func(string) (string, bool)) collabEnv {
 		SharesAuditDB:  url != "" && sameDatabase(url, get("AUDIT_DB_URL")),
 		Enabled:        get("COLLAB_ENABLED") == "true",
 		UIEnabled:      get("COLLAB_UI_ENABLED") == "true",
+		Snapshots:      get("COLLAB_SNAPSHOTS_ENABLED") == "true",
 		DBURL:          url,
 		UIClientID:     get("COLLAB_UI_CLIENT_ID"),
 		UIClientSecret: get("COLLAB_UI_CLIENT_SECRET"),

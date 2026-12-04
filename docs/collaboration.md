@@ -79,12 +79,13 @@ reverted.
 ## Wiring and readiness (M1e2)
 
 Slice M1e2 (mctl-api#1245) wires the earlier slices together. Everything stays dark
-by default: no environment sets the flags below, and the chart ships both as `"false"`.
+by default: no environment sets the flags below, and the chart ships them as `"false"`.
 
 | Variable | Meaning |
 | --- | --- |
 | `COLLAB_ENABLED` | exactly `true` builds the collaboration store and may open Connect |
 | `COLLAB_UI_ENABLED` | exactly `true` mounts the decide pages (needs Connect ready) |
+| `COLLAB_SNAPSHOTS_ENABLED` | exactly `true` creates the snapshot tables and mounts published snapshots (see below) |
 | `COLLAB_DB_URL` | database of the `collab_*` tables. Required when `COLLAB_ENABLED=true`: there is no fallback to `AUDIT_DB_URL`, an unset or invalid value refuses boot, and so does a value naming the same host, port and database as `AUDIT_DB_URL` |
 | `COLLAB_UI_CLIENT_ID`, `COLLAB_UI_CLIENT_SECRET` | the ZITADEL web client of the decide pages; delivered only through the `envFromSecret` Secret, never as plain chart values |
 | `TENANT_AUTHZ_MODE` | must be `principal` for Connect to open |
@@ -106,6 +107,27 @@ Readiness is derived by `deriveConnectReady` in `cmd/api/connect.go`:
 without a store, so a ready host with a nil collaboration handler cannot be built.
 When `COLLAB_UI_ENABLED=true` but a page dependency is missing, the pages stay
 unmounted and one log line names each missing item (`collab decide pages disabled`).
+
+### Published snapshots wiring (mctl-api#1231)
+
+`wireCollab` in `cmd/api/collab_wiring.go` is the one wiring of Connect, used by
+`main` and by the boot tests: flags, store with the feature options, readiness,
+decide pages, mount decision, feature wiring, and only then the Connect MCP
+handler, whose tool list is fixed when it is built.
+
+Published snapshots are mounted only if `COLLAB_SNAPSHOTS_ENABLED` is exactly
+`true`, Connect is ready and the decide pages are configured. Mounted, the Connect
+host serves 17 tools, 20 REST routes and the publication page. Otherwise it serves
+the surface without them (11 tools, 14 routes), and with the flag on one log line
+says why (`collab snapshots not mounted`). The two snapshot tables are created
+whenever the store is built with the flag on, mounted or not.
+
+Whenever the collaboration store was built, whatever the other flags and
+readiness say, a purge runs at start and then hourly. It deletes the documents of
+expired stages, of publications past retention and of archived projects. A store
+that never had the snapshot tables has nothing to purge. A failed run is logged
+(`collab snapshot purge failed`) and tried again at the next one. With
+`COLLAB_ENABLED` not `true` nothing is purged.
 
 ## Tools and scopes
 

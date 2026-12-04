@@ -156,6 +156,13 @@ env:
   # through the envFromSecret Secret, never as plain values here.
   COLLAB_ENABLED: "false"
   COLLAB_UI_ENABLED: "false"
+  # Published snapshots (mctl-api#1231), dark by default. Exactly "true" creates
+  # the two snapshot tables when the collaboration store is built, and mounts
+  # the snapshot tools, routes and publication page only with Connect ready and
+  # the decide pages configured. Turning it off again deletes nothing by itself:
+  # while COLLAB_ENABLED stays "true" the hourly purge goes on deleting content
+  # that is due.
+  COLLAB_SNAPSHOTS_ENABLED: "false"
 
 # Optional CNPG CA for sslmode=verify-full. When set, ca.crt is mounted at
 # /etc/cnpg/ca.crt and the process upgrades AUDIT_DB_URL to verify-full.
