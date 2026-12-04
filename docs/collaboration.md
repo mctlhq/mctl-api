@@ -147,13 +147,6 @@ cluster. It reads both at once, each under a 20 second bound, answers with the
 history it could read and names the other in `operatorHistoryError` or
 `cronHistoryError`, and answers 503 if it could read neither.
 
-Whenever the collaboration store was built, whatever the other flags and
-readiness say, a purge runs at start and then hourly. It deletes the documents of
-expired stages, of publications past retention and of archived projects. A store
-that never had the snapshot tables has nothing to purge. A failed run is logged
-(`collab snapshot purge failed`) and tried again at the next one. With
-`COLLAB_ENABLED` not `true` nothing is purged.
-
 A grant page for `agent.context.query` says when published snapshots are not
 enabled. `/openapi.yaml` is the static contract of the server: it lists the
 snapshot operations whether or not they are mounted, and each says when it is
@@ -161,19 +154,41 @@ served.
 
 ### Rollback of published snapshots
 
+Whenever the collaboration store was built, whatever the other flags and
+readiness say, a purge runs at start and then hourly. It deletes the documents of
+expired stages, of publications past retention and of archived projects, so
+deletion follows the due time by up to one interval. A store that never had the
+snapshot tables has nothing to purge. A failed run is logged
+(`collab snapshot purge failed`) and tried again at the next one. With
+`COLLAB_ENABLED` not `true` nothing is purged. Publishing a new version,
+discarding a stage and unsharing delete documents in their own transaction. Rows
+without documents remain as tombstones (ids, version, salt, digests, idempotency
+key, audience, counts, timestamps), which hold no path and no content. Database
+backups are outside the purge, and their retention has not been verified here.
+
 1. Set `COLLAB_SNAPSHOTS_ENABLED` to `"false"` and change `ROLLOUT_MARKER` in the
    same gitops values, so that the pods restart. The tools, routes and the
    publication page vanish and stored content is unreadable. The purge goes on.
-2. An owner who needs their content deleted before its retention ends archives
-   the project (`PATCH /api/v1/collab/projects/{id}` with `{"archived": true}` on
-   the Connect host, while Connect is ready). The next purge run, at start or
-   within an hour, deletes its documents. Archiving cannot be undone.
+2. Unshare is not mounted while the flag is off. An owner who needs their content
+   deleted before its retention ends archives the project
+   (`PATCH /api/v1/collab/projects/{id}` with `{"archived": true}` on the Connect
+   host, while Connect is ready, as the owner, with a Connect access token of
+   theirs). The next purge run, at start or within an hour, deletes its
+   documents. Archiving cannot be undone. No tool archives and no supported
+   client path for it exists yet: how a person obtains such a token outside their
+   MCP client is not defined. This is an open item for the rollback runbook
+   (M2-G); it has not been rehearsed.
 3. With `COLLAB_ENABLED` not `"true"`, or with an image that has no snapshot purge,
    nothing is purged and retention is not enforced. Before the first retention
    ends (at most 30 days after a publication, 24 hours after a stage), restore a
    configuration and image that purge, or delete the content by hand.
-4. A manual delete needs the owner's approval. In the collaboration database, for
-   each approved project:
+4. A manual delete needs the owner's approval. Run the block below as one
+   transaction in the collaboration database, with the schema of the
+   collaboration tables on the search path, once for each approved project. Never
+   delete the rows of `collab_snapshot_documents` (which also hold the labels)
+   alone: a snapshot row left live without its documents answers
+   `collab_digest_mismatch`, and one such row fails the whole snapshot list of
+   its owner and of its readers.
 
 ```sql
 BEGIN;
@@ -196,10 +211,12 @@ END $$;
 COMMIT;
 ```
 
-   It leaves the tombstones, which hold no path and no content. On a database that
-   has the inbox table it also ends, as `authority_lost`, every request pinned to a
-   publication of the project, completed ones included, and deletes its question
-   and reply. It writes no project event, so record who approved it and when.
+   It leaves the tombstones. On a database that has the inbox table it also ends,
+   as `authority_lost`, every request pinned to a publication of the project,
+   completed ones included, and deletes its question and reply. It writes no
+   project event, so record who approved it and when. The emptied project can be
+   published to again once snapshots are mounted. Tests run this block as written
+   against a test database; it has not been run against any other.
 
 ## Tools and scopes
 
@@ -412,8 +429,9 @@ An owner publishes selected documents of a project as an immutable, versioned
 snapshot. A named member reads it through MCP tools and answers with their own
 model. MCTL runs no model, builds no index and gathers nothing by itself: a
 snapshot holds exactly the documents of one stage that the owner published on
-the trusted page. Wiring and flags are described under "Published snapshots
-wiring" above; nothing here is enabled by default.
+the trusted page. Wiring, flags and audit visibility are described under
+"Published snapshots wiring" above, deletion and rollback under "Rollback of
+published snapshots"; nothing here is enabled by default.
 
 ### Tools and routes
 
@@ -474,22 +492,24 @@ refused (`collab_invalid`) before anything decodes it. Content, labels and
 paths are screened for credential shapes; a refusal names the document index
 and the rule only. Screening is best effort: the human preview is the control.
 
-Audit rows, collaboration events and logs hold ids, versions, states and
-counts. They hold no content, path, section, revision label, salt, query,
-snippet or title.
+Of a snapshot operation, audit rows, collaboration events and logs identify what
+was done by ids, versions, states, counts, line numbers and flags; audit rows
+also carry the client address, user agent and request id of the request. None of
+them holds content, path, section, revision label, salt, query, snippet or
+title.
 
 ### What revocation guarantees
 
-Every release of snapshot content or metadata is decided in one transaction
-that holds the project row lock. A release linearizes at the commit of that
-transaction; the end of its grant and of its retention are compared with the
-clock again once the commit has returned, and nothing is released if either has
-passed. A revoke, member removal or leave, archive and unshare take the same
-lock, so after one of these calls has returned success, no release linearized
-later succeeds. Bytes of an earlier release may still be in transit (at most 30
-seconds). That is the whole guarantee. Loss of the tenant `owner` role is
-outside the database and takes effect within the staleness bound of the gitops
-snapshot (about 1 minute, at most 10).
+Every release of snapshot content or metadata is decided in one transaction that
+holds the project row lock. A release linearizes at the commit of that
+transaction; the ends it was decided under, of the grant, of the retention and
+of a stage, are compared with the clock again once the commit has returned, and
+nothing past its end is released. A revoke, member removal or leave, archive and
+unshare take the same lock, so after one of these calls has returned success, no
+release linearized later succeeds. Bytes of an earlier release may still be in
+transit (at most 30 seconds). That is the whole guarantee. Loss of the tenant
+`owner` role is outside the database and takes effect within the staleness bound
+of the gitops snapshot (about 1 minute, at most 10).
 
 ### No recall
 
@@ -497,51 +517,6 @@ Content that has been delivered cannot be recalled. Revoking a grant, removing
 a member, publishing a new version, unsharing, archiving and the end of
 retention stop further reads only. They remove nothing that a member, their
 client or their model provider already received.
-
-### Rollback and purge
-
-The purge starts when a process builds the collaboration store and runs hourly.
-It deletes the documents of expired stages, of publications past retention and
-of archived projects; it does not depend on the snapshot flag, on the decide
-pages or on Connect being ready. Deletion therefore follows the due time by up
-to one interval. Publishing a new version, discarding a stage and unsharing
-delete documents in their own transaction. Rows without documents remain as
-tombstones (ids, version, digest, audience, counts, timestamps). Database
-backups are outside the purge, and their retention has not been verified here.
-
-- Rollback is `COLLAB_SNAPSHOTS_ENABLED: "false"` plus a `ROLLOUT_MARKER`
-  change, so that every replica restarts. The snapshot tools, routes and page
-  then vanish and the content is unreadable; stored rows stay and the purge
-  keeps running.
-- Unshare is not mounted while the flag is off. The only other way to have the
-  content deleted early is to archive the project, which cannot be undone; the
-  next purge run then deletes it. No tool archives, and no supported client path
-  for it exists yet: the call is `PATCH /api/v1/collab/projects/{id}` with
-  `{"archived": true}` on the Connect host, as the owner, with a Connect access
-  token of theirs, and how a person obtains such a token outside their MCP
-  client is not defined. This is an open item for the rollback runbook (M2-G);
-  it has not been rehearsed.
-- With `COLLAB_ENABLED` not `"true"`, or an image without this feature, nothing
-  purges. Before retention ends, restore a configuration that purges, or delete
-  the content (the rows of `collab_snapshot_documents`, which also hold the
-  labels) by hand after an explicit owner approval. Never delete those rows
-  alone: a snapshot row left live without its documents answers
-  `collab_digest_mismatch`, and one such row fails the whole snapshot list of
-  its owner and of its readers. Run this as one transaction, with the schema of
-  the collaboration tables on the search path:
-
-  ```sql
-  BEGIN;
-  LOCK TABLE collab_snapshots IN EXCLUSIVE MODE;
-  UPDATE collab_snapshots SET ended_at = now()
-    WHERE state IN ('staged', 'published') AND ended_at IS NULL;
-  DELETE FROM collab_snapshot_documents;
-  COMMIT;
-  ```
-
-  It empties every project. The ended rows count as expired: nothing is
-  readable from them, and an owner can stage and publish again. A test runs
-  this block against a test database; it has not been run against any other.
 
 ### Connecting two clients for the pilot (M4-B)
 
@@ -632,7 +607,7 @@ without a database.
 | 1. revocation fences new reads and in-flight releases | `TestCollabE2ESharedSnapshot` [cmd/api], `TestPGSnapshotReadRevokeRace`, `TestPGSnapshotReadDecidesAfterTheLock`, `TestPGSnapshotReadDeadlinePassedBeforeCommit`, `TestPGSnapshotPublishUnshareRace`, `TestPGFenceBlocksRevokeThenDenies` [internal/collab] |
 | 1. mutation tests prove the checks | mutation tables in the pull requests of the slices; not a test |
 | **2.** version update | `TestCollabE2ESharedSnapshot` [cmd/api], `TestPGSnapshotVersionsAreNeverReused`, `TestPGSnapshotBaseVersionConflict` [internal/collab] |
-| 2. unshare and delete | `TestCollabE2ESharedSnapshot` [cmd/api], `TestPGSnapshotUnshare`, `TestPGSnapshotDiscard`, `TestPGSnapshotPurge` [internal/collab], `TestCollabBootPurgesWhateverIsMounted` [cmd/api] |
+| 2. unshare and delete | `TestCollabE2ESharedSnapshot` [cmd/api], `TestPGSnapshotUnshare`, `TestPGSnapshotDiscard`, `TestPGSnapshotPurge`, `TestPGSnapshotRollbackRunbook`, `TestPGSnapshotRollbackRunbookVoidsPinnedRequests` [internal/collab], `TestCollabBootPurgesWhateverIsMounted`, `TestCollabE2EManualDeletionAsDocumented` [cmd/api] |
 | 2. idempotent publishing | `TestCollabE2ESharedSnapshot` [cmd/api], `TestPGSnapshotStageIdempotency`, `TestPGSnapshotConcurrentPublish`, `TestPGSnapshotReplayAfterAudienceChange` [internal/collab] |
 | 2. quota and size | `TestPGSnapshotLimits`, `TestValidateStageInputRefusesShapes` [internal/collab], `TestCollabSnapshotBodyLimits`, `TestCollabSnapshotBodyValueLimit` [internal/api], `TestConnectSnapshotMaxStagePassesLoopback`, `TestConnectMCPBodyOversize` [internal/mcp] |
 | 2. partial reads | `TestCollabE2ESharedSnapshot` [cmd/api], `TestPGSnapshotReadSourceLines` [internal/collab] |

@@ -1051,15 +1051,16 @@ func e2eDocs(t *testing.T) string {
 	return string(raw)
 }
 
-// The manual deletion documented under "Rollback and purge", run as written,
-// leaves a database the snapshot reads still work on.
+// The manual deletion documented under "Rollback of published snapshots", run
+// as written for one project, leaves a database the snapshot reads still work
+// on.
 func TestCollabE2EManualDeletionAsDocumented(t *testing.T) {
-	_, after, ok := strings.Cut(e2eDocs(t), "\n### Rollback and purge\n")
-	after, _, _ = strings.Cut(after, "\n### ")
-	_, after, found := strings.Cut(after, "```sql\n")
-	script, _, closed := strings.Cut(after, "```")
+	_, section, ok := strings.Cut(e2eDocs(t), "\n### Rollback of published snapshots\n")
+	section, _, _ = strings.Cut(section, "\n## ")
+	_, section, found := strings.Cut(section, "```sql\n")
+	script, _, closed := strings.Cut(section, "```")
 	if !ok || !found || !closed {
-		t.Fatal("no SQL block under Rollback and purge in docs/collaboration.md")
+		t.Fatal("no SQL block under Rollback of published snapshots in docs/collaboration.md")
 	}
 	e := newCollabE2E(t)
 	projectID := e.project(t, e2eTeammate)
@@ -1073,8 +1074,7 @@ func TestCollabE2EManualDeletionAsDocumented(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(context.Background()) //nolint:errcheck
-	// The indented block of a list item is still valid SQL.
-	if _, err := conn.Exec(context.Background(), script); err != nil {
+	if _, err := conn.Exec(context.Background(), strings.ReplaceAll(script, "cprj_REPLACE_ME", projectID)); err != nil {
 		t.Fatalf("documented SQL: %v", err)
 	}
 	if n := e.count(t, `SELECT count(*) FROM $S.collab_snapshot_documents`); n != 0 {
