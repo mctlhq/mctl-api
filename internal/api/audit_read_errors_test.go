@@ -371,6 +371,20 @@ func TestCollabAgentRunsReadBothHistoriesAtOnce(t *testing.T) {
 	}
 }
 
+// The cluster history is read on its own goroutine, out of reach of the
+// recovering middleware: a panic there is a history that was not read, not the
+// end of the process.
+func TestCollabAgentRunsSurviveAPanicOfTheClusterRead(t *testing.T) {
+	body := agentRuns(t,
+		func(context.Context) error { return nil },
+		func(context.Context) error { panic("cluster read") })
+	items, _ := body["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["workflowName"] != "wf-operator" ||
+		body["cronHistoryError"] == nil || body["operatorHistoryError"] != nil {
+		t.Errorf("body = %v", body)
+	}
+}
+
 // A history that stalls is cut off in time to answer with the other one.
 func TestCollabAgentRunsAnswerPartiallyWhenOneHistoryStalls(t *testing.T) {
 	if got := mctlapi.AgentRunsReadBudget(); got <= 0 || got > mctlapi.ServerWriteTimeout-5*time.Second {

@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strconv"
@@ -386,6 +387,15 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 	cronRead := make(chan struct{})
 	go func() {
 		defer close(cronRead)
+		// middleware.Recoverer covers only the handler goroutine: a panic
+		// left alone here would end the process. It is a history that could
+		// not be read.
+		defer func() {
+			if p := recover(); p != nil {
+				slog.Error("ListCronAgentRuns panicked", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+				cronErr = errors.New("cluster read panicked")
+			}
+		}()
 		cronItems, cronErr = h.opts.Executor.ListCronAgentRuns(readCtx, cronWorkflowNamespace, "mctl-agents-", since)
 	}()
 

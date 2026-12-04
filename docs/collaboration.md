@@ -137,8 +137,11 @@ the other principals it names.
 Collaboration rows a reader may not see take no place in the newest 50 rows of
 `GET /api/v1/audit`, and none takes one in the workflow and agent-run lists. Each
 of the three reads the audit log newest first and applies that rule before the
-limit, so a very long run of collaboration rows hidden from the reader makes the
-read slow; it is cut off after five seconds. The audit and workflow lists answer
+limit, so a very long run of rows it leaves out, newer than the rows it returns,
+makes the read slow; it is cut off after five seconds. On `GET /api/v1/audit`
+those are the collaboration rows hidden from the reader, none for a platform
+admin. The workflow and agent-run lists leave out every collaboration row for
+every caller, platform admins included. The audit and workflow lists answer
 503 if the audit log cannot be read. The agent-run list has a second source, the
 cluster. It reads both at once, each under a 20 second bound, answers with the
 history it could read and names the other in `operatorHistoryError` or
