@@ -586,7 +586,8 @@ func (s *collabSnapshotAPI) searchSnapshot(w http.ResponseWriter, r *http.Reques
 			EndLine: m.EndLine, Snippet: m.Snippet})
 	}
 	rev := res.Evidence.AuthorityRevision
-	f.GrantID, f.RevisionObserved = res.Evidence.GrantID, &rev
+	// The owner is named so that they may read who was given their content.
+	f.OwnerPrincipal, f.GrantID, f.RevisionObserved = res.OwnerPrincipal, res.Evidence.GrantID, &rev
 	f.Extra = snapshotExtra("snapshot_id", res.Ref.SnapshotID, "version", strconv.FormatInt(res.Ref.Version, 10),
 		"matches", strconv.Itoa(len(res.Matches)), "truncated", strconv.FormatBool(res.Truncated))
 	s.h.auditCollab(r, user, op, "succeeded", f)
@@ -614,7 +615,7 @@ func (s *collabSnapshotAPI) readSource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rev := read.Evidence.AuthorityRevision
-	f.GrantID, f.RevisionObserved = read.Evidence.GrantID, &rev
+	f.OwnerPrincipal, f.GrantID, f.RevisionObserved = read.OwnerPrincipal, read.Evidence.GrantID, &rev
 	f.Extra = snapshotExtra("snapshot_id", read.Ref.SnapshotID, "version", strconv.FormatInt(read.Ref.Version, 10),
 		"source_id", read.Source.SourceID, "start_line", strconv.Itoa(read.StartLine),
 		"end_line", strconv.Itoa(read.EndLine), "bytes", strconv.Itoa(len(read.Content)),

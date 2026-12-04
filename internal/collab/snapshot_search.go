@@ -52,7 +52,7 @@ func (s *Store) SearchSnapshot(ctx context.Context, in SearchInput) (SearchResul
 		return SearchResult{}, err
 	}
 	matches, truncated := searchDocuments(read.docs, in.Query)
-	return SearchResult{Ref: read.ref(), Evidence: read.evidence, Matches: matches,
+	return SearchResult{Ref: read.ref(), Evidence: read.evidence, OwnerPrincipal: read.owner, Matches: matches,
 		Truncated: truncated, InsufficientEvidence: len(matches) == 0}, nil
 }
 

@@ -30,9 +30,9 @@ import (
 // rows: they say who read whose data.
 func TestCollabAuditRowsAreReadByParticipantsOnly(t *testing.T) {
 	h, _ := newSnapshotHarness(t, newFakeSnapshots())
-	// B reads a source: the row names B only. A unshares: it names A as caller
-	// and owner.
-	for _, c := range []struct{ prn, route string }{{collabB, "read"}, {collabA, "unshare"}} {
+	// B searches and reads a source: those rows name B as caller and A as
+	// owner. A unshares: it names A as caller and owner.
+	for _, c := range []struct{ prn, route string }{{collabB, "search"}, {collabB, "read"}, {collabA, "unshare"}} {
 		r := snapRouteNamed(c.route)
 		decodeSnap(t, h.do(c.prn, r.method, r.path, r.body), http.StatusOK)
 	}
@@ -51,13 +51,14 @@ func TestCollabAuditRowsAreReadByParticipantsOnly(t *testing.T) {
 		user *auth.User
 		want []string
 	}{
-		"caller of a read": {user(collabB), []string{"collab.snapshot.read", "platform-op"}},
-		"owner":            {user(collabA), []string{"collab.grant.request", "collab.snapshot.unshare", "platform-op"}},
-		"recipient":        {user(collabC), []string{"collab.grant.request", "platform-op"}},
-		"unrelated":        {user(prnOf('E')), []string{"platform-op"}},
-		"no principal":     {auth.NewGitHubUser("nobody", []string{"someteam"}), []string{"platform-op"}},
+		"caller of a read": {user(collabB), []string{"collab.snapshot.read", "collab.snapshot.search", "platform-op"}},
+		"owner": {user(collabA), []string{"collab.grant.request", "collab.snapshot.read", "collab.snapshot.search",
+			"collab.snapshot.unshare", "platform-op"}},
+		"recipient":    {user(collabC), []string{"collab.grant.request", "platform-op"}},
+		"unrelated":    {user(prnOf('E')), []string{"platform-op"}},
+		"no principal": {auth.NewGitHubUser("nobody", []string{"someteam"}), []string{"platform-op"}},
 		"platform admin": {&auth.User{ID: "root", Groups: []string{"admins"}}, []string{"collab.grant.request",
-			"collab.snapshot.list", "collab.snapshot.read", "collab.snapshot.unshare", "deploy-service", "platform-op"}},
+			"collab.snapshot.list", "collab.snapshot.read", "collab.snapshot.search", "collab.snapshot.unshare", "deploy-service", "platform-op"}},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil)
 		rec := httptest.NewRecorder()
