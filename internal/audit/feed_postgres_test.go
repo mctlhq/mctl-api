@@ -16,7 +16,6 @@ package audit
 
 import (
 	"context"
-	"encoding/json"
 	"net/url"
 	"os"
 	"slices"
@@ -41,7 +40,6 @@ func feedSchema(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-admin.feedIndexed
 	name := "feed_" + strings.ReplaceAll(uuid.NewString(), "-", "")
 	if _, err := admin.pool.Exec(ctx, `CREATE SCHEMA `+name); err != nil {
 		t.Fatal(err)
@@ -67,7 +65,6 @@ func feedLogger(t *testing.T, connStr string) *PostgresLogger {
 		t.Fatal(err)
 	}
 	t.Cleanup(p.pool.Close)
-	<-p.feedIndexed
 	return p
 }
 
@@ -89,60 +86,6 @@ func feedIDs(t *testing.T, l Log, limit int, c CollabReader) []string {
 		out = append(out, es[i].ID)
 	}
 	return out
-}
-
-// planVisited sums the rows the scans of a plan looked at: those they returned
-// and those they rejected.
-func planVisited(node map[string]any) float64 {
-	num := func(k string) float64 { v, _ := node[k].(float64); return v }
-	total := 0.0
-	if _, scan := node["Relation Name"]; scan {
-		total = (num("Actual Rows") + num("Rows Removed by Filter") + num("Rows Removed by Index Recheck")) * num("Actual Loops")
-	}
-	children, _ := node["Plans"].([]any)
-	for _, c := range children {
-		m, _ := c.(map[string]any)
-		total += planVisited(m)
-	}
-	return total
-}
-
-// The rows a feed reads are bounded by its size, however long the run of rows
-// its reader may not see.
-func TestPostgresLogger_ListFeedDoesNotWalkHiddenRows(t *testing.T) {
-	p := feedLogger(t, feedSchema(t))
-	ctx := context.Background()
-	feedExec(t, p, `INSERT INTO audit_events (id, timestamp, user_id, operation, params, status)
-		VALUES ('old-deploy', now() - interval '2 days', 'u', 'deploy-service', '{}', 'ok'),
-		       ('old-mine', now() - interval '3 days', 'u', 'collab.snapshot.read', '{"owner_principal":"prn_me"}', 'ok')`)
-	feedExec(t, p, `INSERT INTO audit_events (id, timestamp, user_id, operation, params, status)
-		SELECT 'h' || i, now() - i * interval '1 millisecond', 'u', 'collab.snapshot.search',
-		       jsonb_build_object('caller_principal', 'prn_' || (i % 50), 'owner_principal', 'prn_o' || (i % 50)), 'ok'
-		  FROM generate_series(1, 20000) i`)
-	feedExec(t, p, `ANALYZE audit_events`)
-	for name, c := range map[string]struct {
-		reader CollabReader
-		want   []string
-	}{
-		"no collaboration rows": {CollabReader{}, []string{"old-deploy"}},
-		"participant":           {CollabReader{Principal: "prn_me"}, []string{"old-deploy", "old-mine"}},
-	} {
-		if got := feedIDs(t, p, 50, c.reader); !slices.Equal(got, c.want) {
-			t.Fatalf("%s = %v, want %v", name, got, c.want)
-		}
-		query, args := feedQuery(50, c.reader)
-		var raw []byte
-		if err := p.pool.QueryRow(ctx, `EXPLAIN (ANALYZE, FORMAT JSON) `+query, args...).Scan(&raw); err != nil {
-			t.Fatal(err)
-		}
-		var plans []struct{ Plan map[string]any }
-		if err := json.Unmarshal(raw, &plans); err != nil || len(plans) != 1 {
-			t.Fatalf("plan: %v %s", err, raw)
-		}
-		if n := planVisited(plans[0].Plan); n > 200 {
-			t.Errorf("%s: the query visited %.0f rows: %s", name, n, raw)
-		}
-	}
 }
 
 // PostgreSQL and the in-memory log hide the same collaboration rows, also the
@@ -186,54 +129,13 @@ func TestPostgresLogger_ListFeedParityOnMalformedParams(t *testing.T) {
 	}
 }
 
-// An index a cut-off build left invalid is built again, but never while another
-// process holds the build.
-func TestPostgresLogger_FeedIndexesAreRebuiltWhenInvalid(t *testing.T) {
-	connStr := feedSchema(t)
-	p := feedLogger(t, connStr)
-	ctx := context.Background()
-	valid := func() string {
-		t.Helper()
-		var out string
-		if err := p.pool.QueryRow(ctx, `SELECT string_agg(c.relname || '=' || i.indisvalid, ' ' ORDER BY c.relname)
-			FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = current_schema() AND c.relname LIKE 'audit_events_feed%'`).Scan(&out); err != nil {
-			t.Fatal(err)
-		}
-		return out
-	}
-	const all = "audit_events_feed=true audit_events_feed_caller=true audit_events_feed_owner=true audit_events_feed_recipient=true"
-	if got := valid(); got != all {
-		t.Fatalf("indexes = %q", got)
-	}
-	// Needs a superuser, which the test databases have.
-	feedExec(t, p, `UPDATE pg_index SET indisvalid = false WHERE indexrelid = to_regclass('audit_events_feed_owner')`)
-	holder, err := p.pool.Acquire(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := holder.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended('audit_feed_indexes', 0))`); err != nil {
-		t.Fatal(err)
-	}
-	feedLogger(t, connStr)
-	if got := valid(); !strings.Contains(got, "audit_events_feed_owner=false") {
-		t.Errorf("rebuilt while another process held the build: %q", got)
-	}
-	if _, err := holder.Exec(ctx, `SELECT pg_advisory_unlock(hashtextextended('audit_feed_indexes', 0))`); err != nil {
-		t.Fatal(err)
-	}
-	holder.Release()
-	feedLogger(t, connStr)
-	if got := valid(); got != all {
-		t.Errorf("indexes after a restart = %q", got)
-	}
-}
-
 // The rows of one batch are one write under one bound: a stalled table costs the
 // bound once, not once for every row. A caller that is gone does not undo it.
 func TestPostgresLogger_LogBatchHasOneBound(t *testing.T) {
 	p := feedLogger(t, feedSchema(t))
-	p.writeBudget = 500 * time.Millisecond
+	budget := auditWriteBudget
+	t.Cleanup(func() { auditWriteBudget = budget })
+	auditWriteBudget = 500 * time.Millisecond
 	ctx := context.Background()
 	entries := make([]Entry, 50)
 	for i := range entries {
@@ -270,7 +172,7 @@ func TestPostgresLogger_LogBatchHasOneBound(t *testing.T) {
 	}
 	gone, cancel := context.WithCancel(ctx)
 	cancel()
-	p.writeBudget = auditWriteBudget
+	auditWriteBudget = budget
 	p.LogBatch(gone, entries)
 	if n := count(); n != 50 {
 		t.Errorf("rows = %d, want 50", n)

@@ -27,12 +27,11 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 )
 
-const createTable = `
+const schema = `
 CREATE TABLE IF NOT EXISTS audit_events (
   id           TEXT PRIMARY KEY,
   timestamp    TIMESTAMPTZ NOT NULL,
@@ -46,172 +45,29 @@ CREATE TABLE IF NOT EXISTS audit_events (
   client_ip    TEXT,
   user_agent   TEXT,
   request_id   TEXT
-)`
-
-// addedColumns are the columns added after the table was first made.
-var addedColumns = []struct{ name, definition string }{
-	{"client_ip", "TEXT"},
-	{"user_agent", "TEXT"},
-	{"request_id", "TEXT"},
-	// Canonical principal ids (mctl-api#373), dual-written next to user_id.
-	{"user_principal_id", "TEXT NOT NULL DEFAULT ''"},
-	{"via_principal_id", "TEXT NOT NULL DEFAULT ''"},
-	// The execution an agent run token is bound to (mctl-api#376), dual-written
-	// next to via_principal_id on an agent-authenticated request. Support rows
-	// (mctl-api#813) are read back by it.
-	{"via_execution_id", "TEXT NOT NULL DEFAULT ''"},
-	// The tenant a support-scope request was bound to (mctl-api#813).
-	{"tenant", "TEXT NOT NULL DEFAULT ''"},
-	// The typed code a refused request was answered with, kept out of params so
-	// it cannot collide with a submitted parameter. '' on every other row and on
-	// every row written before this column existed.
-	{"refusal_code", "TEXT NOT NULL DEFAULT ''"},
-}
-
-const timestampIndex = "audit_events_timestamp"
-
-// lockNotAvailable is the SQLSTATE of a lock request that timed out.
-const lockNotAvailable = "55P03"
-
-// workflowIndexes are built with CONCURRENTLY, which cannot run inside a
-// transaction, and are partial because most denied/failed rows have no
-// workflow.
-var workflowIndexes = []struct{ name, definition string }{
-	{"audit_events_workflow", `(workflow) WHERE workflow <> ''`},
-	// The reconciler's queue query: oldest rows in one status. Without the
-	// composite index this walks the timestamp index discarding every
-	// already-terminal row, which is nearly all of them as the table grows.
-	{"audit_events_queue", `(status, timestamp ASC) WHERE workflow <> ''`},
-	{"audit_events_support_tenant", `(tenant, timestamp DESC) WHERE tenant <> ''`},
-	{"audit_events_via_execution", `(via_execution_id, timestamp DESC) WHERE via_execution_id <> ''`},
-}
-
-// schemaLockTimeout is how long a change of the table waits for its lock before
-// it gives way to the writes queued behind the request; schemaRetryPause is the
-// time they then have before it asks again.
-const (
-	schemaLockTimeout = time.Second
-	schemaRetryPause  = 250 * time.Millisecond
-)
-
-// auditCatalog is the columns and indexes audit_events has; both are empty if
-// the table does not exist.
-type auditCatalog struct{ columns, indexes map[string]bool }
-
-// readCatalog reads the system catalogs only and takes no lock on the table.
-func readCatalog(ctx context.Context, pool *pgxpool.Pool) (auditCatalog, error) {
-	names := func(query string) (map[string]bool, error) {
-		rows, err := pool.Query(ctx, query)
-		if err != nil {
-			return nil, err
-		}
-		list, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return nil, err
-		}
-		out := make(map[string]bool, len(list))
-		for _, n := range list {
-			out[n] = true
-		}
-		return out, nil
-	}
-	var c auditCatalog
-	var err error
-	if c.columns, err = names(`SELECT attname::text FROM pg_attribute
-		WHERE attrelid = to_regclass('audit_events') AND attnum > 0 AND NOT attisdropped`); err != nil {
-		return c, fmt.Errorf("read columns: %w", err)
-	}
-	if c.indexes, err = names(`SELECT c.relname::text FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-		WHERE i.indrelid = to_regclass('audit_events')`); err != nil {
-		return c, fmt.Errorf("read indexes: %w", err)
-	}
-	return c, nil
-}
-
-// changes are the statements that must run in a transaction to complete the
-// table; none for a table that is complete. The columns come first: they need
-// the strongest lock.
-func (c auditCatalog) changes() []string {
-	var out []string
-	if len(c.columns) == 0 {
-		out = append(out, createTable)
-	}
-	for _, col := range addedColumns {
-		if !c.columns[col.name] {
-			out = append(out, `ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS `+col.name+` `+col.definition)
-		}
-	}
-	if !c.indexes[timestampIndex] {
-		out = append(out, `CREATE INDEX IF NOT EXISTS `+timestampIndex+` ON audit_events (timestamp DESC)`)
-	}
-	return out
-}
-
-// applyChanges runs statements in one transaction. A request for a table lock
-// that waits holds back every later write, so it is withdrawn after
-// schemaLockTimeout and made again until ctx ends.
-func applyChanges(ctx context.Context, pool *pgxpool.Pool, statements []string) error {
-	for {
-		err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`,
-				strconv.FormatInt(schemaLockTimeout.Milliseconds(), 10)); err != nil {
-				return err
-			}
-			for _, stmt := range statements {
-				if _, err := tx.Exec(ctx, stmt); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		var pgErr *pgconn.PgError
-		if !errors.As(err, &pgErr) || pgErr.Code != lockNotAvailable {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return errors.Join(err, ctx.Err())
-		case <-time.After(schemaRetryPause):
-		}
-	}
-}
-
-// ensureSchema completes the table and its indexes, other than those of the
-// feed. It runs no statement for what is already there: even with IF NOT EXISTS
-// a change of the table first asks for its lock, which waits for a concurrent
-// index build and holds back every write queued behind it.
-func ensureSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	have, err := readCatalog(ctx, pool)
-	if err != nil {
-		return err
-	}
-	if changes := have.changes(); len(changes) > 0 {
-		if err := applyChanges(ctx, pool, changes); err != nil {
-			return err
-		}
-	}
-	// A failure here costs an index, not a startup — LookupByWorkflow,
-	// UpdateStatus and the reconciler all still work, just with a sequential
-	// scan.
-	for _, idx := range workflowIndexes {
-		if have.indexes[idx.name] {
-			continue
-		}
-		if _, err := pool.Exec(ctx, `CREATE INDEX CONCURRENTLY IF NOT EXISTS `+idx.name+` ON audit_events `+idx.definition); err != nil {
-			slog.Warn("audit postgres: could not create index", "index", idx.name, "error", err)
-		}
-	}
-	return nil
-}
+);
+CREATE INDEX IF NOT EXISTS audit_events_timestamp ON audit_events (timestamp DESC);
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS client_ip TEXT;
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS user_agent TEXT;
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS request_id TEXT;
+-- Canonical principal ids (mctl-api#373), dual-written next to user_id.
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS user_principal_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS via_principal_id TEXT NOT NULL DEFAULT '';
+-- The execution an agent run token is bound to (mctl-api#376), dual-written
+-- next to via_principal_id on an agent-authenticated request. Support rows
+-- (mctl-api#813) are read back by it.
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS via_execution_id TEXT NOT NULL DEFAULT '';
+-- The tenant a support-scope request was bound to (mctl-api#813).
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT '';
+-- The typed code a refused request was answered with, kept out of params so it
+-- cannot collide with a submitted parameter. '' on every other row and on every
+-- row written before this column existed.
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS refusal_code TEXT NOT NULL DEFAULT '';
+`
 
 // PostgresLogger persists audit entries to PostgreSQL via pgx.
 type PostgresLogger struct {
 	pool *pgxpool.Pool
-	// writeBudget is auditWriteBudget; tests shorten it.
-	writeBudget time.Duration
-	// feedIndexed is closed once the background build of the feed indexes is
-	// over, whatever its outcome.
-	feedIndexed chan struct{}
 }
 
 // NewPostgresLogger creates a PostgreSQL-backed audit logger.
@@ -221,25 +77,38 @@ func NewPostgresLogger(ctx context.Context, connStr string) (*PostgresLogger, er
 	if err != nil {
 		return nil, fmt.Errorf("audit postgres: connect: %w", err)
 	}
-	if err := ensureSchema(ctx, pool); err != nil {
+	if _, err := pool.Exec(ctx, schema); err != nil {
 		pgshared.Release(pool)
 		return nil, fmt.Errorf("audit postgres: create schema: %w", err)
 	}
-	p := &PostgresLogger{pool: pool, writeBudget: auditWriteBudget, feedIndexed: make(chan struct{})}
-	// In the background, on a budget of their own: on a table that already
-	// holds rows a build can outlast the budget of store initialisation, which
-	// every store shares, and a cancelled build leaves an invalid index. Until
-	// the indexes are there ListFeed answers the same rows, only slower.
-	go func() {
-		defer close(p.feedIndexed)
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), feedIndexBudget)
-		defer cancel()
-		if err := p.buildFeedIndexes(ctx); err != nil {
-			slog.Warn("audit postgres: could not build the feed indexes", "error", err)
+	// Separate Exec, and deliberately not part of `schema`: CONCURRENTLY cannot
+	// run inside a transaction, and pgx wraps a multi-statement Exec in an
+	// implicit one. Partial because most denied/failed rows have no workflow.
+	// A failure here costs an index, not a startup — LookupByWorkflow, UpdateStatus
+	// and the reconciler all still work, just with a sequential scan.
+	for _, idx := range []struct{ name, stmt string }{
+		{"audit_events_workflow",
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_events_workflow
+			 ON audit_events (workflow) WHERE workflow <> ''`},
+		// The reconciler's queue query: oldest rows in one status. Without the
+		// composite index this walks the timestamp index discarding every
+		// already-terminal row, which is nearly all of them as the table grows.
+		{"audit_events_queue",
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_events_queue
+			 ON audit_events (status, timestamp ASC) WHERE workflow <> ''`},
+		{"audit_events_support_tenant",
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_events_support_tenant
+			 ON audit_events (tenant, timestamp DESC) WHERE tenant <> ''`},
+		{"audit_events_via_execution",
+			`CREATE INDEX CONCURRENTLY IF NOT EXISTS audit_events_via_execution
+			 ON audit_events (via_execution_id, timestamp DESC) WHERE via_execution_id <> ''`},
+	} {
+		if _, err := pool.Exec(ctx, idx.stmt); err != nil {
+			slog.Warn("audit postgres: could not create index", "index", idx.name, "error", err)
 		}
-	}()
+	}
 	slog.Info("audit postgres logger initialized")
-	return p, nil
+	return &PostgresLogger{pool: pool}, nil
 }
 
 // Ping reports whether the audit database is reachable.
@@ -248,7 +117,8 @@ func (p *PostgresLogger) Ping(ctx context.Context) error {
 }
 
 // auditWriteBudget bounds one write of audit rows, however many it holds.
-const auditWriteBudget = 5 * time.Second
+// Tests shorten it.
+var auditWriteBudget = 5 * time.Second
 
 // auditColumns is the number of columns of an inserted row.
 const auditColumns = 17
@@ -302,7 +172,7 @@ func (p *PostgresLogger) LogBatch(ctx context.Context, entries []Entry) {
 			entry.RefusalCode)
 	}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.writeBudget)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditWriteBudget)
 	defer cancel()
 
 	_, err := p.pool.Exec(ctx,
@@ -367,8 +237,19 @@ func (p *PostgresLogger) ListFeed(ctx context.Context, limit int, collab CollabR
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	query, args := feedQuery(limit, collab)
-	rows, err := p.pool.Query(ctx, query, args...)
+	// The condition on collaboration rows is CollabReader.Sees: a row whose
+	// parameters cannot be read names nobody.
+	rows, err := p.pool.Query(ctx,
+		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code
+		   FROM audit_events
+		  WHERE operation <> $2
+		    AND (NOT starts_with(operation, $3) OR $4::boolean
+		         OR ($5::text <> '' AND (params->>'caller_principal' = $5::text
+		                                 OR params->>'owner_principal' = $5::text
+		                                 OR params->>'recipient_principal' = $5::text)
+		             AND `+feedReadableParams+`))
+		  ORDER BY timestamp DESC LIMIT $1`,
+		limit, OperationSupportRequest, CollabOperationPrefix, collab.All, collab.Principal)
 	if err != nil {
 		return nil, fmt.Errorf("audit postgres: list feed: %w", err)
 	}
@@ -387,6 +268,12 @@ func (p *PostgresLogger) ListFeed(ctx context.Context, limit int, collab CollabR
 	}
 	return entries, nil
 }
+
+// feedReadableParams holds for the parameters scanAuditEntry can decode. A row
+// whose parameters cannot be read names nobody (CollabReader.Sees), also when
+// one of its values happens to be the reader's principal.
+const feedReadableParams = `CASE WHEN jsonb_typeof(params) = 'object' THEN NOT EXISTS (
+	SELECT 1 FROM jsonb_each(params) v WHERE jsonb_typeof(v.value) NOT IN ('string', 'null')) ELSE false END`
 
 // LookupByWorkflow returns the newest entry for workflowName. Only
 // pgx.ErrNoRows means "no record" ((nil, nil)); every other failure, including

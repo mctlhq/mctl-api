@@ -115,7 +115,7 @@ func (c CollabReader) Sees(e *Entry) bool {
 		return false
 	}
 	// The SQL of PostgresLogger.ListFeed names the same parameters.
-	for _, key := range feedNameKeys {
+	for _, key := range []string{"caller_principal", "owner_principal", "recipient_principal"} {
 		if e.Parameters[key] == c.Principal {
 			return true
 		}
