@@ -213,10 +213,22 @@ func setCollabCookie(w http.ResponseWriter, value string, maxAge int) {
 
 // The newline after <pre> is deliberate: an HTML parser drops the first one,
 // which would otherwise be the first newline of the content.
-var collabPage = shellPage("collab-decide", `{{range .Blocks}}<section class="block"><h2>{{range .HeadingSegments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</h2>
+// In the text of a block, every newline is preceded by an empty <i> that the
+// style draws as a boxed return sign, so that a real line break cannot be taken
+// for a line that only wraps to fit the card. The sign is generated content:
+// the text of the page stays that of the block, and no text can imitate the
+// box. Spaces take their width wherever they fall. The style is drawn with the
+// blocks only, so a page without them is unchanged.
+var collabPage = shellPage("collab-decide", `{{if .Blocks}}<style>
+.block h2,.block pre{white-space:break-spaces}
+.block pre i{font-style:normal;border:1px solid var(--muted);border-radius:.25rem;padding:0 .125rem;color:var(--muted);user-select:none}
+.block pre i::after{content:"\21B5"}
+</style>
+<p>In the blocks below, a boxed return sign marks a real line break. A line that ends without one only wraps to fit the page.</p>
+{{end}}{{range .Blocks}}<section class="block"><h2>{{range .HeadingSegments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</h2>
 <p>{{.CountLine}}</p>
 <pre>
-{{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</pre></section>
+{{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{range $i, $line := .Lines}}{{if $i}}<i></i>{{"\n"}}{{end}}{{$line}}{{end}}{{end}}{{end}}</pre></section>
 {{end}}{{if .SignIn}}<form class="actions" method="post" action="{{.SignIn.Action}}">
 <input type="hidden" name="kind" value="{{.SignIn.Kind}}">
 <input type="hidden" name="id" value="{{.SignIn.ID}}">
@@ -748,6 +760,12 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 		d.storeDown(w, err)
 		return
 	}
+	// A page that offers a decision on blocks has released their content, which
+	// is audited whether or not a decision follows (contract C15). The
+	// invitation and grant pages hold no blocks and write no row here.
+	if !rec.viewDigestOnly {
+		d.auditPage(r, user, id, "page.signin", "succeeded", k, c.ID, rec, "")
+	}
 	shown.Decide = &struct {
 		Action, Challenge, CSRF string
 		Buttons                 []collabButton
@@ -846,8 +864,13 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 	d.render(w, http.StatusOK, "Done: "+decision, []string{"Your decision was recorded.", "You can close this tab."}, collabPageData{})
 }
 
+// collabOutcomeUnknown answers a decision whose result was not observed.
+const collabOutcomeUnknown = "The server could not confirm the outcome of your decision: it may or may not have been applied."
+
 // confirmFailed answers a decision the kind could not apply. An error the
-// kind does not name is a failure of the store, never a refusal.
+// kind does not name is a failure of the store, never a refusal. Such an error
+// may be a commit whose answer was lost, so no kind but invitation and grant,
+// whose pages keep their sentence, says that nothing was decided.
 func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, k collabPageKind, rid string, rec collabPageRecord, err error) {
 	var f collabPageFailure
 	known := false
@@ -866,6 +889,10 @@ func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	d.auditPage(r, user, id, op, st, k, rid, rec, f.Code)
+	if !known && !rec.viewDigestOnly {
+		d.render(w, f.Status, "Outcome unknown", []string{collabOutcomeUnknown, "Open the link again to see the current state."}, collabPageData{})
+		return
+	}
 	d.failed(w, f.Status, f.Message)
 }
 

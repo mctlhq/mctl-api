@@ -174,6 +174,10 @@ func TestCollabPGPublicationOwnerPublishes(t *testing.T) {
 		blocks[4].text != tricky || blocks[4].textMarkers != 5 {
 		t.Fatalf("blocks = %#v", blocks)
 	}
+	if opened := p.log.List(0); len(opened) != 1 || opened[0].Operation != "collab.page.signin" || opened[0].Status != "succeeded" ||
+		opened[0].Parameters["snapshot_id"] != snap.ID || opened[0].Parameters["document_count"] != "2" {
+		t.Fatalf("sign-in audit = %+v", opened)
+	}
 	if got := e.confirm(&http.Cookie{Name: ck.Name, Value: "other"}, form, "publish"); got.Code != http.StatusBadRequest || p.stored(snap.ID) != "staged" {
 		t.Fatalf("other browser = %d", got.Code)
 	}

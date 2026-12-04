@@ -160,13 +160,19 @@ type collabSegment struct {
 // (bidirectional and zero-width ones among them), the line and paragraph
 // separators, and whatever can draw as nothing or as blank: the default
 // ignorable code points (the Hangul fillers, U+034F and the variation
-// selectors among them), the blank braille pattern U+2800, private use code
-// points, and unassigned code points and noncharacters.
+// selectors among them), the blank braille pattern U+2800, the Khitan small
+// script filler, the Egyptian hieroglyph blanks and the null notehead, private
+// use code points, and unassigned code points and noncharacters. A space
+// separator (U+00A0 and U+3000 among them) is not marked: it is drawn as the
+// space it is, and ordinary text uses it.
 func collabMarked(r rune) bool {
 	switch r {
 	case '\n', '\t':
 		return false
-	case '\u2028', '\u2029', '\u2800':
+	case '\u2028', '\u2029':
+		return true
+	case '\u2800', '\U00016FE4', '\U00013441', '\U00013442', '\U0001D159':
+		// Assigned, in none of the classes below, and designed to be blank.
 		return true
 	}
 	// Default_Ignorable_Code_Point is Cf, which is marked whole, together
@@ -211,6 +217,10 @@ func collabSegments(text string) []collabSegment {
 	flush()
 	return out
 }
+
+// Lines are the text of a run split at its newlines: one more part than there
+// are newlines. The page draws a sign before each of them.
+func (s collabSegment) Lines() []string { return strings.Split(s.Text, "\n") }
 
 // HeadingSegments is the heading as it is drawn. A heading may carry stored
 // data, such as the path of a document, so it hides nothing either.

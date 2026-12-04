@@ -353,6 +353,15 @@ func TestCollabPublicationPageDecides(t *testing.T) {
 			p := cpDefaultPreview(t)
 			e := newPublicationEnv(t, p)
 			_, ck, form := e.open()
+			// The page that offers the decision has released the documents.
+			if rows := e.log.List(0); len(rows) != 1 || rows[0].Operation != "collab.page.signin" || rows[0].Status != "succeeded" ||
+				!maps.Equal(rows[0].Parameters, map[string]string{
+					"caller_principal": cpOwner, "owner_principal": cpOwner, "project_id": cpProject, "snapshot_id": cpSnapID,
+					"snapshot_state": "staged", "audience_count": "2", "document_count": "2", "authority_revision_observed": "7",
+					"surface": "collab-decide-page", "provider": "zitadel", "subject": "z-owner",
+				}) {
+				t.Fatalf("sign-in audit = %+v", rows)
+			}
 			other := &http.Cookie{Name: ck.Name, Value: "other-browser"}
 			if got := e.confirm(other, form, c.decision); got.Code != http.StatusBadRequest || len(e.svc.decided()) != 0 {
 				t.Fatalf("other browser = %d %v", got.Code, e.svc.decided())
@@ -592,7 +601,7 @@ func TestCollabPublicationPageDecisionRefusals(t *testing.T) {
 		{&collab.DeniedError{Reason: collab.ReasonOwnerRoleLost}, 403, "collab_access_denied", "failed", "You do not hold the owner role in the team of this project now; nothing was decided."},
 		{collab.ErrOwnerRoleUnavailable, 503, "collab_role_unavailable", "failed", "Your role in the team of this project cannot be read right now; nothing was decided."},
 		{collab.ErrBusy, 503, "collab_busy", "failed", "This project is busy with other requests; nothing was decided."},
-		{errors.New("connection reset"), 503, "collab_store_unavailable", "error", "Nothing was decided. Try again later."},
+		{errors.New("connection reset"), 503, "collab_store_unavailable", "error", collabOutcomeUnknown},
 	} {
 		for _, decision := range []string{"publish", "discard"} {
 			t.Run(c.code+"/"+decision, func(t *testing.T) {
@@ -615,6 +624,37 @@ func TestCollabPublicationPageDecisionRefusals(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A commit whose answer was lost may have published: the page says that the
+// outcome is unknown, never that nothing was decided.
+func TestCollabPublicationPageOutcomeUnknown(t *testing.T) {
+	for _, decision := range []string{"publish", "discard"} {
+		t.Run(decision, func(t *testing.T) {
+			e := newPublicationEnv(t, cpDefaultPreview(t))
+			_, ck, form := e.open()
+			e.svc.applyErr = fmt.Errorf("collab: commit: %w", context.DeadlineExceeded)
+			got := e.confirm(ck, form, decision)
+			body := got.Body.String()
+			if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, "<h1>Outcome unknown</h1>") {
+				t.Fatalf("confirm = %d %s", got.Code, body)
+			}
+			want := []string{
+				"The server could not confirm the outcome of your decision: it may or may not have been applied.",
+				"Open the link again to see the current state.",
+			}
+			if lines := pageLines(t, body); !slices.Equal(lines, want) {
+				t.Fatalf("lines = %q", lines)
+			}
+			if lower := strings.ToLower(body); strings.Contains(lower, "nothing was decided") || strings.Contains(lower, "cannot decide") {
+				t.Fatalf("an unobserved outcome reported as none: %s", body)
+			}
+			if last := e.log.List(1)[0]; last.Operation != "collab.page.publication."+decision || last.Status != "error" ||
+				last.RefusalCode != "collab_store_unavailable" {
+				t.Fatalf("audit = %+v", last)
+			}
+		})
 	}
 }
 
@@ -829,6 +869,11 @@ func TestCollabPublicationPageAuditRedaction(t *testing.T) {
 			t.Fatal("no audit row")
 		}
 		rows = append(rows, got...)
+	}
+	// A stage that is opened and then left.
+	run(nil, "z-owner", nil, "")
+	if len(rows) != 1 || rows[0].Operation != "collab.page.signin" || rows[0].Status != "succeeded" || rows[0].Parameters["snapshot_id"] != cpSnapID {
+		t.Fatalf("abandoned view: audit = %+v", rows)
 	}
 	run(nil, "z-owner", nil, "publish")
 	run(nil, "z-owner", nil, "discard")
