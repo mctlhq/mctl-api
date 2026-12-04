@@ -63,7 +63,17 @@ const (
 		"it does not show who or what wrote it. A reply a person wrote by hand is transport proof only, " +
 		"not evidence that any model answered from the snapshot."
 	collabInboxNoRecall = "Delivered content cannot be recalled."
+	// The status of a request carries no decide_url, so an unanswered staging
+	// call is recovered by repeating it (contract C13).
+	collabInboxRestage = "If the status shows awaiting_approval and you have no decide_url, repeat the call with identical " +
+		"claim_fence, outcome, text and citations; it returns the same staged reply and its decide_url."
 )
+
+// collabReplyNote is the must-open block of a staged reply. It does not name a
+// state: a replayed staging answers for a reply that may already be completed.
+const collabReplyNote = "Only the person can approve or reject a reply, by signing in on the returned decide_url; " +
+	"this tool cannot approve, reject or send anything. Read state in the response: awaiting_approval means " +
+	"the reply still waits for that decision, and a replayed reply may already be completed."
 
 // collabInboxText joins the sentences of one description.
 func collabInboxText(parts ...string) mcplib.ToolOption {
@@ -315,13 +325,13 @@ func (s *Server) collabInboxTools() []server.ServerTool {
 		mcplib.WithDestructiveHintAnnotation(false),
 		mcplib.WithIdempotentHintAnnotation(true),
 		collabInboxText(
-			"Stages a reply to a request you started. Nothing is sent: only your user can approve or reject it, "+
+			"Stages a reply to a request you started. Staging sends nothing: only your user can approve or reject it, "+
 				"on the returned page, and no tool can.",
 			"Show your user the full decide_url exactly as returned.",
 			"answered needs at least one citation into the pinned snapshot; use insufficient_evidence when the snapshot "+
 				"does not support an answer, and never invent a citation.",
 			collabInboxUntrusted, collabInboxHandling, collabInboxProof, collabInboxNoRecall, collabInboxTimeout,
-			collabRequestNote),
+			collabInboxRestage, collabReplyNote),
 		collabRequestIDArg, collabFenceSchemaArg,
 		mcplib.WithString("outcome", mcplib.Required(), mcplib.Enum(outcomes...), mcplib.Description("Whether the snapshot supports an answer.")),
 		mcplib.WithString("text", mcplib.Required(), mcplib.Description("The reply text, at most 32768 bytes.")),

@@ -47,3 +47,6 @@ const CollabRequestNote = collabRequestNote
 
 // CollabStageNote exposes the must-open block of a stage answer.
 const CollabStageNote = collabStageNote
+
+// CollabReplyNote exposes the must-open block of a staged reply.
+const CollabReplyNote = collabReplyNote

@@ -16,6 +16,7 @@ package mcp_test
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
@@ -36,15 +37,15 @@ var collabInboxToolNames = []string{
 }
 
 const (
-	cRequest  = "creq_00000000000000000000000001"
-	cSnapshot = "csn_00000000000000000000000001"
-	cSource   = "src_0123456789abcdef0123456789abcdef"
-	cDigest   = "sha256:56ff3a76d86452b785bc8b35b0250a9a158333aabb4b0dafdc811ceb0957416f"
-	cReplyURL = "https://connect.mctl.ai/collab/replies/" + cRequest
+	cRequest        = "creq_00000000000000000000000001"
+	cDigest         = "sha256:56ff3a76d86452b785bc8b35b0250a9a158333aabb4b0dafdc811ceb0957416f"
+	cReplyURL       = "https://connect.mctl.ai/collab/replies/" + cRequest
+	inboxSnapshotID = "csn_00000000000000000000000001"
+	inboxSourceID   = "src_0123456789abcdef0123456789abcdef"
 )
 
 func inboxCitation() map[string]any {
-	return map[string]any{"source_id": cSource, "content_sha256": cDigest, "start_line": 1, "end_line": 2}
+	return map[string]any{"source_id": inboxSourceID, "content_sha256": cDigest, "start_line": 1, "end_line": 2}
 }
 
 // inboxArgs are valid arguments of each inbox tool, the optional ones left out.
@@ -156,6 +157,8 @@ func TestCollabInboxToolDescriptions(t *testing.T) {
 		proof     = "A reply a person wrote by hand is transport proof only"
 		approval  = "means only that the project owner approved that exact text"
 		recall    = "Delivered content cannot be recalled."
+		restage   = "If the status shows awaiting_approval and you have no decide_url, repeat the call with identical " +
+			"claim_fence, outcome, text and citations; it returns the same staged reply and its decide_url."
 	)
 	want := map[string][]string{
 		"mctl_ask_collab_question": {untrusted, presence, listed, timeout, recall,
@@ -169,11 +172,18 @@ func TestCollabInboxToolDescriptions(t *testing.T) {
 			"Call start before drafting a reply, and call it again while drafting to extend the lease"},
 		"mctl_stage_collab_reply": {untrusted, onAsk, guidance, timeout, proof, approval, recall,
 			"only your user can approve or reject it, on the returned page, and no tool can",
-			"Show your user the full decide_url exactly as returned.", mctlmcp.CollabRequestNote},
+			"Show your user the full decide_url exactly as returned.", restage, mctlmcp.CollabReplyNote},
 		"mctl_refuse_collab_request": {timeout},
 		"mctl_cancel_collab_request": {timeout, recall},
 	}
 	tools := inboxEnv(t).srv.NewConnectMCPServer().ListTools()
+	// A replayed staging may answer for a completed reply, so nothing about
+	// staging calls the record pending.
+	for _, s := range []string{mctlmcp.CollabReplyNote, tools["mctl_stage_collab_reply"].Tool.Description} {
+		if strings.Contains(s, "pending") {
+			t.Errorf("staging a reply is described as pending: %q", s)
+		}
+	}
 	for _, name := range collabInboxToolNames {
 		if len(want[name]) == 0 {
 			t.Fatalf("%s has no pinned sentence", name)
@@ -223,6 +233,53 @@ func TestCollabInboxToolSchemas(t *testing.T) {
 			t.Errorf("%s %s enum = %v, want %v", c.tool, c.arg, p["enum"], c.values)
 		}
 	}
+
+	// The bounds a client is told are the ones the handlers hold to. They are
+	// read as the client gets them, from the marshalled tool.
+	advertised := func(tool string) map[string]any {
+		raw, err := json.Marshal(tools[tool].Tool)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listed struct {
+			InputSchema struct {
+				Properties map[string]any `json:"properties"`
+			} `json:"inputSchema"`
+		}
+		if err := json.Unmarshal(raw, &listed); err != nil {
+			t.Fatal(err)
+		}
+		return listed.InputSchema.Properties
+	}
+	check := func(what string, node any, want map[string]any) {
+		m, _ := node.(map[string]any)
+		for k, v := range want {
+			if !reflect.DeepEqual(m[k], v) {
+				t.Errorf("%s: %s = %v, want %v", what, k, m[k], v)
+			}
+		}
+	}
+	for _, tool := range []string{"mctl_start_collab_request", "mctl_stage_collab_reply"} {
+		check(tool+" claim_fence", advertised(tool)["claim_fence"], map[string]any{"type": "integer", "minimum": 1.0})
+	}
+	check("deadline_seconds", advertised("mctl_ask_collab_question")["deadline_seconds"],
+		map[string]any{"type": "integer", "minimum": 300.0, "maximum": 259200.0})
+	citations := advertised("mctl_stage_collab_reply")["citations"]
+	check("citations", citations, map[string]any{"type": "array", "maxItems": 20.0})
+	list, _ := citations.(map[string]any)
+	item, _ := list["items"].(map[string]any)
+	check("citation", item, map[string]any{"type": "object", "additionalProperties": false,
+		"required": []any{"source_id", "content_sha256", "start_line", "end_line"}})
+	members, _ := item["properties"].(map[string]any)
+	if got := slices.Sorted(maps.Keys(members)); !slices.Equal(got, []string{"content_sha256", "end_line", "source_id", "start_line"}) {
+		t.Errorf("citation members = %v", got)
+	}
+	for _, name := range []string{"source_id", "content_sha256"} {
+		check("citation "+name, members[name], map[string]any{"type": "string"})
+	}
+	for _, name := range []string{"start_line", "end_line"} {
+		check("citation "+name, members[name], map[string]any{"type": "integer", "minimum": 0.0})
+	}
 }
 
 // inboxRequest is what one tool call must put on the wire.
@@ -268,7 +325,7 @@ func TestCollabInboxToolsRoundTrip(t *testing.T) {
 	e := inboxEnv(t)
 	tok := e.token(cPrnA)
 	base := "/api/v1/collab/requests/" + cRequest
-	citation := `{"source_id":"` + cSource + `","content_sha256":"` + cDigest + `","start_line":1,"end_line":2}`
+	citation := `{"source_id":"` + inboxSourceID + `","content_sha256":"` + cDigest + `","start_line":1,"end_line":2}`
 	want := map[string]inboxRequest{
 		"mctl_ask_collab_question":   {"POST", "/api/v1/collab/projects/" + cProject + "/requests", `{"question":"why?","idempotency_key":"ask-1"}`},
 		"mctl_get_collab_request":    {"GET", base, ""},
@@ -286,9 +343,9 @@ func TestCollabInboxToolsRoundTrip(t *testing.T) {
 	// The optional arguments of ask, and text passed on byte for byte.
 	args := inboxArgs("mctl_ask_collab_question")
 	args["question"] = " line one\r\né <b>&amp;</b> \t\n"
-	args["snapshot_id"], args["deadline_seconds"] = cSnapshot, 300
+	args["snapshot_id"], args["deadline_seconds"] = inboxSnapshotID, 300
 	checkInboxRequest(t, e, tok, "mctl_ask_collab_question", args, inboxRequest{"POST", want["mctl_ask_collab_question"].path,
-		`{"question":" line one\r\né <b>&amp;</b> \t\n","idempotency_key":"ask-1","snapshot_id":"` + cSnapshot + `","deadline_seconds":300}`})
+		`{"question":" line one\r\né <b>&amp;</b> \t\n","idempotency_key":"ask-1","snapshot_id":"` + inboxSnapshotID + `","deadline_seconds":300}`})
 	args["deadline_seconds"] = 259200
 	if isErr, text := e.call(tok, "mctl_ask_collab_question", args); isErr {
 		t.Fatalf("the longest deadline: %s", text)
@@ -374,7 +431,7 @@ func TestCollabInboxToolArgumentValidation(t *testing.T) {
 		"mctl_ask_collab_question": append(badIDs("project_id", cProject),
 			drop("question"), set("question", ""), set("question", " \n"), set("question", 7),
 			drop("idempotency_key"), set("idempotency_key", ""), set("idempotency_key", 7),
-			set("snapshot_id", ""), set("snapshot_id", nil), set("snapshot_id", cRequest), set("snapshot_id", cSnapshot+"/x"),
+			set("snapshot_id", ""), set("snapshot_id", nil), set("snapshot_id", cRequest), set("snapshot_id", inboxSnapshotID+"/x"),
 			set("deadline_seconds", 299), set("deadline_seconds", 259201), set("deadline_seconds", 0),
 			set("deadline_seconds", 300.5), set("deadline_seconds", "600"), set("deadline_seconds", nil)),
 		"mctl_get_collab_request":   badIDs("request_id", cRequest),
@@ -385,7 +442,7 @@ func TestCollabInboxToolArgumentValidation(t *testing.T) {
 			drop("text"), set("text", ""), set("text", []any{"a"}),
 			set("citations", nil), set("citations", "x"), set("citations", inboxCitation()),
 			set("citations", []any{"x"}), set("citations", []any{nil}), set("citations", slices.Repeat([]any{inboxCitation()}, 21)),
-			cite("source_id", "src_1"), cite("source_id", "src_"+strings.Repeat("A", 32)), cite("source_id", cSource+"0"),
+			cite("source_id", "src_1"), cite("source_id", "src_"+strings.Repeat("A", 32)), cite("source_id", inboxSourceID+"0"),
 			cite("source_id", 1), cite("content_sha256", strings.TrimPrefix(cDigest, "sha256:")),
 			cite("content_sha256", cDigest+"0"), cite("content_sha256", nil),
 			cite("start_line", -1), cite("start_line", 1.5), cite("start_line", "1"), cite("end_line", -1),
@@ -462,9 +519,13 @@ func TestCollabStageReplyRequiresItsDecidePage(t *testing.T) {
 		return e.callBlocks(e.token(cPrnA), tool, inboxArgs(tool))
 	}
 	good := `{"id":"` + cRequest + `","decide_url":"` + cReplyURL + `"}`
-	isErr, blocks := answer(good)
-	if isErr || len(blocks) != 2 || blocks[0] != good || blocks[1] != mctlmcp.CollabRequestNote {
-		t.Fatalf("with its page: error=%v blocks=%q", isErr, blocks)
+	// A replayed staging of an approved reply is relayed with the same block.
+	replayed := `{"id":"` + cRequest + `","state":"completed","replayed":true,"decide_url":"` + cReplyURL + `"}`
+	for _, body := range []string{good, replayed} {
+		isErr, blocks := answer(body)
+		if isErr || len(blocks) != 2 || blocks[0] != body || blocks[1] != mctlmcp.CollabReplyNote {
+			t.Fatalf("with its page: error=%v blocks=%q", isErr, blocks)
+		}
 	}
 	for name, body := range map[string]string{
 		"no page":        `{"id":"` + cRequest + `"}`,
