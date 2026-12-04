@@ -822,6 +822,21 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		d.failed(w, http.StatusConflict, "What you were shown changed; nothing was decided.")
 		return
 	}
+	// The digest of any other kind need not move when the offer is withdrawn,
+	// so the record as read now must still offer the decision. Invitations and
+	// grants leave that refusal to their store, which names it.
+	if !rec.viewDigestOnly {
+		switch {
+		case rec.Archived:
+			d.auditPage(r, user, id, op, "denied", k, c.ID, rec, "collab_project_archived")
+			d.failed(w, http.StatusConflict, "This project is archived; nothing was decided.")
+			return
+		case !slices.Contains(rec.Allowed, decision):
+			d.auditPage(r, user, id, op, "denied", k, c.ID, rec, "collab_state_conflict")
+			d.failed(w, http.StatusConflict, "This decision is no longer offered; nothing was decided.")
+			return
+		}
+	}
 	err = errCollabNoSuchDecision
 	if rec.Apply != nil {
 		err = rec.Apply(r.Context(), decision)

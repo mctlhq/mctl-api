@@ -609,3 +609,50 @@ func TestCollabPageGrantOperationOffer(t *testing.T) {
 		t.Fatalf("active: %d %q", rec.Code, s.asked)
 	}
 }
+
+// What was offered at sign-in must still be offered by the record as read for
+// the decision, also when nothing that is digested changed.
+func TestCollabPageKindOfferWithdrawn(t *testing.T) {
+	cases := []struct {
+		name       string
+		set        func(*noteKind)
+		code, body string
+	}{
+		{"nothing allowed", func(n *noteKind) { n.allowed = nil }, "collab_state_conflict", "no longer offered"},
+		{"only another decision", func(n *noteKind) { n.allowed = []string{"discard"} }, "collab_state_conflict", "no longer offered"},
+		{"archived", func(n *noteKind) { n.archived = true }, "collab_project_archived", "This project is archived"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			n := newNoteKind("body")
+			e, log := newNoteEnv(t, n)
+			_, ck, form := e.signIn(cpNoteKind, cpNoteID, "z-owner")
+			shown := e.shownDigest()
+			c.set(n)
+			rec, ref := n.kind().Read(context.Background(), cpNoteID, cpOwner)
+			if ref != nil {
+				t.Fatal("read refused")
+			}
+			if now, err := rec.shownDigest(); err != nil || now != shown {
+				t.Fatalf("the digest moved: %s %v", now, err)
+			}
+			got := e.confirm(ck, form, "publish")
+			if got.Code != http.StatusConflict || !strings.Contains(got.Body.String(), c.body) || len(n.applied) != 0 {
+				t.Fatalf("confirm = %d %v %s", got.Code, n.applied, got.Body.String())
+			}
+			if last := log.List(1)[0]; last.Operation != "collab.page.note.publish" || last.Status != "denied" ||
+				last.RefusalCode != c.code || last.Parameters["note_id"] != cpNoteID || last.Parameters["project_id"] != "cprj_note" {
+				t.Fatalf("audit = %+v", last)
+			}
+		})
+	}
+	// Withdrawing some other decision leaves the one taken.
+	n := newNoteKind("body")
+	n.allowed = []string{"publish", "discard"}
+	e, _ := newNoteEnv(t, n)
+	_, ck, form := e.signIn(cpNoteKind, cpNoteID, "z-owner")
+	n.allowed = []string{"publish"}
+	if got := e.confirm(ck, form, "publish"); got.Code != http.StatusOK || !slices.Equal(n.applied, []string{"publish"}) {
+		t.Fatalf("still offered: %d %v", got.Code, n.applied)
+	}
+}

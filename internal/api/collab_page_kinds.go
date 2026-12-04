@@ -58,7 +58,10 @@ type collabPageRecord struct {
 	Wide   bool
 	// Archived refuses the page as one of an archived project.
 	Archived bool
-	// Allowed are the decisions offered now, each the Value of a button.
+	// Allowed are the decisions offered now, each the Value of a button. For
+	// every kind but invitation and grant a decision is applied only if the
+	// record as read for it is not Archived and still allows it. Apply still
+	// decides under the store's own lock.
 	Allowed []string
 	Buttons []collabButton
 	// Audit adds the facts of the record to an audit entry.
