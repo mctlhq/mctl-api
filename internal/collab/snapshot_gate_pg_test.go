@@ -205,6 +205,10 @@ func TestPGSnapshotGateRecomputesTheManifest(t *testing.T) {
 		"emptied": {sql: `DELETE FROM collab_snapshot_documents WHERE snapshot_id = $1`},
 		"salt":    {sql: `UPDATE collab_snapshots SET salt = repeat('0', length(salt)) WHERE id = $1`},
 		"version": {sql: `UPDATE collab_snapshots SET version = version + 1 WHERE id = $1`},
+		// The reader is no longer in the stored audience: still a mismatch, not
+		// a publication that is not theirs.
+		"audience": {sql: `UPDATE collab_snapshots SET audience = jsonb_set(audience, '{0,principal_id}',
+			to_jsonb('prn_00000000000000000000000000'::text)) WHERE id = $1`},
 		"content": {sql: `UPDATE collab_snapshot_documents SET content = 'omega'::bytea WHERE snapshot_id = $1 AND path = 'docs/a.md'`, content: true},
 		"uncited": {sql: `UPDATE collab_snapshot_documents SET content = 'omega'::bytea WHERE snapshot_id = $1 AND path = 'docs/b.md'`, content: true},
 	} {
@@ -338,6 +342,30 @@ func TestPGInboxOverPublishedSnapshots(t *testing.T) {
 	wantErr(t, err, ErrDigestMismatch)
 	if released.Reply != nil || released.Question != "" || e.in.dump() != before {
 		t.Fatalf("a failed read released %+v or changed the record", released)
+	}
+}
+
+// A stored audience that no longer names the sender is damage, not a loss of
+// authority: no call and no purge may delete the content of a request on it.
+func TestPGDamagedAudienceDecidesNothing(t *testing.T) {
+	e := newGateEnv(t)
+	ctx := context.Background()
+	p, sender, snap := e.shared()
+	r := e.in.ask(p, sender)
+	e.exec(`UPDATE collab_snapshots SET audience = jsonb_set(audience, '{0,principal_id}',
+		to_jsonb('prn_00000000000000000000000000'::text)) WHERE id = $1`, snap.ID)
+	before := e.in.dump()
+	n, err := e.s.PurgeRequestContent(ctx)
+	wantErr(t, err, ErrDigestMismatch)
+	if n != 0 {
+		t.Errorf("the purge deleted the content of %d requests", n)
+	}
+	released, err := e.s.RequestStatus(ctx, r.ID, sender)
+	wantErr(t, err, ErrDigestMismatch)
+	_, err = e.s.Claim(ctx, ClaimInput{RequestID: r.ID, Recipient: p.OwnerPrincipal, IdempotencyKey: key()})
+	wantErr(t, err, ErrDigestMismatch)
+	if released.Question != "" || e.in.dump() != before {
+		t.Fatalf("a failed read released %+v or changed the record:\n%s\n%s", released, before, e.in.dump())
 	}
 }
 

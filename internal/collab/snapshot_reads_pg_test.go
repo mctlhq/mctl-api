@@ -506,8 +506,11 @@ func TestPGSnapshotCurrentForReader(t *testing.T) {
 	if id != "" {
 		t.Fatalf("row %s", id)
 	}
-	none(outsider)
+	// Nor is anyone turned away on the word of rows that do not match.
+	_, err = current(outsider)
+	wantErr(t, err, ErrDigestMismatch)
 	e.exec(`UPDATE collab_snapshots SET version = version - 1 WHERE id = $1`, snap.ID)
+	none(outsider)
 	// A membership that ended without anything else changing.
 	e.exec(`UPDATE collab_memberships SET state = 'removed' WHERE project_id = $1 AND principal_id = $2`, p.ID, ungranted)
 	none(ungranted)
@@ -844,6 +847,31 @@ func TestPGSnapshotReadDigests(t *testing.T) {
 		e.exec(`DELETE FROM collab_snapshot_documents WHERE snapshot_id = $1`, snap.ID)
 		wantNothingButDigest(t, e.s, snap, m)
 	})
+	// An audience that no longer names the reader, or names them under a
+	// membership they do not hold while the manifest is damaged, is no
+	// publication that is not theirs.
+	for name, set := range map[string]string{
+		"the audience": `audience = jsonb_set(audience, '{0,principal_id}', to_jsonb('prn_00000000000000000000000000'::text))`,
+		"the membership of a damaged audience": `audience = jsonb_set(audience, '{0,invitation_id}', to_jsonb('cinv_other'::text)),
+			salt = repeat('0', length(salt))`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSnapEnv(t)
+			_, m, snap := e.shared()
+			e.exec(`UPDATE collab_snapshots SET `+set+` WHERE id = $1`, snap.ID)
+			// The list does not even look at a publication whose stored
+			// audience does not name its caller: see snapshotCandidates.
+			for _, op := range readOps {
+				if op.name == "list" {
+					continue
+				}
+				got, err := op.call(e.s, snap, m)
+				if !errors.Is(err, ErrDigestMismatch) || gotAnything(got) {
+					t.Fatalf("%s: %+v %v", op.name, got, err)
+				}
+			}
+		})
+	}
 	t.Run("a stage of the owner", func(t *testing.T) {
 		e := newSnapEnv(t)
 		p, m, snap := e.shared()

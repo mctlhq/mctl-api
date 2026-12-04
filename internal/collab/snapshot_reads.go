@@ -65,9 +65,12 @@ func currentSnapshot(ctx context.Context, tx pgx.Tx, projectID string, now time.
 // ErrSnapshotNotFound; every other error is a failed read.
 //
 // It checks no grant, archive or owner role: the caller decides those in the
-// same fence. The owner is never in an audience. Of the digests it checks only
-// what needs no documents, the version, since a SnapshotRef built from the row
-// carries it; a version that does not match is ErrDigestMismatch.
+// same fence. The owner is never in an audience. A reader is turned away only
+// by an audience that matches the manifest, which is recomputed for that answer
+// (notForReader). For a reader it lets through it checks only the version,
+// since a SnapshotRef built from the row carries it; the manifest is then the
+// caller's to verify. A version or manifest that does not match is
+// ErrDigestMismatch.
 func currentForReader(ctx context.Context, tx pgx.Tx, p *Project, reader string, now time.Time) (snapshotRow, error) {
 	r, err := currentSnapshot(ctx, tx, p.ID, now)
 	if err != nil {
@@ -75,19 +78,35 @@ func currentForReader(ctx context.Context, tx pgx.Tx, p *Project, reader string,
 	}
 	i := slices.IndexFunc(r.Audience, func(m snapshotMember) bool { return m.PrincipalID == reader })
 	if i < 0 {
-		return snapshotRow{}, ErrSnapshotNotFound
+		return snapshotRow{}, notForReader(ctx, tx, &r)
 	}
 	invitations, err := activeInvitations(ctx, tx, p.ID, []string{reader})
 	if err != nil {
 		return snapshotRow{}, err
 	}
 	if invitation, ok := invitations[reader]; !ok || invitation != r.Audience[i].InvitationID {
-		return snapshotRow{}, ErrSnapshotNotFound
+		return snapshotRow{}, notForReader(ctx, tx, &r)
 	}
 	if err := r.verifyVersion(); err != nil {
 		return snapshotRow{}, err
 	}
 	return r, nil
+}
+
+// notForReader is the answer to a reader the stored audience leaves out. That
+// answer is an observation only if the audience is the published one, so the
+// manifest, which covers its principals, is recomputed first: rows that do not
+// match it are a failed read, never an absence a caller may act on. The
+// membership an entry names is not in the manifest.
+func notForReader(ctx context.Context, tx pgx.Tx, r *snapshotRow) error {
+	sources, err := readSources(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	if err := r.verifySources(sources); err != nil {
+		return err
+	}
+	return ErrSnapshotNotFound
 }
 
 // authorizeRead decides whether caller may read in the locked project at all:
