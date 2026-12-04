@@ -406,7 +406,7 @@ func TestCollabSnapshotList(t *testing.T) {
 	if !slices.Equal(svc.args, []string{collabB}) || len(st.calls) != 0 {
 		t.Errorf("args %v store %v", svc.args, st.calls)
 	}
-	wantAudit(t, h, "collab.snapshot.list", collabB, map[string]string{"items": "1", "truncated": "true", "snapshot_ids": snapID})
+	wantAudit(t, h, "collab.snapshot.list", collabB, map[string]string{"items": "1", "truncated": "true", "snapshot_id_1": snapID})
 
 	// The owner's own item carries the owner facts and the owner path no grant.
 	owned := snapFixture()
@@ -583,12 +583,103 @@ func TestCollabSnapshotUnshare(t *testing.T) {
 		t.Errorf("args %v store %v", svc.args, st.calls)
 	}
 	wantAudit(t, h, r.op, collabA, map[string]string{"project_id": snapProject, "owner_principal": collabA,
-		"unshared": "1", "discarded": "1", "unshared_ids": snapID, "discarded_ids": snapStageID})
+		"unshared": "1", "discarded": "1", "unshared_id_1": snapID, "discarded_id_1": snapStageID})
 
 	// Repeating it is an empty result, as lists.
 	svc.unshare = collab.UnshareResult{ProjectID: snapProject}
 	got = decodeSnap(t, h.do(collabA, r.method, r.path, ""), 200)
 	wantJSON(t, got, `{"project_id":"`+snapProject+`","unshared":[],"discarded":[]}`)
+}
+
+// Every audit read surface passes rows through audit.RedactEntry, which masks
+// long values: the ids of many snapshots have to survive it.
+func TestCollabSnapshotAuditIDsSurviveRedaction(t *testing.T) {
+	ids := func(from, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "csn_" + strings.Repeat("0", 22) + strconv.Itoa(from+i)
+		}
+		return out
+	}
+	svc := newFakeSnapshots()
+	svc.list = collab.SnapshotList{}
+	listed := ids(1000, collab.MaxSharedSnapshotsListed)
+	for _, id := range listed {
+		s := snapFixture()
+		s.ID = id
+		svc.list.Items = append(svc.list.Items, collab.SnapshotRead{Snapshot: s, Evidence: snapEvidence()})
+	}
+	unshared, discarded := ids(2000, 5), ids(3000, 20)
+	svc.unshare = collab.UnshareResult{ProjectID: snapProject, Unshared: unshared, Discarded: discarded}
+	h, _ := newSnapshotHarness(t, svc)
+	for route, want := range map[string]map[string][]string{
+		"list":    {"snapshot_id": listed},
+		"unshare": {"unshared_id": unshared, "discarded_id": discarded},
+	} {
+		r := snapRouteNamed(route)
+		decodeSnap(t, h.do(collabA, r.method, r.path, ""), 200)
+		got := audit.RedactEntry(h.lastAudit()).Parameters
+		for key, list := range want {
+			for i, id := range list {
+				if k := key + "_" + strconv.Itoa(i+1); got[k] != id {
+					t.Errorf("%s %s = %q, want %s", route, k, got[k], id)
+				}
+			}
+		}
+		for k, v := range got {
+			if v == "[REDACTED]" {
+				t.Errorf("%s %s is masked", route, k)
+			}
+		}
+	}
+}
+
+// The state of a view is the effective one: a stage or publication past its
+// time is expired, whatever the row still says.
+func TestCollabSnapshotViewEffectiveState(t *testing.T) {
+	published := snapFixture()
+	published.Owner = snapOwnerFacts()
+	published.EffectiveState = "expired"
+	stage := snapStageFixture()
+	stage.EffectiveState = "expired"
+	svc := newFakeSnapshots()
+	svc.read = collab.SnapshotRead{Snapshot: published, Stages: []collab.Snapshot{stage}, Evidence: snapEvidence()}
+	svc.list = collab.SnapshotList{Items: []collab.SnapshotRead{{Snapshot: published, Evidence: snapEvidence()}}}
+	svc.staged = stage
+	h, _ := newSnapshotHarness(t, svc)
+	state := func(v any) any {
+		m, _ := v.(map[string]any)
+		return m["state"]
+	}
+	first := func(v any) any {
+		l, _ := v.([]any)
+		if len(l) != 1 {
+			t.Fatalf("not one record: %v", v)
+		}
+		return l[0]
+	}
+	call := func(route string, status int) map[string]any {
+		r := snapRouteNamed(route)
+		return decodeSnap(t, h.do(collabA, r.method, r.path, r.body), status)
+	}
+	got := call("get", 200)
+	if state(got["snapshot"]) != "expired" || state(first(got["stages"])) != "expired" {
+		t.Errorf("get = %v and %v, want expired", state(got["snapshot"]), state(first(got["stages"])))
+	}
+	if s := h.lastAudit().Parameters["state"]; s != "expired" {
+		t.Errorf("get audit state = %q", s)
+	}
+	if s := state(first(call("list", 200)["snapshots"])); s != "expired" {
+		t.Errorf("list = %v, want expired", s)
+	}
+	if s := call("stage", 201)["state"]; s != "expired" {
+		t.Errorf("stage = %v, want expired", s)
+	}
+	// A record the service gave no effective state shows its stored one.
+	svc.staged.EffectiveState = ""
+	if s := call("stage", 201)["state"]; s != "staged" {
+		t.Errorf("without an effective state = %v, want staged", s)
+	}
 }
 
 func TestCollabSnapshotRouteErrors(t *testing.T) {

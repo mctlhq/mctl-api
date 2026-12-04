@@ -405,6 +405,15 @@ func snapshotExtra(pairs ...string) map[string]string {
 	return out
 }
 
+// snapshotAuditIDs records every id under a key of its own: prefix_1, prefix_2
+// and so on. A joined list of four ids is long enough for audit.RedactEntry to
+// mask, and then what was released cannot be read back.
+func snapshotAuditIDs(extra map[string]string, prefix string, ids []string) {
+	for i, id := range ids {
+		extra[prefix+"_"+strconv.Itoa(i+1)] = id
+	}
+}
+
 // snapshotOwnerRead reports whether the service answered a get as to the
 // owner, which it says only by putting owner facts on records. With a current
 // snapshot that record decides. With none, the stages are all there is, and
@@ -500,9 +509,9 @@ func (s *collabSnapshotAPI) listSnapshots(w http.ResponseWriter, r *http.Request
 		ids = append(ids, it.Snapshot.ID)
 		v.Snapshots = append(v.Snapshots, collabSnapshotItemView{snapshotRecordView(it.Snapshot), snapshotEvidenceView(it.Evidence)})
 	}
-	s.h.auditCollab(r, user, op, "succeeded", collabAuditFields{Extra: snapshotExtra(
-		"items", strconv.Itoa(len(ids)), "truncated", strconv.FormatBool(list.Truncated),
-		"snapshot_ids", strings.Join(ids, ","))})
+	extra := snapshotExtra("items", strconv.Itoa(len(ids)), "truncated", strconv.FormatBool(list.Truncated))
+	snapshotAuditIDs(extra, "snapshot_id", ids)
+	s.h.auditCollab(r, user, op, "succeeded", collabAuditFields{Extra: extra})
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -634,8 +643,9 @@ func (s *collabSnapshotAPI) unshareSnapshot(w http.ResponseWriter, r *http.Reque
 	}
 	// Only the owner gets a result.
 	f.OwnerPrincipal = prn
-	f.Extra = snapshotExtra("unshared", strconv.Itoa(len(res.Unshared)), "discarded", strconv.Itoa(len(res.Discarded)),
-		"unshared_ids", strings.Join(res.Unshared, ","), "discarded_ids", strings.Join(res.Discarded, ","))
+	f.Extra = snapshotExtra("unshared", strconv.Itoa(len(res.Unshared)), "discarded", strconv.Itoa(len(res.Discarded)))
+	snapshotAuditIDs(f.Extra, "unshared_id", res.Unshared)
+	snapshotAuditIDs(f.Extra, "discarded_id", res.Discarded)
 	s.h.auditCollab(r, user, op, "succeeded", f)
 	writeJSON(w, http.StatusOK, collabSnapshotUnshareView{ProjectID: res.ProjectID,
 		Unshared: append([]string{}, res.Unshared...), Discarded: append([]string{}, res.Discarded...)})
