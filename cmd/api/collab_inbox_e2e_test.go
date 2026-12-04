@@ -52,7 +52,10 @@ import (
 
 const (
 	inboxE2EMarker = "heron"
-	// inboxE2EWithheld is the fact of the document the owner did not select.
+	// inboxE2EWithheld is the fact of the document the owner did not select for
+	// the sender. The server does hold it: in a stage of the same project that
+	// is never published, and in a publication of another project whose audience
+	// leaves the sender out.
 	inboxE2EWithheld = "The heron key rotation window is on Thursdays."
 	inboxE2ESecret   = "thursday"
 )
@@ -389,6 +392,15 @@ type inboxE2ESnapshot struct {
 // publish stages the documents for the reader and publishes them on the page.
 func (e *inboxE2E) publish(t *testing.T, owner, projectID, reader string, version int64, docs ...collab.SourceInput) inboxE2ESnapshot {
 	t.Helper()
+	s := e.stage(t, owner, projectID, reader, docs...)
+	e.decide(t, owner, s.DecideURL, "publish")
+	s.Version = version
+	return s
+}
+
+// stage stages the documents for the reader and publishes nothing.
+func (e *inboxE2E) stage(t *testing.T, owner, projectID, reader string, docs ...collab.SourceInput) inboxE2ESnapshot {
+	t.Helper()
 	list := make([]any, 0, len(docs))
 	for _, d := range docs {
 		list = append(list, map[string]any{"path": d.Path, "section": d.Section, "revision": d.Revision,
@@ -397,8 +409,6 @@ func (e *inboxE2E) publish(t *testing.T, owner, projectID, reader string, versio
 	var s inboxE2ESnapshot
 	e.ok(t, owner, "mctl_stage_collab_snapshot", map[string]any{"project_id": projectID, "audience": []string{e.prn(reader)},
 		"documents": list, "retain_days": 7, "idempotency_key": e.key()}, &s)
-	e.decide(t, owner, s.DecideURL, "publish")
-	s.Version = version
 	return s
 }
 
@@ -491,6 +501,15 @@ func (e *inboxE2E) draft(t *testing.T, who string, r inboxE2ERequest, outcome, t
 	return staged
 }
 
+// inboxE2ERowText is the text of a whole row x of table, the bytes of a document
+// included.
+func inboxE2ERowText(table string) string {
+	if table == "collab_snapshot_documents" {
+		return `convert_from(x.content, 'UTF8') || to_jsonb(x)::text`
+	}
+	return `to_jsonb(x)::text`
+}
+
 func (e *inboxE2E) count(t *testing.T, sql string, args ...any) int {
 	t.Helper()
 	var n int
@@ -577,6 +596,8 @@ func TestCollabE2EInbox(t *testing.T) {
 	}
 	var annas, brunos string // the projects, by owner
 	var annaSnap, brunoSnap inboxE2ESnapshot
+	var private string // anna's project whose publication leaves bruno out
+	var unpublished, privateSnap inboxE2ESnapshot
 	var askGrant string
 	var first, reverse inboxE2ERequest
 	seen := &strings.Builder{} // everything said on the question, reply, citation and status path
@@ -592,8 +613,16 @@ func TestCollabE2EInbox(t *testing.T) {
 		askGrant = e.grant(t, inboxE2EAnna, annas, inboxE2EBruno, collab.OperationAsk)
 		e.grant(t, inboxE2EAnna, annas, inboxE2EBruno, collab.OperationQuery)
 		e.grant(t, inboxE2EAnna, annas, inboxE2ECarol, collab.OperationQuery)
-		// Only the selected document is staged; the other one never leaves.
+		// Only the selected document is published to bruno. The other one is on
+		// the server all the same: staged here and never published, and
+		// published to carol in a project bruno belongs to and may query.
 		annaSnap = e.publish(t, inboxE2EAnna, annas, inboxE2EBruno, 1, inboxE2EShared)
+		unpublished = e.stage(t, inboxE2EAnna, annas, inboxE2EBruno, inboxE2EShared, inboxE2EUnselected)
+		private = e.project(t, inboxE2EAnna, inboxE2EBruno, inboxE2ECarol)
+		e.grant(t, inboxE2EAnna, private, inboxE2EBruno, collab.OperationQuery)
+		e.grant(t, inboxE2EAnna, private, inboxE2EBruno, collab.OperationAsk)
+		e.grant(t, inboxE2EAnna, private, inboxE2ECarol, collab.OperationQuery)
+		privateSnap = e.publish(t, inboxE2EAnna, private, inboxE2ECarol, 1, inboxE2EUnselected)
 		brunos = e.project(t, inboxE2EBruno, inboxE2EAnna)
 		e.grant(t, inboxE2EBruno, brunos, inboxE2EAnna, collab.OperationQuery)
 		e.grant(t, inboxE2EBruno, brunos, inboxE2EAnna, collab.OperationAsk)
@@ -758,19 +787,57 @@ func TestCollabE2EInbox(t *testing.T) {
 	})
 
 	step("the withheld fact is on no path", func(t *testing.T) {
-		const q = "Heron question: when is the key rotation window?"
+		const q, window = "Heron question: when is the key rotation window?", "heron key rotation window"
+		source := func(projectID string) string {
+			return collab.SourceID(projectID, inboxE2EUnselected.Path, inboxE2EUnselected.Section)
+		}
+		// The fact is there to be had: carol, whom its publication names, finds
+		// it.
+		if out := e.ok(t, inboxE2ECarol, "mctl_search_collab_snapshot",
+			map[string]any{"project_id": private, "query": window}, nil); !strings.Contains(strings.ToLower(out), inboxE2ESecret) {
+			t.Fatalf("search of carol = %s: there is nothing to withhold", out)
+		}
 		r := e.ask(t, inboxE2EBruno, annas, q)
 		r = e.take(t, inboxE2EAnna, r.ID)
 		say(r.Question)
-		search := e.ok(t, inboxE2EAnna, "mctl_search_collab_snapshot",
-			map[string]any{"project_id": annas, "query": "heron key rotation window"}, nil)
-		say(search)
-		if !strings.Contains(search, `"insufficient_evidence":true`) {
-			t.Fatalf("search = %s", search)
+		// Neither side of the request finds it in the project that was asked.
+		for _, who := range []string{inboxE2EBruno, inboxE2EAnna} {
+			search := e.ok(t, who, "mctl_search_collab_snapshot", map[string]any{"project_id": annas, "query": window}, nil)
+			say(search)
+			if !strings.Contains(search, `"insufficient_evidence":true`) {
+				t.Errorf("search of %s = %s", who, search)
+			}
 		}
-		// The snapshot holds nothing to cite for it.
-		say(e.refused(t, inboxE2EAnna, "mctl_stage_collab_reply", inboxE2EReplyArgs(r, collab.OutcomeAnswered,
-			"Heron answer: see the operations notes.", inboxE2ECite(annas, inboxE2EUnselected, 0, 0)), "collab_citation_invalid"))
+		// Nothing the sender can call gives it to them.
+		say(e.ok(t, inboxE2EBruno, "mctl_get_collab_snapshot", map[string]any{"project_id": annas}, nil))
+		list := e.ok(t, inboxE2EBruno, "mctl_list_collab_snapshots", map[string]any{}, nil)
+		say(list)
+		if !strings.Contains(list, annaSnap.SnapshotID) || strings.Contains(list, privateSnap.SnapshotID) ||
+			strings.Contains(list, unpublished.SnapshotID) {
+			t.Errorf("list of the sender = %s", list)
+		}
+		read := func(projectID, snapshotID string) map[string]any {
+			return map[string]any{"project_id": projectID, "snapshot_id": snapshotID, "source_id": source(projectID)}
+		}
+		for _, c := range []struct {
+			tool, code string
+			args       map[string]any
+		}{
+			{"mctl_read_collab_source", "collab_snapshot_not_found", read(annas, annaSnap.SnapshotID)},
+			{"mctl_read_collab_source", "collab_snapshot_superseded", read(annas, unpublished.SnapshotID)},
+			{"mctl_read_collab_source", "collab_snapshot_not_found", read(private, privateSnap.SnapshotID)},
+			{"mctl_get_collab_snapshot", "collab_snapshot_not_found", map[string]any{"project_id": private}},
+			{"mctl_search_collab_snapshot", "collab_snapshot_not_found", map[string]any{"project_id": private, "query": window}},
+			{"mctl_ask_collab_question", "collab_snapshot_not_found",
+				map[string]any{"project_id": private, "question": q, "idempotency_key": e.key()}},
+		} {
+			say(e.refused(t, inboxE2EBruno, c.tool, c.args, c.code))
+		}
+		// Nor can the reply cite it, from the stage or from the other project.
+		for _, cited := range []string{annas, private} {
+			say(e.refused(t, inboxE2EAnna, "mctl_stage_collab_reply", inboxE2EReplyArgs(r, collab.OutcomeAnswered,
+				"Heron answer: see the operations notes.", inboxE2ECite(cited, inboxE2EUnselected, 0, 0)), "collab_citation_invalid"))
+		}
 		staged := e.draft(t, inboxE2EAnna, r, collab.OutcomeInsufficientEvidence, "Heron answer: the shared snapshot does not say.")
 		p := e.offered(t, inboxE2EAnna, staged.DecideURL)
 		say(p.text())
@@ -780,18 +847,31 @@ func TestCollabE2EInbox(t *testing.T) {
 		if got.Reply == nil || got.Reply.Outcome != collab.OutcomeInsufficientEvidence || len(got.Reply.Citations) != 0 {
 			t.Fatalf("status = %s", text)
 		}
-		var stored string
-		if err := e.db.admin.QueryRow(context.Background(), `SELECT
-			coalesce((SELECT string_agg(to_jsonb(r)::text, E'\n') FROM `+e.db.name+`.collab_requests r), '') ||
-			coalesce((SELECT string_agg(convert_from(content, 'UTF8') || to_jsonb(d)::text, E'\n') FROM `+e.db.name+`.collab_snapshot_documents d), '')`).Scan(&stored); err != nil {
-			t.Fatal(err)
-		}
-		if !strings.Contains(seen.String(), answer) || !strings.Contains(stored, "PostgreSQL") {
+		if !strings.Contains(seen.String(), answer) {
 			t.Fatal("nothing was captured: nothing was checked")
 		}
-		for name, text := range map[string]string{"the question, reply, citation and status path": seen.String(), "the database": stored} {
-			if strings.Contains(strings.ToLower(text), inboxE2ESecret) {
-				t.Errorf("%s holds the withheld fact", name)
+		if strings.Contains(strings.ToLower(seen.String()), inboxE2ESecret) {
+			t.Error("the question, reply, citation and status path holds the withheld fact")
+		}
+		// In the database it is in those two snapshots and in no request or
+		// event.
+		holding := func(table, column string) string {
+			var out string
+			if err := e.db.admin.QueryRow(context.Background(), `SELECT coalesce(string_agg(DISTINCT `+column+`, ',' ORDER BY `+column+`), '')
+				FROM `+e.db.name+`.`+table+` x WHERE position($1 in lower(`+inboxE2ERowText(table)+`)) > 0`,
+				inboxE2ESecret).Scan(&out); err != nil {
+				t.Fatal(err)
+			}
+			return out
+		}
+		want := []string{unpublished.SnapshotID, privateSnap.SnapshotID}
+		slices.Sort(want)
+		if got := holding("collab_snapshot_documents", "snapshot_id"); got != strings.Join(want, ",") {
+			t.Errorf("snapshots holding the withheld fact = %q, want %v", got, want)
+		}
+		for table, column := range map[string]string{"collab_requests": "id", "collab_events": "kind"} {
+			if got := holding(table, column); got != "" {
+				t.Errorf("%s holds the withheld fact: %s", table, got)
 			}
 		}
 	})
