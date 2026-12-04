@@ -50,6 +50,9 @@ type Store struct {
 	snapshotGate SnapshotGate
 	slots        *fenceSlots        // shared by the stores of one pool
 	fenceHook    func(point string) // tests only; nil in production
+	// listCandidates is the most projects one list of shared snapshots
+	// decides; zero is maxListCandidates. Tests lower it.
+	listCandidates int
 }
 
 // Option configures a Store. Options are applied before the store connects, so

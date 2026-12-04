@@ -74,24 +74,29 @@ func (s *Store) PurgeSnapshotContent(ctx context.Context) (int64, error) {
 // purgeCandidates is an unlocked prefilter; each project is decided again under
 // its lock.
 func (s *Store) purgeCandidates(ctx context.Context) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	var exists bool
-	if err := s.pool.QueryRow(ctx, `SELECT to_regclass('collab_snapshots') IS NOT NULL`).Scan(&exists); err != nil {
-		return nil, fmt.Errorf("collab: purge tables: %w", err)
-	}
-	if !exists {
-		return nil, nil
-	}
-	rows, err := s.pool.Query(ctx, `SELECT DISTINCT s.project_id FROM collab_snapshots s
-		JOIN collab_projects p ON p.id = s.project_id
-		WHERE `+duePredicate(`p.archived_at IS NOT NULL`)+` ORDER BY s.project_id`, s.now())
+	var out []string
+	wait := fenceSlotWait
+	err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `SELECT to_regclass('collab_snapshots') IS NOT NULL`).Scan(&exists); err != nil {
+			return fmt.Errorf("collab: purge tables: %w", err)
+		}
+		if !exists {
+			return nil
+		}
+		rows, err := s.pool.Query(ctx, `SELECT DISTINCT s.project_id FROM collab_snapshots s
+			JOIN collab_projects p ON p.id = s.project_id
+			WHERE `+duePredicate(`p.archived_at IS NOT NULL`)+` ORDER BY s.project_id`, s.now())
+		if err != nil {
+			return fmt.Errorf("collab: purge candidates: %w", err)
+		}
+		if out, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return fmt.Errorf("collab: purge candidates: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("collab: purge candidates: %w", err)
-	}
-	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("collab: purge candidates: %w", err)
+		return nil, err
 	}
 	return out, nil
 }

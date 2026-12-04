@@ -64,4 +64,9 @@ CREATE TABLE IF NOT EXISTS collab_snapshot_documents (
   content_sha256 TEXT NOT NULL,
   content BYTEA NOT NULL,
   PRIMARY KEY (snapshot_id, source_id));
+
+CREATE INDEX IF NOT EXISTS collab_snapshots_live_stages ON collab_snapshots (project_id, stage_expires_at)
+  WHERE state = 'staged' AND ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS collab_memberships_active_principal ON collab_memberships (principal_id)
+  WHERE state = 'active';
 `

@@ -123,17 +123,26 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 	docs := documentsOf(in)
 	slices.SortFunc(docs, func(a, b storedDocument) int { return compareSources(a.Source, b.Source) })
 
+	// Only the owner stages, and the owner never changes: anyone else is
+	// answered before the call waits for the project. The lookup and the fence
+	// share the budget of the call.
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	wait := fenceSlotWait
+	if err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
+		return projectRelation(ctx, s.pool, in.ProjectID, in.Actor)
+	}); err != nil {
+		return Snapshot{}, err
+	}
+
 	var (
 		out      Snapshot
 		replayed snapshotRow
 		stored   []storedDocument
 		release  bool // the stored sources of a replay
 	)
-	err = s.withFence(ctx, in.ProjectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+	err = s.fenced(ctx, in.ProjectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		out, replayed, stored, release = Snapshot{}, snapshotRow{}, nil, false
-		if err := projectRelation(ctx, tx, p, in.Actor); err != nil {
-			return err
-		}
 		if err := s.requireOwnerInTx(p, in.Actor, true); err != nil {
 			return err
 		}
@@ -267,18 +276,34 @@ func compareSources(a, b Source) int {
 // or unknown id is ErrNotFound and any other signer ErrWrongSigner; the pages
 // answer both with the one not-found page. ctx carries the budget of the whole
 // call, which the fence that follows shares.
-func (s *Store) projectOfSnapshot(ctx context.Context, id, signer string) (string, error) {
+//
+// A bounded call passes what is left of its slot wait and looks the snapshot up
+// under a slot; a de-escalation passes nil and takes none, here as in its
+// fence.
+func (s *Store) projectOfSnapshot(ctx context.Context, id, signer string, wait *time.Duration) (string, error) {
 	if !csnRe.MatchString(id) || !validPrincipal(signer) {
 		return "", ErrNotFound
 	}
 	var projectID, owner string
-	err := s.pool.QueryRow(ctx, `SELECT p.id, p.owner_principal FROM collab_snapshots s
-		JOIN collab_projects p ON p.id = s.project_id WHERE s.id = $1`, id).Scan(&projectID, &owner)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", ErrNotFound
+	find := func(ctx context.Context) error {
+		err := s.pool.QueryRow(ctx, `SELECT p.id, p.owner_principal FROM collab_snapshots s
+			JOIN collab_projects p ON p.id = s.project_id WHERE s.id = $1`, id).Scan(&projectID, &owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
+			return fmt.Errorf("collab: find snapshot: %w", err)
+		}
+		return nil
+	}
+	var err error
+	if wait == nil {
+		err = find(ctx)
+	} else {
+		err = s.boundedLookup(ctx, wait, find)
 	}
 	if err != nil {
-		return "", fmt.Errorf("collab: find snapshot: %w", err)
+		return "", err
 	}
 	if signer != owner {
 		return "", ErrWrongSigner
@@ -293,18 +318,20 @@ func (s *Store) projectOfSnapshot(ctx context.Context, id, signer string) (strin
 func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer string) (SnapshotPreview, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer)
+	wait := fenceSlotWait
+	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer, &wait)
 	if err != nil {
 		return SnapshotPreview{}, err
 	}
 	var (
-		row  snapshotRow
-		docs []storedDocument
-		out  SnapshotPreview
-		live bool
+		row      snapshotRow
+		docs     []storedDocument
+		out      SnapshotPreview
+		live     bool
+		replaced *metadataRecord // the publication a stage would replace
 	)
-	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		docs, out, live = nil, SnapshotPreview{}, false
+	err = s.fenced(ctx, projectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		docs, out, live, replaced = nil, SnapshotPreview{}, false, nil
 		var err error
 		if row, err = getSnapshot(ctx, tx, p.ID, snapshotID); err != nil {
 			return err
@@ -324,15 +351,16 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		if row.State != SnapshotStateStaged {
 			return nil
 		}
-		err = tx.QueryRow(ctx, `SELECT version FROM collab_snapshots WHERE project_id = $1 AND state = 'published'`,
-			p.ID).Scan(&out.ReplacesVersion)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("collab: replaced version: %w", err)
-		}
-		return nil
+		replaced, err = replacedPublication(ctx, tx, p.ID)
+		return err
 	})
 	if err != nil {
 		return SnapshotPreview{}, err
+	}
+	if replaced != nil {
+		if out.ReplacesVersion, err = replaced.replacedVersion(); err != nil {
+			return SnapshotPreview{}, err
+		}
 	}
 	if !live {
 		return out, nil
@@ -346,6 +374,39 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		out.Contents[docs[i].SourceID] = string(docs[i].Content)
 	}
 	return out, nil
+}
+
+// replacedPublication reads the project's published row with the metadata of
+// its documents, nil without one.
+func replacedPublication(ctx context.Context, tx pgx.Tx, projectID string) (*metadataRecord, error) {
+	row, err := scanSnapshot(tx.QueryRow(ctx, `SELECT `+snapshotCols+` FROM collab_snapshots
+		WHERE project_id = $1 AND state = 'published'`, projectID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("collab: replaced publication: %w", err)
+	}
+	sources, err := readSources(ctx, tx, row.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &metadataRecord{row: row, sources: sources}, nil
+}
+
+// replacedVersion is the version of a replaced publication, released only if it
+// still matches the manifest. The purge may have emptied the row, which leaves
+// only the version to check against it.
+func (m *metadataRecord) replacedVersion() (int64, error) {
+	verify := func() error { return m.row.verifySources(m.sources) }
+	if m.row.EndedAt != nil {
+		verify = m.row.verifyVersion
+	}
+	if err := verify(); err != nil {
+		return 0, err
+	}
+	// A published row always has a version; the table requires it.
+	return *m.row.Version, nil
 }
 
 // audienceGrants reports the query grant of each audience principal.
@@ -384,12 +445,13 @@ func (s *Store) audienceGrants(ctx context.Context, tx pgx.Tx, projectID string,
 func (s *Store) PublishSnapshot(ctx context.Context, snapshotID, signer, expectedManifestDigest string) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer)
+	wait := fenceSlotWait
+	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer, &wait)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	var out Snapshot
-	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+	err = s.fenced(ctx, projectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		out = Snapshot{}
 		if err := s.requireOwnerInTx(p, signer, true); err != nil {
 			return err
@@ -488,7 +550,7 @@ func (s *Store) publishStage(ctx context.Context, tx pgx.Tx, p *Project, row *sn
 func (s *Store) DiscardSnapshot(ctx context.Context, snapshotID, signer string) (Snapshot, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
-	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer)
+	projectID, err := s.projectOfSnapshot(ctx, snapshotID, signer, nil)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -537,10 +599,19 @@ func (s *Store) UnshareProject(ctx context.Context, projectID, actor string) (Un
 	if !projectRe.MatchString(projectID) || !validPrincipal(actor) {
 		return UnshareResult{}, ErrInvalid
 	}
+	// The fence of a de-escalation waits for the row as long as the call lasts,
+	// so only the owner, who never changes, gets that far. The lookup takes no
+	// slot either: releases cannot keep an unshare out. It and the fence share
+	// the budget of the call.
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	if err := projectRelation(ctx, s.pool, projectID, actor); err != nil {
+		return UnshareResult{}, err
+	}
 	var out UnshareResult
 	err := s.withFence(ctx, projectID, fenceDeescalate, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		out = UnshareResult{ProjectID: p.ID}
-		if err := projectRelation(ctx, tx, p, actor); err != nil {
+		if err := s.requireOwnerInTx(p, actor, false); err != nil {
 			return err
 		}
 		refs, err := collectStateRefs(tx.Query(ctx, `SELECT id, state FROM collab_snapshots
