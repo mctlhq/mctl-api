@@ -82,13 +82,13 @@ func askShape(in AskInput) (AskInput, error) {
 // voids those that fail definitively; that stays committed even when the ask is
 // then refused.
 //
-// Grants and snapshot are decided twice: when the project is locked, so that an
-// ask without them waits for no admission, and again once it holds the
-// admission lock, at the one time read there. The new request is admitted,
-// counted in its chain and stored as of that time. The quotas are not counted
-// again: nothing writes the requests of a locked project but this call, and
-// time only ends them or moves them out of the day, so a quota that held still
-// holds.
+// Grants and snapshot are decided when the project is locked, so that an ask
+// without them waits for no admission. Once it holds the admission lock, what of
+// them time can change is decided again at the one time read there
+// (lockStillAllowed). The new request is admitted, counted in its chain and
+// stored as of that time. The quotas are not counted again: nothing writes the
+// requests of a locked project but this call, and time only ends them or moves
+// them out of the day, so a quota that held still holds.
 func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 	in, err := askShape(in)
 	if err != nil {
@@ -139,16 +139,10 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 		} else if err != nil {
 			return err
 		}
-		// The last lock, held to commit. The wait for it may have outlived a
-		// grant, the owner role or the snapshot, so they are decided again, at
-		// the time the chain is read.
-		if err := lockAskAdmission(ctx, tx); err != nil {
-			return err
-		}
-		now = s.now()
-		if ask, query, err = s.askGrants(ctx, tx, p, in.Sender, now); err == nil {
-			ref, err = s.askSnapshot(ctx, tx, p, in, now)
-		}
+		// The last lock, held to commit. The wait for it may outlive a grant,
+		// the owner role or the snapshot, so they hold at the time the chain is
+		// read, or the ask is not admitted.
+		now, err = s.lockStillAllowed(ctx, tx, p, in.Sender, ref, earlier(ask.ExpiresAt, query.ExpiresAt), lockAskAdmission)
 		var hop int
 		if err == nil {
 			hop, err = s.admitHop(ctx, tx, in.Sender, p.OwnerPrincipal, now)
@@ -268,13 +262,12 @@ func (s *Store) askSnapshot(ctx context.Context, tx pgx.Tx, p *Project, in AskIn
 	return ref, nil
 }
 
-// refusesAsk reports a decision against a new ask, as opposed to a read that
-// failed: the chain is full, or a grant, the owner role or the snapshot is
-// observed to be gone.
+// refusesAsk reports a decision against a new ask at its admission, as opposed
+// to a call that could not decide: the chain is full, or a grant or the owner
+// role is observed to be gone.
 func refusesAsk(err error) bool {
 	var denied *DeniedError
-	return errors.Is(err, ErrHopLimit) || errors.As(err, &denied) ||
-		errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrSnapshotSuperseded)
+	return errors.Is(err, ErrHopLimit) || errors.As(err, &denied)
 }
 
 // admitQuotas applies the quotas to a new ask of sender in p.

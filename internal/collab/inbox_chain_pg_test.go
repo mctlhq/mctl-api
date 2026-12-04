@@ -725,10 +725,11 @@ func (e *inboxEnv) expireAt(g Grant, d time.Duration) {
 	e.exec(`UPDATE collab_grants SET expires_at = $2 WHERE id = $1`, g.ID, e.clock().Add(d))
 }
 
-// An ask decides at one instant, read after its last lock: a grant, role or
-// snapshot that ran out while it waited for the admission lock refuses it, just
-// as the running lease that ended in the same wait no longer does. A refusal
-// keeps what was voided on the way; a read that fails changes nothing.
+// An ask decides at one instant, read after its last lock: a grant or role that
+// ran out while it waited for the admission lock refuses it, just as the running
+// lease that ended in the same wait no longer does. A refusal keeps what was
+// voided on the way; a read that fails changes nothing. For the snapshot, which
+// is not read there, see TestPGAskPinsOnlyASnapshotThatOutlastsAdmission.
 func TestPGAskDecidesAgainAfterAdmission(t *testing.T) {
 	boom := errors.New("read broke")
 	denied := func(reason Reason) func(error) bool {
@@ -759,17 +760,9 @@ func TestPGAskDecidesAgainAfterAdmission(t *testing.T) {
 			during:  func(e *inboxEnv, _ Project) { e.roles.set([][]string{{"viewer"}}, nil) },
 			refused: denied(ReasonOwnerRoleLost), definitive: true,
 		},
-		"snapshot gone": {
-			during:  func(e *inboxEnv, p Project) { e.gate.unpublish(p.ID) },
-			refused: is(ErrSnapshotNotFound), definitive: true,
-		},
 		"owner role unreadable": {
 			during:  func(e *inboxEnv, _ Project) { e.roles.set(nil, boom) },
 			refused: is(ErrOwnerRoleUnavailable),
-		},
-		"snapshot unreadable": {
-			during:  func(e *inboxEnv, p Project) { e.gate.failProject(p.ID, boom) },
-			refused: is(boom),
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

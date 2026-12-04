@@ -52,7 +52,8 @@ import (
 //  2. the one project row;
 //  3. the ask admission advisory lock, one for all projects: exclusive for an
 //     ask (only one that passed its quotas), shared for a step on a request
-//     stored as running;
+//     stored as running (only one for which R held). No SnapshotGate runs under
+//     it (lockStillAllowed);
 //  4. child rows of the locked project, and the new rows of it.
 //
 // An ask may write child rows of its project before it takes 3; a step takes 3
@@ -144,14 +145,58 @@ func lockAskAdmission(ctx context.Context, tx pgx.Tx) error {
 // other steps. A running request whose lease lapsed is over, and an ask of any
 // project counts it so without its project lock; a step that keeps it open
 // must therefore not commit beside an admission. The caller holds the project
-// row lock and reads the clock again afterwards: an admission it waited for may
-// have taken the lease for lapsed. The wait is bounded by the lock timeout of a
-// bounded fence.
+// row lock and decides on a clock read afterwards: an admission it waited for
+// may have taken the lease for lapsed. The wait is bounded by the lock timeout
+// of a bounded fence.
 func lockRunningStep(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, lockRunningStepSQL); err != nil {
 		return fmt.Errorf("collab: running step admission lock: %w", err)
 	}
 	return nil
+}
+
+// admissionWindow is how far ahead of the clock the snapshot has to stay current
+// for a call to take the admission lock: more than it may wait for the lock.
+const admissionWindow = 2 * time.Second
+
+// lockStillAllowed takes the admission lock with lock, for a call that has just
+// found reader allowed to read ref, under grants that end at expires, and
+// returns a time read after the lock at which all of that holds.
+//
+// The lock is one for all projects, so no gate runs under it. With the project
+// row held a snapshot changes only by ending (see SnapshotGate): the gate is
+// asked ahead of the lock about the end of the admission window, and the time
+// read after the lock has to fall inside it. The grants cannot change either,
+// so their end is compared, and the owner role is read from memory.
+//
+// A DeniedError is a definitive loss of a grant or of the owner role. A
+// snapshot that ends within the window, or a lock that came after it, leaves the
+// question open and is ErrBusy: the snapshot may still be current, and a later
+// call sees. Any other error is a failed read or lock.
+func (s *Store) lockStillAllowed(ctx context.Context, tx pgx.Tx, p *Project, reader string, ref SnapshotRef, expires time.Time,
+	lock func(context.Context, pgx.Tx) error) (time.Time, error) {
+	until := s.now().Add(admissionWindow)
+	err := s.gate().CheckForReader(ctx, tx, *p, reader, ref, until)
+	if errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrSnapshotSuperseded) {
+		return time.Time{}, fmt.Errorf("%w: the snapshot is about to end", ErrBusy)
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("collab: snapshot ahead of admission: %w", err)
+	}
+	if err := lock(ctx, tx); err != nil {
+		return time.Time{}, err
+	}
+	now := s.now()
+	if !expires.After(now) {
+		return now, &DeniedError{Reason: ReasonGrantExpired}
+	}
+	if err := s.requireOwnerInTx(p, p.OwnerPrincipal, true); err != nil {
+		return now, err
+	}
+	if now.After(until) {
+		return time.Time{}, fmt.Errorf("%w: the admission lock came too late", ErrBusy)
+	}
+	return now, nil
 }
 
 // lockAskPrincipals takes both principal locks and returns the owner it locked.

@@ -35,6 +35,10 @@ type snapGate struct {
 	errFor  map[string]error // calls about one project fail with it
 	// check, if set, runs on every CheckForReader and its error fails it.
 	check func(ctx context.Context, reader string) error
+	// call, if set, runs on every ResolveForReader and CheckForReader.
+	call func(projectID string)
+	// ends is when the current snapshot of a project stops being current.
+	ends map[string]time.Time
 }
 
 func (g *snapGate) publish(projectID string) SnapshotRef {
@@ -67,7 +71,25 @@ func (g *snapGate) failProject(projectID string, err error) {
 	g.errFor[projectID] = err
 }
 
-func (g *snapGate) read(projectID string) (SnapshotRef, error) {
+func (g *snapGate) onCall(f func(projectID string)) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.call = f
+}
+
+func (g *snapGate) endAt(projectID string, at time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.ends[projectID] = at
+}
+
+func (g *snapGate) read(projectID string, now time.Time) (SnapshotRef, error) {
+	g.mu.Lock()
+	call := g.call
+	g.mu.Unlock()
+	if call != nil {
+		call(projectID)
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.err != nil {
@@ -77,21 +99,21 @@ func (g *snapGate) read(projectID string) (SnapshotRef, error) {
 		return SnapshotRef{}, err
 	}
 	ref, ok := g.current[projectID]
-	if !ok {
+	if end, ends := g.ends[projectID]; !ok || (ends && !now.Before(end)) {
 		return SnapshotRef{}, ErrSnapshotNotFound
 	}
 	return ref, nil
 }
 
-func (g *snapGate) ResolveForReader(_ context.Context, _ pgx.Tx, p Project, _, snapshotID string, _ time.Time) (SnapshotRef, error) {
-	ref, err := g.read(p.ID)
+func (g *snapGate) ResolveForReader(_ context.Context, _ pgx.Tx, p Project, _, snapshotID string, now time.Time) (SnapshotRef, error) {
+	ref, err := g.read(p.ID, now)
 	if err == nil && snapshotID != "" && snapshotID != ref.SnapshotID {
 		return SnapshotRef{}, ErrSnapshotSuperseded
 	}
 	return ref, err
 }
 
-func (g *snapGate) CheckForReader(ctx context.Context, _ pgx.Tx, p Project, reader string, pinned SnapshotRef, _ time.Time) error {
+func (g *snapGate) CheckForReader(ctx context.Context, _ pgx.Tx, p Project, reader string, pinned SnapshotRef, now time.Time) error {
 	g.mu.Lock()
 	check := g.check
 	g.mu.Unlock()
@@ -100,7 +122,7 @@ func (g *snapGate) CheckForReader(ctx context.Context, _ pgx.Tx, p Project, read
 			return err
 		}
 	}
-	ref, err := g.read(p.ID)
+	ref, err := g.read(p.ID, now)
 	if err == nil && ref != pinned {
 		return ErrSnapshotSuperseded
 	}
@@ -125,7 +147,7 @@ func newInbox(t *testing.T) *inboxEnv {
 	_, params := base.freshSchema()
 	e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}, owner: base.prn()}
 	e.now.Store(base.now.Load())
-	ie := &inboxEnv{testEnv: e, gate: &snapGate{current: map[string]SnapshotRef{}, errFor: map[string]error{}}, params: params}
+	ie := &inboxEnv{testEnv: e, gate: &snapGate{current: map[string]SnapshotRef{}, errFor: map[string]error{}, ends: map[string]time.Time{}}, params: params}
 	e.s = ie.replica(true)
 	return ie
 }

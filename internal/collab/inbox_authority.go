@@ -148,11 +148,19 @@ func (s *Store) holdAuthority(ctx context.Context, tx pgx.Tx, p *Project, r *req
 	if err != nil || !lost {
 		return ev, false, err
 	}
-	if err := voidRequests(ctx, tx, p, []string{r.id}, actor, causeAuthority, now); err != nil {
+	if err := voidOne(ctx, tx, p, r, actor, now); err != nil {
 		return AccessEvidence{}, false, err
 	}
-	r.state, r.endedAt, r.question, r.leaseExpiresAt, r.claimKey = RequestStateAuthorityLost, &now, nil, nil, nil
 	return AccessEvidence{}, true, nil
+}
+
+// voidOne persists a definitive failure of R on a row the caller goes on with.
+func voidOne(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, actor string, now time.Time) error {
+	if err := voidRequests(ctx, tx, p, []string{r.id}, actor, causeAuthority, now); err != nil {
+		return err
+	}
+	r.state, r.endedAt, r.question, r.leaseExpiresAt, r.claimKey = RequestStateAuthorityLost, &now, nil, nil, nil
+	return nil
 }
 
 // voidFailing runs R on every row and persists the definitive failures. It

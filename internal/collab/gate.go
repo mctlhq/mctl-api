@@ -25,6 +25,15 @@ import (
 // inside the caller's fence transaction and does not check grants. Definitive
 // refusals are ErrSnapshotNotFound, ErrSnapshotSuperseded and (citations)
 // ErrCitationInvalid; every other error is a failed read.
+//
+// A gate judges everything that depends on time against the now it is given,
+// never against a clock of its own, the database's included. Everything else its
+// answer rests on (stored state, audience, membership) changes only under the
+// project row lock, so while a caller holds that lock a snapshot can only stop
+// being current as now advances: current at one time, it was current at every
+// time between the lock and that one. The inbox relies on this: ahead of a lock
+// that it must not hold a gate read under, it asks about a time ahead of the
+// clock.
 type SnapshotGate interface {
 	ResolveForReader(ctx context.Context, tx pgx.Tx, p Project, reader, snapshotID string, now time.Time) (SnapshotRef, error)
 	CheckForReader(ctx context.Context, tx pgx.Tx, p Project, reader string, ref SnapshotRef, now time.Time) error
