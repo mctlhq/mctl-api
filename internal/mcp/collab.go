@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -30,6 +31,7 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/collab"
 )
 
 // Agent Connect collaboration tools (mctl-api#1239, slice M1e1 of #1230).
@@ -302,12 +304,46 @@ func (s *Server) collabCall(ctx context.Context, rt collabRoute, vars map[string
 
 var (
 	collabProjectIDArg = mcplib.WithString("project_id", mcplib.Required(), mcplib.Description(`Collaboration project id ("cprj_...").`))
-	collabExpiresArg   = mcplib.WithString("expires_at", mcplib.Required(), mcplib.Description("When the record expires, RFC 3339."))
-	collabKeyArg       = mcplib.WithString("idempotency_key", mcplib.Required(), mcplib.Description("A key you choose for this one request; a retry with the same key returns the original."))
+	collabKeyArg       = collabKeySchema("")
 )
 
-// collabTools builds the eleven Connect tools from collabToolRoutes.
-func (s *Server) collabTools() []server.ServerTool {
+// collabKeySchema is the idempotency_key argument; rule states what a call
+// refuses in a key beyond its length.
+func collabKeySchema(rule string) mcplib.ToolOption {
+	return mcplib.WithString("idempotency_key", mcplib.Required(), mcplib.Description(fmt.Sprintf(
+		"A key you choose for this one request, at most %d bytes%s; a retry with the same key returns the original.",
+		collab.MaxIdempotencyKeyBytes, rule)))
+}
+
+// collabPrintableKeyArg is collabKeyArg of the calls that also refuse control
+// characters.
+var collabPrintableKeyArg = collabKeySchema(", without control characters")
+
+// collabExpirySchema is the expires_at argument of a record that lives at most
+// ttl.
+func collabExpirySchema(ttl time.Duration) mcplib.ToolOption {
+	return mcplib.WithString("expires_at", mcplib.Required(), mcplib.Description(fmt.Sprintf(
+		"When the record expires, RFC 3339: in the future and at most %d days ahead.", int(ttl/(24*time.Hour)))))
+}
+
+// collabOperationSchema is the operation argument: the operations the store of
+// this registry allows. Asking is one only where the inbox is mounted, as the
+// store allows it only there. The enum informs the client; the API decides.
+func collabOperationSchema(inbox bool, what string) mcplib.ToolOption {
+	ops := []string{collab.OperationQuery}
+	meaning := collab.OperationQuery + " reads the project's shared context"
+	if inbox {
+		ops = append(ops, collab.OperationAsk)
+		meaning += "; " + collab.OperationAsk + " asks the project owner questions and also needs a live " +
+			collab.OperationQuery + " grant"
+	}
+	return mcplib.WithString("operation", mcplib.Required(), mcplib.Enum(ops...),
+		mcplib.Description(what+" "+meaning+"."))
+}
+
+// collabTools builds the eleven Connect tools from collabToolRoutes. inbox says
+// whether the question inbox is mounted, which adds an operation.
+func (s *Server) collabTools(inbox bool) []server.ServerTool {
 	var tools []server.ServerTool
 	add := func(t mcplib.Tool, h server.ToolHandlerFunc) {
 		tools = append(tools, server.ServerTool{Tool: t, Handler: h})
@@ -361,7 +397,7 @@ func (s *Server) collabTools() []server.ServerTool {
 		mcplib.WithReadOnlyHintAnnotation(true),
 		mcplib.WithDestructiveHintAnnotation(false),
 		mcplib.WithDescription("Read-only. Whether you may perform an operation in a project, and why."),
-		collabProjectIDArg, mcplib.WithString("operation", mcplib.Required(), mcplib.Description("The operation to check."))),
+		collabProjectIDArg, collabOperationSchema(inbox, "The operation to check.")),
 		func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 			id, errRes := collabShapedArg(req, "project_id", collabProjectIDRe)
 			if errRes != nil {
@@ -382,7 +418,8 @@ func (s *Server) collabTools() []server.ServerTool {
 		mcplib.WithIdempotentHintAnnotation(false),
 		mcplib.WithDescription("Creates a collaboration project owned by you in a tenant where you are an owner. A retried call can create a second project."),
 		mcplib.WithString("tenant", mcplib.Required(), mcplib.Description("Tenant (workspace) name.")),
-		mcplib.WithString("title", mcplib.Required(), mcplib.Description("Project title.")),
+		mcplib.WithString("title", mcplib.Required(), mcplib.Description(fmt.Sprintf(
+			"Project title, 1 to %d characters.", collab.MaxProjectTitleRunes))),
 	), func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		tenant, errRes := collabStringArg(req, "tenant")
 		if errRes != nil {
@@ -404,7 +441,7 @@ func (s *Server) collabTools() []server.ServerTool {
 		mcplib.WithDescription("Requests an invitation to one of your projects. "+collabRequestNote),
 		collabProjectIDArg,
 		mcplib.WithString("recipient_principal", mcplib.Required(), mcplib.Description(`Principal id of the invitee ("prn_...").`)),
-		collabExpiresArg, collabKeyArg,
+		collabExpirySchema(collab.MaxInvitationTTL), collabKeyArg,
 	), func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		id, errRes := collabShapedArg(req, "project_id", collabProjectIDRe)
 		if errRes != nil {
@@ -435,8 +472,8 @@ func (s *Server) collabTools() []server.ServerTool {
 		mcplib.WithDescription("Requests a grant of one operation to a member of one of your projects. "+collabRequestNote),
 		collabProjectIDArg,
 		mcplib.WithString("grantee_principal", mcplib.Required(), mcplib.Description(`Principal id of the grantee ("prn_...").`)),
-		mcplib.WithString("operation", mcplib.Required(), mcplib.Description("The operation to grant.")),
-		collabExpiresArg, collabKeyArg,
+		collabOperationSchema(inbox, "The operation to grant."),
+		collabExpirySchema(collab.MaxGrantTTL), collabKeyArg,
 	), func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		id, errRes := collabShapedArg(req, "project_id", collabProjectIDRe)
 		if errRes != nil {

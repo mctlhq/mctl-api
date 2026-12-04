@@ -979,7 +979,7 @@ components:
       type: object
       properties:
         grantee_principal: {type: string}
-        operation: {type: string, description: "Allowlisted operation, agent.context.query"}
+        operation: {type: string, description: "Allowlisted operation: agent.context.query, or agent.question.ask where the question inbox is mounted"}
         expires_at: {type: string, format: date-time}
         idempotency_key: {type: string}
       required: [grantee_principal, operation, expires_at, idempotency_key]

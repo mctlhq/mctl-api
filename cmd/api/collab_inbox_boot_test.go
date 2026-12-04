@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -171,11 +172,53 @@ func wiredGrantTool(t *testing.T, ts *httptest.Server, projectID, member, op str
 	return out
 }
 
+// wiredOperations is the operations a tool of the Connect registry advertises,
+// as a client lists them.
+func wiredOperations(t *testing.T, ts *httptest.Server, tool string) []string {
+	t.Helper()
+	status, body := wiredDo(t, ts, auth.ConnectHost, http.MethodPost, "/mcp", `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)
+	if i := strings.Index(body, "data:"); i >= 0 && !strings.HasPrefix(body, "{") {
+		body, _, _ = strings.Cut(body[i+len("data:"):], "\n")
+	}
+	var answer struct {
+		Result struct {
+			Tools []struct {
+				Name        string `json:"name"`
+				InputSchema struct {
+					Properties map[string]struct {
+						Enum []string `json:"enum"`
+					} `json:"properties"`
+				} `json:"inputSchema"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if status != http.StatusOK || json.Unmarshal([]byte(body), &answer) != nil {
+		t.Fatalf("tools/list = %d %s", status, body)
+	}
+	for _, listed := range answer.Result.Tools {
+		if listed.Name == tool {
+			return listed.InputSchema.Properties["operation"].Enum
+		}
+	}
+	t.Fatalf("%s is not listed", tool)
+	return nil
+}
+
 // wiredGrantsFollow checks that asking can be granted exactly where the inbox
 // is mounted. The query operation is the control: the same request for it is
 // taken either way.
 func wiredGrantsFollow(t *testing.T, db *wiredSchema, ts *httptest.Server, mounted bool) {
 	t.Helper()
+	// The tools advertise exactly the operations that can be granted here.
+	want := []string{collab.OperationQuery}
+	if mounted {
+		want = append(want, collab.OperationAsk)
+	}
+	for _, name := range []string{"mctl_check_collab_access", "mctl_request_collab_grant"} {
+		if got := wiredOperations(t, ts, name); !slices.Equal(got, want) {
+			t.Errorf("%s advertises operations %v, want %v", name, got, want)
+		}
+	}
 	st, err := collab.NewStore(context.Background(), db.url, collab.WithOwnerRoleReader(bootRoles{}))
 	if err != nil {
 		t.Fatal(err)

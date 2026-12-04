@@ -23,6 +23,10 @@ const (
 	MaxActiveMembersPerProject      = 10
 	MaxInvitationTTL                = 7 * 24 * time.Hour
 	MaxGrantTTL                     = 30 * 24 * time.Hour
+	MaxProjectTitleRunes            = 200
+	// MaxIdempotencyKeyBytes bounds the idempotency key of every call that
+	// takes one.
+	MaxIdempotencyKeyBytes = 200
 )
 
 // Invitation states. StateExpired is derived on read, never stored.
