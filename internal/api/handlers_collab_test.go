@@ -382,7 +382,7 @@ func newCollabHarness(t *testing.T, store *fakeCollab, roles collabRoles) *colla
 func newCollabHarnessWith(t *testing.T, store CollabStore, roles interface {
 	TryNamespacesForPrincipal(string) (gitops.PrincipalMembership, bool, error)
 	MemberRolesForPrincipal(ns, prn string) ([][]string, error)
-}) *collabHarness {
+}, mods ...func(*Options)) *collabHarness {
 	t.Helper()
 	t.Setenv("AUTH_REQUIRED", "true")
 	o := auth.NewOAuthServer(connectTestBase, "gh-client", "gh-secret", connectTestSecret,
@@ -412,6 +412,9 @@ func newCollabHarnessWith(t *testing.T, store CollabStore, roles interface {
 		mcpHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })}
 	if store != nil {
 		opts.CollabStore = store
+	}
+	for _, mod := range mods {
+		mod(&opts)
 	}
 	return &collabHarness{t: t, router: NewRouter(opts), log: log}
 }
