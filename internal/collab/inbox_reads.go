@@ -17,7 +17,6 @@ package collab
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -29,13 +28,17 @@ import (
 // request is open or completed it runs R, persists a definitive failure and
 // then answers the authority-lost view. The sender gets the question back, and
 // the approved reply of a completed request if it still matches its digest; the
-// recipient receives the question from Claim and StartRequest only.
+// recipient receives the question from Claim, StartRequest and the reply preview
+// only. Content is released only if its time bounds still hold after the commit
+// (releaseStands).
 func (s *Store) RequestStatus(ctx context.Context, requestID, caller string) (Request, error) {
 	var out Request
+	var until time.Time
 	err := s.onRequest(ctx, requestID, caller, partyEither, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, now time.Time) error {
-		out = Request{}
+		out, until = Request{}, time.Time{}
+		live := isOpenState(r.state) || r.state == RequestStateCompleted
 		var ev AccessEvidence
-		if isOpenState(r.state) || r.state == RequestStateCompleted {
+		if live {
 			var err error
 			if ev, _, err = s.holdAuthority(ctx, tx, p, r, caller, now); err != nil {
 				return err
@@ -47,28 +50,40 @@ func (s *Store) RequestStatus(ctx context.Context, requestID, caller string) (Re
 		}
 		out = r.view(now)
 		out.Evidence = ev
-		if caller != r.sender {
+		if caller != r.sender || !live {
 			return nil
 		}
-		out.Question = deref(r.question)
-		if r.state != RequestStateCompleted {
-			return nil // a draft is not released before it is approved
-		}
-		reply, err := readReply(ctx, tx, r)
-		if err != nil || reply == nil {
+		question, err := r.storedQuestion(now)
+		if err != nil {
 			return err
 		}
-		if reply.ApprovedAt == nil {
-			return errors.New("collab: the reply of a completed request was never approved")
+		out.Question = question
+		// A draft is not released before it is approved.
+		if r.state == RequestStateCompleted {
+			reply, err := readReply(ctx, tx, r, now)
+			if err != nil {
+				return err
+			}
+			if reply != nil {
+				out.Reply, out.ReplyDigest = reply, reply.Digest
+			}
 		}
-		out.Reply, out.ReplyDigest = reply, reply.Digest
-		return nil
+		if out.Question == "" && out.Reply == nil {
+			return nil
+		}
+		until, err = s.snapshotAhead(ctx, tx, p, r.sender, r.snapshot)
+		return err
 	})
 	if err != nil {
 		return Request{}, err
 	}
 	if out.Reply != nil {
 		if err := replyMatches(out, *out.Reply); err != nil {
+			return Request{}, err
+		}
+	}
+	if out.Question != "" || out.Reply != nil {
+		if err := s.releaseStands(out.Evidence, until); err != nil {
 			return Request{}, err
 		}
 	}

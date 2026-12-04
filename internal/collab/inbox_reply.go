@@ -73,6 +73,35 @@ func replyDigest(q Request, reply Reply) (string, error) {
 	})
 }
 
+// errStoredCitations says that the stored citations of a reply are no citation
+// array. It carries nothing of them: callers log it.
+var errStoredCitations = errors.New("collab: stored citations are malformed")
+
+// decodeCitations decodes the stored citations of a reply: an array, each of
+// whose elements has all four members. Anything else is errStoredCitations,
+// never an empty array or a zero member; what a decoder says would repeat stored
+// values.
+func decodeCitations(raw []byte) ([]Citation, error) {
+	var stored []*struct {
+		SourceID      *string `json:"source_id"`
+		ContentSHA256 *string `json:"content_sha256"`
+		StartLine     *int    `json:"start_line"`
+		EndLine       *int    `json:"end_line"`
+	}
+	// An empty array decodes into an empty slice, a JSON null into a nil one.
+	if json.Unmarshal(raw, &stored) != nil || stored == nil {
+		return nil, errStoredCitations
+	}
+	out := make([]Citation, len(stored))
+	for i, c := range stored {
+		if c == nil || c.SourceID == nil || c.ContentSHA256 == nil || c.StartLine == nil || c.EndLine == nil {
+			return nil, errStoredCitations
+		}
+		out[i] = Citation{SourceID: *c.SourceID, ContentSHA256: *c.ContentSHA256, StartLine: *c.StartLine, EndLine: *c.EndLine}
+	}
+	return out, nil
+}
+
 // replyMatches recomputes the digest of a stored reply from what was read. A
 // reply that does not match is not released and not approved.
 func replyMatches(q Request, reply Reply) error {
@@ -81,13 +110,20 @@ func replyMatches(q Request, reply Reply) error {
 	if err != nil || digest != reply.Digest {
 		return ErrDigestMismatch
 	}
+	// No answer without a citation was ever stored (replyShape).
+	if reply.Outcome == OutcomeAnswered && len(reply.Citations) == 0 {
+		return errStoredCitations
+	}
 	return nil
 }
 
 // readReply reads the stored reply of a request of the locked project. Nil says
-// the request holds none: all its columns are NULL. Anything in between, like a
-// failed read, is an error and never a missing or shorter reply.
-func readReply(ctx context.Context, tx pgx.Tx, r *requestRow) (*Reply, error) {
+// the request holds none: all its columns are NULL, in a state that has no
+// reply, or once time has deleted the content of one that had. Anything in
+// between, like a failed read, is an error and never a missing or shorter reply:
+// a part of a reply, a reply in a state that holds none or without its question,
+// a completed one without an approval, and no reply where one has to be.
+func readReply(ctx context.Context, tx pgx.Tx, r *requestRow, now time.Time) (*Reply, error) {
 	var outcome, text, digest *string
 	var citations []byte
 	var approvedAt *time.Time
@@ -96,22 +132,29 @@ func readReply(ctx context.Context, tx pgx.Tx, r *requestRow) (*Reply, error) {
 		Scan(&outcome, &text, &citations, &digest, &approvedAt); err != nil {
 		return nil, fmt.Errorf("collab: read reply: %w", err)
 	}
+	holds := r.state == RequestStateAwaitingApproval || r.state == RequestStateCompleted
 	if outcome == nil && text == nil && citations == nil && digest == nil {
+		// Time deletes the question and the reply together.
+		if holds && (r.question != nil || r.contentRetained(now)) {
+			return nil, errors.New("collab: stored reply is missing")
+		}
 		return nil, nil
 	}
-	if outcome == nil || text == nil || citations == nil || digest == nil {
+	switch {
+	case outcome == nil || text == nil || citations == nil || digest == nil:
 		return nil, errors.New("collab: stored reply is incomplete")
+	case !holds:
+		return nil, errors.New("collab: a request in this state holds no reply")
+	case r.question == nil:
+		return nil, errors.New("collab: stored reply has no question")
+	case r.state == RequestStateCompleted && approvedAt == nil:
+		return nil, errors.New("collab: the reply of a completed request was never approved")
 	}
-	var stored []replyCitation
-	if err := json.Unmarshal(citations, &stored); err != nil {
-		return nil, fmt.Errorf("collab: stored citations: %w", err)
+	cites, err := decodeCitations(citations)
+	if err != nil {
+		return nil, err
 	}
-	reply := &Reply{Outcome: *outcome, Text: *text, Digest: *digest, ApprovedAt: utcTime(approvedAt),
-		Citations: make([]Citation, len(stored))}
-	for i, c := range stored {
-		reply.Citations[i] = Citation(c)
-	}
-	return reply, nil
+	return &Reply{Outcome: *outcome, Text: *text, Digest: *digest, ApprovedAt: utcTime(approvedAt), Citations: cites}, nil
 }
 
 // citedSources has the gate verify citations against the pinned snapshot of r
@@ -152,7 +195,7 @@ func screenReply(text string) error {
 // question or the reply.
 //
 // The same fence and the same reply replay while the draft waits and after it
-// was approved; another reply under that fence, while it waits, is
+// was approved, as long as the stored reply still matches its digest; another reply under that fence, while it waits, is
 // ErrIdempotencyConflict.
 func (s *Store) StageReply(ctx context.Context, in ReplyInput) (Request, error) {
 	if err := replyShape(in); err != nil {
@@ -185,13 +228,18 @@ func (s *Store) StageReply(ctx context.Context, in ReplyInput) (Request, error) 
 		}
 		switch eff := r.effective(now); eff {
 		case RequestStateAwaitingApproval, RequestStateCompleted:
-			stored, err := readReply(ctx, tx, r)
+			stored, err := readReply(ctx, tx, r, now)
 			if err != nil {
 				return Request{}, err
 			}
 			same := stored != nil && in.ClaimFence == r.claimFence && stored.Digest == digest
 			switch {
 			case same:
+				// The stored digest says what was staged; the replay answers
+				// for the stored reply only if that is still it.
+				if err := replyMatches(r.view(now), *stored); err != nil {
+					return Request{}, err
+				}
 			case eff == RequestStateCompleted:
 				return Request{}, ErrRequestClosed
 			case in.ClaimFence != r.claimFence:
@@ -232,14 +280,18 @@ func (s *Store) StageReply(ctx context.Context, in ReplyInput) (Request, error) 
 
 // GetReplyPreviewFor is what the reply decide page shows the recipient. While
 // the request is open or completed it runs R, persists a definitive failure and
-// then answers AuthorityLost with no question, reply or citation.
+// then answers AuthorityLost with no question, reply or citation. A refused or
+// cancelled request is ErrRequestClosed and nothing else: it is over and holds
+// no content, so nothing about it or its project is shown on no authority.
 //
-// The question, the reply and the cited sources are released only while the
-// request holds a draft, and only if the stored reply still matches its digest.
+// The question is released with or without a draft, and the reply and the cited
+// sources while the request holds one, only if it still matches its digest. All
+// of it only if its time bounds still hold after the commit (releaseStands).
 func (s *Store) GetReplyPreviewFor(ctx context.Context, requestID, signer string) (ReplyPreview, error) {
 	var out ReplyPreview
+	var until time.Time
 	err := s.onRequest(ctx, requestID, signer, partyRecipient, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, now time.Time) error {
-		out = ReplyPreview{}
+		out, until = ReplyPreview{}, time.Time{}
 		live := isOpenState(r.state) || r.state == RequestStateCompleted
 		var ev AccessEvidence
 		if live {
@@ -253,28 +305,44 @@ func (s *Store) GetReplyPreviewFor(ctx context.Context, requestID, signer string
 				Project: ProjectFacts{ID: p.ID, OwnerPrincipal: p.OwnerPrincipal}}
 			return nil
 		}
+		if !live {
+			return ErrRequestClosed
+		}
 		out.Request = r.view(now)
 		out.Request.Evidence = ev
 		out.Project = ProjectFacts{ID: p.ID, Title: p.Title, OwnerPrincipal: p.OwnerPrincipal, OwnerTenant: p.OwnerTenant,
 			AuthorityRevision: p.AuthorityRevision, Archived: p.ArchivedAt != nil}
-		if !live {
+		question, err := r.storedQuestion(now)
+		if err != nil {
+			return err
+		}
+		reply, err := readReply(ctx, tx, r, now)
+		if err != nil {
+			return err
+		}
+		if reply != nil {
+			if out.Cited, err = s.citedSources(ctx, tx, p, r, reply.Citations, now); err != nil {
+				return err
+			}
+			out.Request.Reply, out.Request.ReplyDigest = reply, reply.Digest
+		}
+		out.Request.Question = question
+		if question == "" && reply == nil {
 			return nil
 		}
-		reply, err := readReply(ctx, tx, r)
-		if err != nil || reply == nil {
-			return err
-		}
-		if out.Cited, err = s.citedSources(ctx, tx, p, r, reply.Citations, now); err != nil {
-			return err
-		}
-		out.Request.Question, out.Request.Reply, out.Request.ReplyDigest = deref(r.question), reply, reply.Digest
-		return nil
+		until, err = s.snapshotAhead(ctx, tx, p, r.sender, r.snapshot)
+		return err
 	})
 	if err != nil {
 		return ReplyPreview{}, err
 	}
 	if out.Request.Reply != nil {
 		if err := replyMatches(out.Request, *out.Request.Reply); err != nil {
+			return ReplyPreview{}, err
+		}
+	}
+	if out.Request.Question != "" || out.Request.Reply != nil {
+		if err := s.releaseStands(out.Request.Evidence, until); err != nil {
 			return ReplyPreview{}, err
 		}
 	}
@@ -299,7 +367,7 @@ func (s *Store) ApproveReply(ctx context.Context, requestID, signer, expectedRep
 		default:
 			return Request{}, ErrRequestClosed
 		}
-		reply, err := readReply(ctx, tx, r)
+		reply, err := readReply(ctx, tx, r, now)
 		if err != nil {
 			return Request{}, err
 		}

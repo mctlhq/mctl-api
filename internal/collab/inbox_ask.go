@@ -104,8 +104,9 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 	}
 	var out Request
 	var refusal error
+	var until time.Time // of a replay that releases the question
 	err = s.askFence(ctx, in.ProjectID, in.Sender, wait, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		out, refusal = Request{}, nil
+		out, refusal, until = Request{}, nil, time.Time{}
 		prev, err := scanRequest(tx.QueryRow(ctx, `SELECT `+requestCols+` FROM collab_requests
 			WHERE sender_principal = $1 AND idempotency_key = $2`, in.Sender, in.IdempotencyKey))
 		found := err == nil
@@ -118,7 +119,7 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 			if prev.requestDigest != digest {
 				return ErrIdempotencyConflict
 			}
-			out, refusal, err = s.replayAsk(ctx, tx, p, &prev, now)
+			out, until, refusal, err = s.replayAsk(ctx, tx, p, &prev, in.Question, now)
 			return err
 		}
 		ask, query, err := s.askGrants(ctx, tx, p, in.Sender, now)
@@ -187,6 +188,13 @@ func (s *Store) Ask(ctx context.Context, in AskInput) (Request, error) {
 	if refusal != nil {
 		return Request{}, refusal
 	}
+	// A new ask answers with the question it was given; a replay releases the
+	// stored one.
+	if out.Replayed && out.Question != "" {
+		if err := s.releaseStands(out.Evidence, until); err != nil {
+			return Request{}, err
+		}
+	}
 	return out, nil
 }
 
@@ -220,8 +228,9 @@ func earlier(a, b time.Time) time.Time {
 }
 
 // replayAsk answers a repeated ask from the stored request. The question is
-// released again, so R runs again.
-func (s *Store) replayAsk(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, now time.Time) (out Request, refusal, err error) {
+// released again, so R runs again, it has to be the one asked, and until is how
+// long the pinned snapshot is known to stay.
+func (s *Store) replayAsk(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, asked string, now time.Time) (out Request, until time.Time, refusal, err error) {
 	switch r.state {
 	case RequestStateAuthorityLost:
 		out = r.authorityLostView()
@@ -230,16 +239,29 @@ func (s *Store) replayAsk(ctx context.Context, tx pgx.Tx, p *Project, r *request
 	default:
 		ev, lost, err := s.holdAuthority(ctx, tx, p, r, r.sender, now)
 		if err != nil {
-			return Request{}, nil, err
+			return Request{}, time.Time{}, nil, err
 		}
 		if lost {
-			return Request{}, ErrAuthorityLost, nil
+			return Request{}, time.Time{}, ErrAuthorityLost, nil
+		}
+		question, err := r.storedQuestion(now)
+		if err != nil {
+			return Request{}, time.Time{}, nil, err
 		}
 		out = r.view(now)
-		out.Question, out.Evidence = deref(r.question), ev
+		out.Question, out.Evidence = question, ev
+		if question != "" {
+			// The request digests agree, so this is what was stored.
+			if question != asked {
+				return Request{}, time.Time{}, nil, ErrDigestMismatch
+			}
+			if until, err = s.snapshotAhead(ctx, tx, p, r.sender, r.snapshot); err != nil {
+				return Request{}, time.Time{}, nil, err
+			}
+		}
 	}
 	out.Replayed = true
-	return out, nil, nil
+	return out, until, nil, nil
 }
 
 // askGrants is the two grants a new ask of sender to the owner of p needs.

@@ -448,7 +448,7 @@ func TestPGRejectReply(t *testing.T) {
 		t.Fatalf("draft left: %v %v", left, err)
 	}
 	preview, err := e.s.GetReplyPreviewFor(ctx, r.ID, p.OwnerPrincipal)
-	if err != nil || preview.Request.Reply != nil || preview.Request.Question != "" || preview.Cited != nil {
+	if err != nil || preview.Request.Reply != nil || preview.Request.ReplyDigest != "" || preview.Cited != nil {
 		t.Fatalf("preview without a draft: %+v %v", preview, err)
 	}
 	_, err = e.s.RejectReply(ctx, r.ID, p.OwnerPrincipal, staged.ReplyDigest)

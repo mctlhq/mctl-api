@@ -176,13 +176,9 @@ const admissionWindow = 2 * time.Second
 // call sees. Any other error is a failed read or lock.
 func (s *Store) lockStillAllowed(ctx context.Context, tx pgx.Tx, p *Project, reader string, ref SnapshotRef, expires time.Time,
 	lock func(context.Context, pgx.Tx) error) (time.Time, error) {
-	until := s.now().Add(admissionWindow)
-	err := s.gate().CheckForReader(ctx, tx, *p, reader, ref, until)
-	if errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrSnapshotSuperseded) {
-		return time.Time{}, fmt.Errorf("%w: the snapshot is about to end", ErrBusy)
-	}
+	until, err := s.snapshotAhead(ctx, tx, p, reader, ref)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("collab: snapshot ahead of admission: %w", err)
+		return time.Time{}, err
 	}
 	if err := lock(ctx, tx); err != nil {
 		return time.Time{}, err
