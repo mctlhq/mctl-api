@@ -58,9 +58,12 @@ func (s *Store) RequestStatus(ctx context.Context, requestID, caller string) (Re
 
 // Inbox lists the open requests addressed to recipient, oldest first, as
 // metadata only. It takes two passes: the first reads every project and runs R
-// on every open request; only when all of that succeeded does the second record
-// that the requests of the page were listed. Any failure fails the call: it
-// never answers with a shorter or empty list instead.
+// on every open request; only when all of that succeeded does the second decide
+// the requests of the page again and record that they were listed. Any failure
+// fails the call: it never answers with a shorter or empty list instead.
+//
+// The page is chosen and cut by the first pass. A request that the second finds
+// over or without authority leaves it, and nothing takes its place.
 //
 // A project has its own fence, so a marking failure in one project leaves the
 // marks already made in others. Each of those requests was read and listed by
@@ -107,47 +110,78 @@ func (s *Store) Inbox(ctx context.Context, recipient string) (RequestList, error
 	if len(items) > MaxInboxPage {
 		out.Items, out.Truncated = items[:MaxInboxPage], true
 	}
-	if err := s.markListed(ctx, recipient, out.Items); err != nil {
+	if out.Items, err = s.markListed(ctx, recipient, out.Items); err != nil {
 		return RequestList{}, err
 	}
 	return out, nil
 }
 
-// markListed records the first server-side listing of the items that are still
-// open, and writes it into them. It says nothing about delivery.
-func (s *Store) markListed(ctx context.Context, recipient string, items []Request) error {
+// markListed records the first server-side listing of the items of a page and
+// returns them, in the order given, as they are then. It says nothing about
+// delivery.
+//
+// Marking changes state under a fence of its own, so it decides again after the
+// lock: R runs on the rows still effectively open, definitive failures are
+// persisted, and only a request that holds is marked and returned.
+func (s *Store) markListed(ctx context.Context, recipient string, items []Request) ([]Request, error) {
 	byProject := map[string][]string{}
-	at := map[string]int{}
 	for i := range items {
 		byProject[items[i].ProjectID] = append(byProject[items[i].ProjectID], items[i].ID)
-		at[items[i].ID] = i
 	}
 	projects := make([]string, 0, len(byProject))
 	for id := range byProject {
 		projects = append(projects, id)
 	}
 	slices.Sort(projects)
+	current := map[string]Request{}
 	for _, projectID := range projects {
-		var marked []requestRow
+		var found []Request
 		err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-			marked = nil
-			if _, err := tx.Exec(ctx, `UPDATE collab_requests SET recipient_listed_at = $4
-				WHERE project_id = $1 AND recipient_principal = $2 AND id = ANY($3) AND recipient_listed_at IS NULL
-				AND state = ANY($5) AND deadline > $4`, p.ID, recipient, byProject[p.ID], now, openRequestStates); err != nil {
+			found = nil
+			rows, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND recipient_principal = $2 AND id = ANY($3)`,
+				p.ID, recipient, byProject[p.ID])
+			if err != nil {
+				return err
+			}
+			_, held, evidence, err := s.voidFailing(ctx, tx, p, openRows(rows, now), recipient, now)
+			if err != nil {
+				return err
+			}
+			ids := make([]string, len(held))
+			byID := map[string]AccessEvidence{}
+			for i := range held {
+				ids[i], byID[held[i].id] = held[i].id, evidence[i]
+			}
+			if _, err := tx.Exec(ctx, `UPDATE collab_requests SET recipient_listed_at = $3
+				WHERE project_id = $1 AND id = ANY($2) AND recipient_listed_at IS NULL`, p.ID, ids, now); err != nil {
 				return fmt.Errorf("collab: mark listed: %w", err)
 			}
-			var err error
-			marked, err = queryRequests(ctx, tx, `WHERE project_id = $1 AND id = ANY($2)`, p.ID, byProject[p.ID])
-			return err
+			// Read back, so the answer carries the stored listing time.
+			marked, err := queryRequests(ctx, tx, `WHERE project_id = $1 AND id = ANY($2)`, p.ID, ids)
+			if err != nil {
+				return err
+			}
+			for i := range marked {
+				item := marked[i].view(now)
+				item.Evidence = byID[marked[i].id]
+				found = append(found, item)
+			}
+			return nil
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
-		for i := range marked {
-			items[at[marked[i].id]].RecipientListedAt = utcTime(marked[i].listedAt)
+		for i := range found {
+			current[found[i].ID] = found[i]
 		}
 	}
-	return nil
+	var out []Request
+	for i := range items {
+		if item, ok := current[items[i].ID]; ok {
+			out = append(out, item)
+		}
+	}
+	return out, nil
 }
 
 // requestProjects lists the projects that have a request matching where.

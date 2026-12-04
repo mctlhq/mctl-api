@@ -435,6 +435,32 @@ func TestPGAskAdmission(t *testing.T) {
 	wantErr(t, try(askInput(p, b)), ErrArchived)
 }
 
+// An idempotency key the database cannot hold is a refused shape, not a failed
+// statement.
+func TestPGRequestKeyShapes(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	r := e.ask(p, b)
+	before := e.dump()
+	for name, bad := range map[string]string{
+		"empty": "", "too long": strings.Repeat("k", 201), "not UTF-8": "k\xff", "NUL": "k\x00",
+	} {
+		in := askInput(p, b)
+		in.IdempotencyKey = bad
+		if _, err := e.s.Ask(ctx, in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("ask, %s key: %v", name, err)
+		}
+		_, err := e.s.Claim(ctx, ClaimInput{RequestID: r.ID, Recipient: p.OwnerPrincipal, IdempotencyKey: bad})
+		if !errors.Is(err, ErrInvalid) {
+			t.Errorf("claim, %s key: %v", name, err)
+		}
+	}
+	if got := e.dump(); got != before {
+		t.Fatalf("a refused key changed something:\n%s", got)
+	}
+}
+
 func TestPGAskProhibitedQuestionIsNotStored(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()
@@ -485,6 +511,35 @@ func TestPGAskReplayRunsR(t *testing.T) {
 	wantLostOnce := e.events(r.ID, "request_authority_lost")
 	if wantLostOnce != 1 {
 		t.Fatalf("events: %d", wantLostOnce)
+	}
+
+	// A claimed or completed request is released by a replay too.
+	for _, state := range []string{RequestStateClaimed, RequestStateCompleted} {
+		p := e.shared(e.prn())
+		b := e.member(p)
+		_, askGrant := e.allow(p, b)
+		in := askInput(p, b)
+		r, err := e.s.Ask(ctx, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if state == RequestStateClaimed {
+			e.claim(r)
+		} else {
+			e.seedReply(r.ID, state)
+		}
+		if got, err := e.s.Ask(ctx, in); err != nil || got.State != state || got.Question != in.Question {
+			t.Fatalf("replay of a %s request: %+v %v", state, got, err)
+		}
+		if _, _, err := e.s.RevokeGrant(ctx, askGrant.ID, p.OwnerPrincipal, false); err != nil {
+			t.Fatal(err)
+		}
+		got, err := e.s.Ask(ctx, in)
+		wantErr(t, err, ErrAuthorityLost)
+		if got.Question != "" {
+			t.Fatalf("question of a %s request released: %+v", state, got)
+		}
+		e.wantLost(r.ID)
 	}
 
 	// A replay of an ended request needs nothing and has no question.

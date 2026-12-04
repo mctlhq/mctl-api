@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -70,7 +69,7 @@ func released(r *requestRow, ev AccessEvidence, now time.Time) Request {
 // short lease, and the question. The same key replays the claim while its lease
 // is live; once it lapsed any claim is new.
 func (s *Store) Claim(ctx context.Context, in ClaimInput) (Request, error) {
-	if !validKey(in.IdempotencyKey) || !utf8.ValidString(in.IdempotencyKey) {
+	if !validRequestKey(in.IdempotencyKey) {
 		return Request{}, ErrInvalid
 	}
 	return s.step(ctx, in.RequestID, in.Recipient, func(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, ev AccessEvidence, now time.Time) (Request, error) {

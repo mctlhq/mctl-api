@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -45,6 +46,12 @@ func askDigest(in AskInput) (string, error) {
 	return ContentSHA256(canon), nil
 }
 
+// validRequestKey is a usable idempotency key of a request. A zero byte is
+// valid UTF-8 but no text of the database, so it is refused here.
+func validRequestKey(k string) bool {
+	return validKey(k) && utf8.ValidString(k) && !strings.ContainsRune(k, 0)
+}
+
 // askShape checks what needs no database and applies the default deadline.
 func askShape(in AskInput) (AskInput, error) {
 	if in.Deadline == 0 {
@@ -52,7 +59,7 @@ func askShape(in AskInput) (AskInput, error) {
 	}
 	switch {
 	case !projectRe.MatchString(in.ProjectID), !validPrincipal(in.Sender),
-		!validKey(in.IdempotencyKey), !utf8.ValidString(in.IdempotencyKey),
+		!validRequestKey(in.IdempotencyKey),
 		in.SnapshotID != "" && !csnRe.MatchString(in.SnapshotID),
 		in.Question == "", !utf8.ValidString(in.Question),
 		in.Deadline < MinRequestDeadline, in.Deadline > MaxRequestDeadline:

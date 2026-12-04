@@ -154,6 +154,31 @@ func TestPGLossVoidsCompletedAndLapsedRequests(t *testing.T) {
 	}
 }
 
+// A completed request still holds content, so a recipient step that finds its
+// authority lost persists that instead of only answering that it is closed.
+func TestPGStepOnCompletedRequestRunsR(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	for name, step := range map[string]func(r Request) (Request, error){
+		"claim": func(r Request) (Request, error) {
+			return e.s.Claim(ctx, ClaimInput{RequestID: r.ID, Recipient: r.RecipientPrincipal, IdempotencyKey: key()})
+		},
+		"start": func(r Request) (Request, error) {
+			return e.s.StartRequest(ctx, r.ID, r.RecipientPrincipal, 1)
+		},
+	} {
+		p, b := e.pair()
+		r := e.ask(p, b)
+		e.seedReply(r.ID, RequestStateCompleted)
+		e.gate.publish(p.ID)
+		got, err := step(r)
+		if !errors.Is(err, ErrAuthorityLost) || got != (Request{}) {
+			t.Fatalf("%s: %+v %v", name, got, err)
+		}
+		e.wantLost(r.ID)
+	}
+}
+
 func TestPGLostAuthorityIsNeverRevived(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()
@@ -495,6 +520,28 @@ func TestPGAskRateLimit(t *testing.T) {
 	e.ask(p, b)
 }
 
+// A voided request was asked: it counts against the daily limit, or asking and
+// losing authority in turn would go around it.
+func TestPGAskRateLimitCountsVoidedRequests(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	for range MaxAsksPerSenderPerDay {
+		e.gate.publish(p.ID) // voids the previous one at this ask
+		e.ask(p, b)
+	}
+	e.gate.publish(p.ID)
+	_, err := e.s.Ask(ctx, askInput(p, b))
+	wantErr(t, err, ErrLimitRequests)
+	var lost int
+	if err := e.s.pool.QueryRow(ctx, `SELECT count(*) FROM collab_requests WHERE state = $1`, RequestStateAuthorityLost).Scan(&lost); err != nil {
+		t.Fatal(err)
+	}
+	if lost != MaxAsksPerSenderPerDay {
+		t.Fatalf("voided %d", lost)
+	}
+}
+
 // clone copies one request n times, to fill a page without breaking quotas.
 func (e *inboxEnv) clone(id string, n int) []string {
 	e.t.Helper()
@@ -590,12 +637,21 @@ func TestPGInboxPage(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()
 	p, b := e.pair()
+	// Two older requests that must not take a place: one that is over by its
+	// lapsed lease and one that has lost its authority.
+	over := e.start(e.claim(e.ask(p, b)))
+	e.exec(`UPDATE collab_requests SET lease_expires_at = $2 WHERE id = $1`, over.ID, e.clock())
+	q := e.shared(p.OwnerPrincipal)
+	lost := e.ask(q, e.sender(q))
+	e.gate.publish(q.ID)
+	e.advance(time.Second)
 	r := e.ask(p, b)
 	ids := append([]string{r.ID}, e.clone(r.ID, MaxInboxPage-1)...)
 	list, err := e.s.Inbox(ctx, p.OwnerPrincipal)
 	if err != nil || len(list.Items) != MaxInboxPage || list.Truncated {
 		t.Fatalf("a full page: %d %v %v", len(list.Items), list.Truncated, err)
 	}
+	e.wantLost(lost.ID)
 	extra := e.clone(ids[len(ids)-1], 2)
 	e.exec(`UPDATE collab_requests SET recipient_listed_at = NULL`)
 	list, err = e.s.Inbox(ctx, p.OwnerPrincipal)
@@ -648,6 +704,129 @@ func TestPGInboxFailsAsAWhole(t *testing.T) {
 		t.Fatalf("failed mark: %+v %v", list, err)
 	}
 	unmarked("failed mark")
+}
+
+// The second pass takes each project fence again, so it decides again: what was
+// revoked, cancelled or lapsed since the first pass is neither listed nor
+// marked, and what moved is listed as it is now.
+func TestPGInboxDecidesAgainWhenMarking(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("read broke")
+	type between struct {
+		e     *inboxEnv
+		other *Store // acts beside the listing
+		p     Project
+		ask   Grant
+		r     Request // the request of p
+	}
+	for name, c := range map[string]struct {
+		running bool
+		change  func(between)
+		listed  bool // the request of p stays on the page
+		failure error
+		check   func(t *testing.T, b between, got *Request)
+	}{
+		"revoked": {
+			change: func(b between) {
+				if _, _, err := b.other.RevokeGrant(ctx, b.ask.ID, b.p.OwnerPrincipal, false); err != nil {
+					b.e.t.Error(err)
+				}
+			},
+			check: func(_ *testing.T, b between, _ *Request) { b.e.wantLost(b.r.ID) },
+		},
+		"cancelled": {
+			change: func(b between) {
+				if _, err := b.other.CancelRequest(ctx, b.r.ID, b.r.SenderPrincipal); err != nil {
+					b.e.t.Error(err)
+				}
+			},
+		},
+		"running lease lapsed": {
+			running: true,
+			change: func(b between) {
+				b.e.exec(`UPDATE collab_requests SET lease_expires_at = $2 WHERE id = $1`, b.r.ID, b.e.clock())
+			},
+		},
+		"claimed": {
+			change: func(b between) {
+				if _, err := b.other.Claim(ctx, ClaimInput{RequestID: b.r.ID, Recipient: b.p.OwnerPrincipal, IdempotencyKey: key()}); err != nil {
+					b.e.t.Error(err)
+				}
+			},
+			listed: true,
+			check: func(t *testing.T, _ between, got *Request) {
+				if got.State != RequestStateClaimed || got.EffectiveState != RequestStateClaimed || got.ClaimFence != 1 || got.Question != "" {
+					t.Fatalf("listed as it was: %+v", got)
+				}
+			},
+		},
+		"unreadable": {
+			change:  func(b between) { b.e.gate.failProject(b.p.ID, boom) },
+			failure: boom,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newInbox(t)
+			p, q := e.shared(e.owner), e.shared(e.owner)
+			if q.ID < p.ID {
+				p, q = q, p
+			}
+			sender := e.member(p)
+			_, askGrant := e.allow(p, sender)
+			rp, rq := e.ask(p, sender), e.ask(q, e.sender(q))
+			if c.running {
+				rp = e.start(e.claim(rp))
+			}
+			b := between{e: e, other: e.replica(true), p: p, ask: askGrant, r: rp}
+			// The second lock is the first pass over q: the first pass over p
+			// has committed and the second has not begun.
+			locks := 0
+			e.s.fenceHook = func(point string) {
+				if point == fencePointLocked {
+					if locks++; locks == 2 {
+						c.change(b)
+					}
+				}
+			}
+			list, err := e.s.Inbox(ctx, e.owner)
+			e.s.fenceHook = nil
+			if c.failure != nil {
+				if !errors.Is(err, c.failure) || len(list.Items) != 0 || list.Truncated {
+					t.Fatalf("%+v %v", list, err)
+				}
+				if e.row(rp.ID).listedAt != nil || e.row(rq.ID).listedAt != nil || !e.hasContent(rp.ID) {
+					t.Fatalf("a failed second pass changed something:\n%s", e.dump())
+				}
+				return
+			}
+			want := []string{rq.ID}
+			if c.listed {
+				want = []string{rp.ID, rq.ID}
+				slices.Sort(want)
+			}
+			var got []string
+			var ofP *Request
+			for i := range list.Items {
+				got = append(got, list.Items[i].ID)
+				if list.Items[i].RecipientListedAt == nil || list.Items[i].Evidence.GrantID == "" {
+					t.Fatalf("item: %+v", list.Items[i])
+				}
+				if list.Items[i].ID == rp.ID {
+					ofP = &list.Items[i]
+				}
+			}
+			slices.Sort(got)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("listed %v, want %v: %v", got, want, err)
+			}
+			if marked := e.row(rp.ID).listedAt != nil; marked != c.listed {
+				t.Fatalf("marked %v:\n%s", marked, e.dump())
+			}
+			if c.check != nil {
+				c.check(t, b, ofP)
+			}
+		})
+	}
 }
 
 func TestPGPurgeRequestContent(t *testing.T) {
