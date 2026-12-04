@@ -36,8 +36,9 @@ import (
 // archive or unshare has returned success no release linearized later
 // succeeds. Content of an earlier release may still be in transit.
 //
-// What a bounded call reads from the pool before it has a project to fence goes
-// through boundedLookup, so that it cannot use the reserved connections either.
+// What a bounded call reads from the pool outside a fence, to find the project or
+// to learn the caller's relation to it, goes through boundedLookup, so that it
+// cannot use the reserved connections either.
 //
 // A bounded fence that finds the owner role not loaded rolls back, loads it
 // holding nothing and runs fn once more, so fn must set its results afresh on

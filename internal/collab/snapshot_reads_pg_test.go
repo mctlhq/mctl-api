@@ -1152,8 +1152,8 @@ func TestPGSnapshotListCandidatesGone(t *testing.T) {
 	listsWhileBusy("archived")
 }
 
-// An emptied or expired publication is no longer a candidate or, before the
-// purge, not listed.
+// An expired publication is no candidate, before the purge has emptied it or
+// after.
 func TestPGSnapshotListCandidates(t *testing.T) {
 	e := newSnapEnv(t)
 	ctx := context.Background()
@@ -1168,7 +1168,7 @@ func TestPGSnapshotListCandidates(t *testing.T) {
 	}
 	e.advance(8 * 24 * time.Hour)
 	list, err := e.s.ListSnapshots(ctx, m)
-	if err != nil || list.Items != nil || count() != 1 {
+	if err != nil || list.Items != nil || count() != 0 {
 		t.Fatalf("expired: %+v %v", list, err)
 	}
 	if _, err := e.s.PurgeSnapshotContent(ctx); err != nil {
@@ -1177,26 +1177,40 @@ func TestPGSnapshotListCandidates(t *testing.T) {
 	if count() != 0 {
 		t.Fatal("an emptied publication is still fenced")
 	}
+	// Ended is enough, whatever the retention says to this clock.
+	e.advance(-8 * 24 * time.Hour)
+	if count() != 0 {
+		t.Fatal("an ended publication is fenced")
+	}
 }
 
 func TestPGSnapshotListTruncated(t *testing.T) {
 	e := newSnapEnv(t)
 	ctx := context.Background()
 	me := e.prn()
+	lostOwner := e.prn()
+	roles := &ownerRoles{lost: map[string]bool{lostOwner: true}, broken: map[string]bool{}}
+	reader := e.peer()
+	reader.roles = roles
 	var owner string
 	var projects, published int
-	add := func(granted bool) Snapshot {
+	// add publishes to me, with a grant, in a new project. One of lostOwner is
+	// a candidate that its fence finds unreadable.
+	add := func(readable bool) Snapshot {
 		t.Helper()
 		if projects%MaxProjectsPerOwner == 0 {
 			owner = e.prn()
 		}
-		projects++
-		p := e.project(owner)
-		e.join(p, me)
-		if granted {
+		of := owner
+		if readable {
+			projects++
 			published++
-			e.grantFor(p, me, OperationQuery, MaxGrantTTL)
+		} else {
+			of = lostOwner
 		}
+		p := e.project(of)
+		e.join(p, me)
+		e.grantFor(p, me, OperationQuery, MaxGrantTTL)
 		e.advance(time.Second)
 		return e.publish(e.stage(p, me))
 	}
@@ -1207,12 +1221,15 @@ func TestPGSnapshotListTruncated(t *testing.T) {
 		add(true)
 	}
 	add(false)
-	list, err := e.s.ListSnapshots(ctx, me)
+	list, err := reader.ListSnapshots(ctx, me)
 	if err != nil || len(list.Items) != MaxSharedSnapshotsListed || list.Truncated {
 		t.Fatalf("at the limit: %d %v %v", len(list.Items), list.Truncated, err)
 	}
+	if c, err := reader.snapshotCandidates(ctx, me); err != nil || len(c) != MaxSharedSnapshotsListed+2 {
+		t.Fatalf("candidates: %d %v", len(c), err)
+	}
 	newest := add(true)
-	list, err = e.s.ListSnapshots(ctx, me)
+	list, err = reader.ListSnapshots(ctx, me)
 	if err != nil || len(list.Items) != MaxSharedSnapshotsListed || !list.Truncated || list.Items[0].Snapshot.ID != newest.ID ||
 		slices.ContainsFunc(list.Items, func(r SnapshotRead) bool { return r.Snapshot.ID == first.ID }) {
 		t.Fatalf("over the limit: %d %v %v", len(list.Items), list.Truncated, err)

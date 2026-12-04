@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -59,6 +60,13 @@ func scanSnapshot(row pgx.Row) (snapshotRow, error) {
 	}
 	if err := json.Unmarshal(audience, &r.Audience); err != nil {
 		return snapshotRow{}, fmt.Errorf("collab: snapshot audience: %w", err)
+	}
+	// An audience nobody could be found in is a row that cannot be read, not
+	// one that names nobody: a snapshot is stored with at least one member.
+	if len(r.Audience) == 0 || slices.ContainsFunc(r.Audience, func(m snapshotMember) bool {
+		return m.PrincipalID == "" || m.InvitationID == ""
+	}) {
+		return snapshotRow{}, errors.New("collab: snapshot audience: malformed")
 	}
 	r.CreatedAt, r.StageExpiresAt = r.CreatedAt.UTC(), r.StageExpiresAt.UTC()
 	r.PublishedAt, r.RetainUntil, r.EndedAt = utcTime(r.PublishedAt), utcTime(r.RetainUntil), utcTime(r.EndedAt)
@@ -331,22 +339,41 @@ func (s *Store) appendSnapshotEvents(ctx context.Context, tx pgx.Tx, p *Project,
 	return nil
 }
 
-// projectRelation answers a caller of a project-addressed owner operation who
-// is not the owner: ErrNotOwner for an active member, ErrNotFound, as for an
-// unknown id, for anyone else.
-func projectRelation(ctx context.Context, tx pgx.Tx, p *Project, actor string) error {
-	if actor == p.OwnerPrincipal {
+// projectRelation answers what caller is to a project: nil for the owner,
+// ErrNotOwner for an active member and ErrNotFound, as for an unknown id, for
+// anyone else.
+//
+// It reads without a lock, so that a call can answer someone with no relation to
+// the project before it waits for anything of it: neither a taken slot nor a
+// held row then tells them that it exists. The owner of a project never
+// changes; whatever else a membership allows is decided again under the lock.
+func projectRelation(ctx context.Context, q requestQuerier, projectID, caller string) error {
+	var owner, member bool
+	err := q.QueryRow(ctx, `SELECT p.owner_principal = $2, EXISTS (SELECT 1 FROM collab_memberships m
+		WHERE m.project_id = p.id AND m.principal_id = $2 AND m.state = 'active')
+		FROM collab_projects p WHERE p.id = $1`, projectID, caller).Scan(&owner, &member)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ErrNotFound
+	case err != nil:
+		return fmt.Errorf("collab: project relation: %w", err)
+	case owner:
 		return nil
-	}
-	var member bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM collab_memberships
-		WHERE project_id = $1 AND principal_id = $2 AND state = 'active')`, p.ID, actor).Scan(&member); err != nil {
-		return fmt.Errorf("collab: member lookup: %w", err)
-	}
-	if member {
+	case member:
 		return ErrNotOwner
 	}
 	return ErrNotFound
+}
+
+// requireRelation is projectRelation for a bounded call that any member may
+// make: the owner and the members go on to their fence.
+func (s *Store) requireRelation(ctx context.Context, wait *time.Duration, projectID, caller string) error {
+	return s.boundedLookup(ctx, wait, func(ctx context.Context) error {
+		if err := projectRelation(ctx, s.pool, projectID, caller); !errors.Is(err, ErrNotOwner) {
+			return err
+		}
+		return nil
+	})
 }
 
 // activeInvitations maps each of principals that is an active member of the

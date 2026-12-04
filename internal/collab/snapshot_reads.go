@@ -139,22 +139,39 @@ func (m *metadataRecord) verified() (Snapshot, error) {
 	return out, nil
 }
 
+// grantHeld refuses a release whose grant is over at now. The owner path has no
+// grant.
+func grantHeld(ev AccessEvidence, now time.Time) error {
+	if ev.GrantID != "" && !ev.ExpiresAt.After(now) {
+		return &DeniedError{Reason: ReasonGrantExpired}
+	}
+	return nil
+}
+
 // releaseMetadata reads the current snapshot of one project for caller. With
 // stages, the owner also gets the live stages, and an owner with nothing
 // published is answered with a zero Snapshot rather than ErrSnapshotNotFound.
-func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, stages bool) (SnapshotRead, error) {
+// wait is what is left of the slot wait of the call.
+//
+// A release linearizes at the commit of its fence, and the deadlines it was
+// decided under, the end of the grant and of the retention, are compared again
+// with the clock once that has returned. What the project lock protects cannot
+// have changed meanwhile; the owner role is outside the database and stands as
+// decided (contract C8).
+func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, wait time.Duration, stages bool) (SnapshotRead, error) {
 	var (
-		evidence AccessEvidence
-		current  *metadataRecord
-		staged   []metadataRecord
+		evidence    AccessEvidence
+		current     *metadataRecord
+		staged      []metadataRecord
+		ownerStages bool
 	)
-	err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		evidence, current, staged = AccessEvidence{}, nil, nil
+	err := s.fenced(ctx, projectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+		evidence, current, staged, ownerStages = AccessEvidence{}, nil, nil, false
 		var err error
 		if evidence, err = s.authorizeRead(ctx, tx, p, caller, now); err != nil {
 			return err
 		}
-		ownerStages := stages && caller == p.OwnerPrincipal
+		ownerStages = stages && caller == p.OwnerPrincipal
 		row, err := currentFor(ctx, tx, p, caller, now)
 		switch {
 		case err == nil:
@@ -185,6 +202,16 @@ func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, s
 	if err != nil {
 		return SnapshotRead{}, err
 	}
+	committed := s.now()
+	if err := grantHeld(evidence, committed); err != nil {
+		return SnapshotRead{}, err
+	}
+	if current != nil && current.row.effectiveState(committed) != SnapshotStatePublished {
+		if !ownerStages {
+			return SnapshotRead{}, ErrSnapshotNotFound
+		}
+		current = nil
+	}
 	out := SnapshotRead{Evidence: evidence}
 	if current != nil {
 		if out.Snapshot, err = current.verified(); err != nil {
@@ -202,11 +229,13 @@ func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, s
 }
 
 // liveStages reads the stages of a project that can still be published, oldest
-// first. Rows the purge has emptied stay "staged" until an unshare, so they are
-// left in the database.
+// first. Expired rows the purge has not reached, and the emptied ones, which stay
+// "staged" until an unshare, are left in the database: their number has no bound
+// and the project lock is held.
 func liveStages(ctx context.Context, tx pgx.Tx, projectID string, now time.Time) ([]snapshotRow, error) {
 	rows, err := tx.Query(ctx, `SELECT `+snapshotCols+` FROM collab_snapshots
-		WHERE project_id = $1 AND state = 'staged' AND ended_at IS NULL ORDER BY created_at, id`, projectID)
+		WHERE project_id = $1 AND state = 'staged' AND ended_at IS NULL AND stage_expires_at > $2
+		ORDER BY created_at, id`, projectID, now)
 	if err != nil {
 		return nil, fmt.Errorf("collab: live stages: %w", err)
 	}
@@ -214,7 +243,7 @@ func liveStages(ctx context.Context, tx pgx.Tx, projectID string, now time.Time)
 	if err != nil {
 		return nil, fmt.Errorf("collab: live stages: %w", err)
 	}
-	return slices.DeleteFunc(out, func(r snapshotRow) bool { return r.effectiveState(now) != SnapshotStateStaged }), nil
+	return out, nil
 }
 
 // GetSnapshot returns the current published snapshot of a project, without
@@ -222,13 +251,17 @@ func liveStages(ctx context.Context, tx pgx.Tx, projectID string, now time.Time)
 // nothing published the owner's Snapshot is zero.
 //
 // A caller who is neither owner nor member is ErrNotFound, as for an unknown
-// id. A member needs a live query grant (DeniedError) and has to be in the
+// id, without waiting for anything of the project. A member needs a live query grant (DeniedError) and has to be in the
 // audience (ErrSnapshotNotFound). An archived project is ErrArchived.
 func (s *Store) GetSnapshot(ctx context.Context, projectID, caller string) (SnapshotRead, error) {
 	if !projectRe.MatchString(projectID) || !validPrincipal(caller) {
 		return SnapshotRead{}, ErrInvalid
 	}
-	return s.releaseMetadata(ctx, projectID, caller, true)
+	wait := fenceSlotWait
+	if err := s.requireRelation(ctx, &wait, projectID, caller); err != nil {
+		return SnapshotRead{}, err
+	}
+	return s.releaseMetadata(ctx, projectID, caller, wait, true)
 }
 
 // ListSnapshots returns the current snapshots the caller can read, newest
@@ -239,17 +272,29 @@ func (s *Store) GetSnapshot(ctx context.Context, projectID, caller string) (Snap
 // that fence established that the caller cannot read it. A failed read, an
 // unreadable owner role, a busy project or a digest mismatch fails the whole
 // call: a shorter list would claim an absence nobody observed.
+//
+// The whole list, discovery and every fence, has the budget of one call, and
+// decides at most maxListCandidates projects. When either runs out before the
+// answer is known, the call fails; for the candidates that is
+// ErrSnapshotUnavailable.
 func (s *Store) ListSnapshots(ctx context.Context, caller string) (SnapshotList, error) {
 	if !validPrincipal(caller) {
 		return SnapshotList{}, ErrInvalid
 	}
+	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
 	candidates, err := s.snapshotCandidates(ctx, caller)
 	if err != nil {
 		return SnapshotList{}, err
 	}
+	bound := s.listBound()
+	undecided := len(candidates) > bound
+	if undecided {
+		candidates = candidates[:bound]
+	}
 	var out SnapshotList
 	for _, projectID := range candidates {
-		read, err := s.releaseMetadata(ctx, projectID, caller, false)
+		read, err := s.releaseMetadata(ctx, projectID, caller, fenceSlotWait, false)
 		switch {
 		case unreadable(err):
 			continue
@@ -261,7 +306,20 @@ func (s *Store) ListSnapshots(ctx context.Context, caller string) (SnapshotList,
 		}
 		out.Items = append(out.Items, read)
 	}
+	if undecided {
+		return SnapshotList{}, fmt.Errorf("%w: list not decided within %d projects", ErrSnapshotUnavailable, bound)
+	}
 	return out, nil
+}
+
+// maxListCandidates is the most projects one list of shared snapshots decides.
+const maxListCandidates = 500
+
+func (s *Store) listBound() int {
+	if s.listCandidates > 0 {
+		return s.listCandidates
+	}
+	return maxListCandidates
 }
 
 // unreadable reports a refusal a read fence reached from what it did read: the
@@ -272,30 +330,52 @@ func unreadable(err error) bool {
 		errors.Is(err, ErrAccessDenied) || errors.Is(err, ErrSnapshotNotFound)
 }
 
+// audienceUnreadableSQL holds for a stored audience that scanSnapshot refuses to
+// read, so that no containment test can quietly find nobody in it.
+const audienceUnreadableSQL = `CASE WHEN jsonb_typeof(s.audience) <> 'array' THEN true
+	ELSE jsonb_array_length(s.audience) = 0 OR EXISTS (SELECT 1 FROM jsonb_array_elements(s.audience) a
+		WHERE jsonb_typeof(a->'principal_id') IS DISTINCT FROM 'string' OR a->>'principal_id' = ''
+		OR jsonb_typeof(a->'invitation_id') IS DISTINCT FROM 'string' OR a->>'invitation_id' = '') END`
+
 // snapshotCandidates names the projects whose publication might be readable by
-// caller. It takes no lock and decides nothing; a fence does. It leaves out
-// only what can never become readable again: an ended publication, an archived
-// project and, for anyone but the owner, an audience entry whose membership is
-// gone. A removal is final for that entry, since a rejoin comes under a new
-// invitation. A membership without an invitation cannot be judged here, so its
-// fence gets it.
+// caller, newest publication first, at most one more than a list decides. It
+// takes no lock and decides nothing; a fence does. It starts from the projects
+// the caller owns or is a member of, and leaves out what its one read shows to
+// be unreadable: an ended or expired publication, an archived project and, for
+// anyone but the owner, a project without their live query grant or an audience
+// entry whose membership is gone. A membership without an invitation and an
+// audience that cannot be read cannot be judged here, so their fence gets them.
+//
+// It is one statement, so that a publication replaced while a list runs cannot
+// fall between two pages of it. It holds a global slot only for its own
+// duration.
 func (s *Store) snapshotCandidates(ctx context.Context, caller string) ([]string, error) {
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
-	defer cancel()
-	rows, err := s.pool.Query(ctx, `SELECT s.project_id FROM collab_snapshots s
-		JOIN collab_projects p ON p.id = s.project_id
-		WHERE s.state = 'published' AND s.ended_at IS NULL AND p.archived_at IS NULL
-		AND (p.owner_principal = $1 OR EXISTS (SELECT 1 FROM collab_memberships m
-			WHERE m.project_id = s.project_id AND m.principal_id = $1 AND m.state = 'active'
-			AND (m.invitation_id IS NULL OR s.audience @> jsonb_build_array(
-				jsonb_build_object('principal_id', m.principal_id, 'invitation_id', m.invitation_id)))))
-		ORDER BY s.published_at DESC, s.id DESC`, caller)
+	var out []string
+	wait := fenceSlotWait
+	err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
+		rows, err := s.pool.Query(ctx, `SELECT s.project_id FROM collab_snapshots s
+			JOIN collab_projects p ON p.id = s.project_id
+			WHERE s.state = 'published' AND s.ended_at IS NULL AND s.retain_until > $2 AND p.archived_at IS NULL
+			AND s.project_id IN (SELECT id FROM collab_projects WHERE owner_principal = $1 AND archived_at IS NULL
+				UNION ALL SELECT project_id FROM collab_memberships WHERE principal_id = $1 AND state = 'active')
+			AND (p.owner_principal = $1 OR (
+				EXISTS (SELECT 1 FROM collab_grants g WHERE g.project_id = s.project_id AND g.grantee_principal = $1
+					AND g.operation = $3 AND g.state = 'active' AND g.expires_at > $2)
+				AND EXISTS (SELECT 1 FROM collab_memberships m
+					WHERE m.project_id = s.project_id AND m.principal_id = $1 AND m.state = 'active'
+					AND (m.invitation_id IS NULL OR `+audienceUnreadableSQL+` OR s.audience @> jsonb_build_array(
+						jsonb_build_object('principal_id', m.principal_id, 'invitation_id', m.invitation_id))))))
+			ORDER BY s.published_at DESC, s.id DESC LIMIT $4`, caller, s.now(), OperationQuery, s.listBound()+1)
+		if err != nil {
+			return fmt.Errorf("collab: snapshot candidates: %w", err)
+		}
+		if out, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
+			return fmt.Errorf("collab: snapshot candidates: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("collab: snapshot candidates: %w", err)
-	}
-	out, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return nil, fmt.Errorf("collab: snapshot candidates: %w", err)
+		return nil, err
 	}
 	return out, nil
 }
@@ -317,8 +397,12 @@ func (c contentRead) ref() SnapshotRef {
 // only for a caller who may read the current one. The digests are recomputed
 // after the commit, and nothing is returned unless both succeed.
 func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin string) (contentRead, error) {
+	wait := fenceSlotWait
+	if err := s.requireRelation(ctx, &wait, projectID, caller); err != nil {
+		return contentRead{}, err
+	}
 	var out contentRead
-	err := s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
+	err := s.fenced(ctx, projectID, fenceBounded, wait, nil, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
 		out = contentRead{}
 		var err error
 		if out.evidence, err = s.authorizeRead(ctx, tx, p, caller, now); err != nil {
@@ -335,6 +419,14 @@ func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin strin
 	})
 	if err != nil {
 		return contentRead{}, err
+	}
+	// As releaseMetadata.
+	committed := s.now()
+	if err := grantHeld(out.evidence, committed); err != nil {
+		return contentRead{}, err
+	}
+	if out.row.effectiveState(committed) != SnapshotStatePublished {
+		return contentRead{}, ErrSnapshotNotFound
 	}
 	if err := out.row.verify(out.docs); err != nil {
 		return contentRead{}, err
