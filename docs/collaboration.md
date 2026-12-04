@@ -135,28 +135,14 @@ list was truncated, are served to its caller and to platform admins only, not to
 the other principals it names.
 
 Collaboration rows a reader may not see take no place in the newest 50 rows of
-`GET /api/v1/audit`, and none takes one in the workflow and agent-run lists. The
-audit and workflow lists answer 503 if the audit log cannot be read. The
-agent-run list has a second source, the cluster: it answers with the history it
-could read and names the other in `operatorHistoryError` or `cronHistoryError`,
-and 503 if it could read neither.
-
-The feed is served by four partial indexes (`audit_events_feed*`). The audit
-logger builds the missing ones in the background after start, with
-`CREATE INDEX CONCURRENTLY`: reads and writes of `audit_events` go on, schema
-changes of that table wait, and the build waits for transactions that were open
-when it began. On 300000 rows (90 MB) it took about a second and 29 MB on a
-laptop. One replica builds at a time, and an index a cut-off build left invalid is
-dropped and built again at the next start. A failed build is logged
-(`could not build the feed indexes`); the feed is then complete but may be slow.
-
-A start changes `audit_events` only where a column or index is missing, so another
-replica or a restart during a build neither waits for it nor holds back writes. A
-change that is needed waits at most 1 s for its table lock, then lets the queued
-writes through and asks again until the start budget ends. A release without this
-check, started during a build (a rollback, for example), asks for that lock in any
-case: its start can fail, and audit writes of the running replicas can be lost
-while it waits. Roll back after the four indexes are valid.
+`GET /api/v1/audit`, and none takes one in the workflow and agent-run lists. Each
+of the three reads the audit log newest first and applies that rule before the
+limit, so a very long run of collaboration rows hidden from the reader makes the
+read slow; it is cut off after five seconds. The audit and workflow lists answer
+503 if the audit log cannot be read. The agent-run list has a second source, the
+cluster. It reads both at once, each under a 20 second bound, answers with the
+history it could read and names the other in `operatorHistoryError` or
+`cronHistoryError`, and answers 503 if it could read neither.
 
 Whenever the collaboration store was built, whatever the other flags and
 readiness say, a purge runs at start and then hourly. It deletes the documents of
@@ -194,11 +180,23 @@ DELETE FROM collab_snapshot_documents d USING collab_snapshots s
 UPDATE collab_snapshots
   SET state = CASE state WHEN 'published' THEN 'unshared' ELSE 'discarded' END, ended_at = now()
   WHERE project_id = 'cprj_REPLACE_ME' AND state IN ('staged', 'published') AND ended_at IS NULL;
+DO $$
+BEGIN
+  IF to_regclass('collab_requests') IS NOT NULL THEN
+    UPDATE collab_requests
+      SET state = 'authority_lost', ended_at = now(), lease_expires_at = NULL, claim_key = NULL,
+          question = NULL, reply_outcome = NULL, reply_text = NULL, reply_citations = NULL, reply_digest = NULL
+      WHERE project_id = 'cprj_REPLACE_ME'
+        AND state IN ('pending', 'claimed', 'running', 'awaiting_approval', 'completed');
+  END IF;
+END $$;
 COMMIT;
 ```
 
-   It leaves the tombstones, which hold no path and no content. It writes no
-   project event, so record who approved it and when.
+   It leaves the tombstones, which hold no path and no content. On a database that
+   has the inbox table it also ends, as `authority_lost`, every request pinned to a
+   publication of the project, completed ones included, and deletes its question
+   and reply. It writes no project event, so record who approved it and when.
 
 ## Tools and scopes
 
