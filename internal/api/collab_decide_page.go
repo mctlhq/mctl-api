@@ -69,6 +69,8 @@ type CollabPagesOptions struct {
 
 	// clock replaces time.Now in tests.
 	clock func() time.Time
+	// largeWait, when positive, replaces collabPageLargeWait in tests.
+	largeWait time.Duration
 	// kinds adds page kinds in tests.
 	kinds []collabPageKind
 }
@@ -114,6 +116,10 @@ const (
 
 	collabKindInvitation = "invitation"
 	collabKindGrant      = "grant"
+
+	// collabProjectLine starts the line of an invitation or grant page that
+	// holds the project title.
+	collabProjectLine = "Project: "
 )
 
 var (
@@ -144,6 +150,9 @@ type collabDecider struct {
 	lazyOIDCProvider
 	now   func() time.Time
 	kinds map[string]collabPageKind // by Kind
+	// large holds one slot for each page of a Large kind being worked on.
+	large     chan struct{}
+	largeWait time.Duration
 }
 
 func newCollabDecider(h *Handlers, opts *CollabPagesOptions) *collabDecider {
@@ -152,13 +161,16 @@ func newCollabDecider(h *Handlers, opts *CollabPagesOptions) *collabDecider {
 		now = opts.clock
 	}
 	d := &collabDecider{h: h, opts: opts, lazyOIDCProvider: lazyOIDCProvider{issuer: opts.Issuer}, now: now,
-		kinds: map[string]collabPageKind{}}
+		kinds: map[string]collabPageKind{}, large: make(chan struct{}, collabPageLargeSlots), largeWait: collabPageLargeWait}
 	kinds := []collabPageKind{d.invitationKind(), d.grantKind()}
 	if opts.Publications != nil {
 		kinds = append(kinds, publicationPageKinds(d, opts.Publications)...)
 	}
 	if opts.Replies != nil {
 		kinds = append(kinds, replyPageKinds(d, opts.Replies)...)
+	}
+	if opts.largeWait > 0 {
+		d.largeWait = opts.largeWait
 	}
 	for _, k := range append(kinds, opts.kinds...) {
 		d.kinds[k.Kind] = k
@@ -211,12 +223,38 @@ func setCollabCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
+// Stored labels are drawn as left-to-right isolates, markers too, so that a
+// path keeps its order; a block that holds right-to-left text says so.
+//
+// The isolated title of an invitation or grant page shows markers as blocks do:
+// an isolate alone does not hold a title that closes it (U+2069) or ends the
+// paragraph (U+2029). Their style is drawn only when there is a marker.
+//
 // The newline after <pre> is deliberate: an HTML parser drops the first one,
 // which would otherwise be the first newline of the content.
-var collabPage = shellPage("collab-decide", `{{range .Blocks}}<section class="block"><h2>{{.Heading}}</h2>
+// In the text of a block, every newline is preceded by an empty <i> that the
+// style draws as a boxed return sign, so that a real line break cannot be taken
+// for a line that only wraps to fit the card. The sign is generated content:
+// the text of the page stays that of the block, and no text can imitate the
+// box. Spaces take their width wherever they fall. The style is drawn with the
+// blocks only, so a page without them is unchanged.
+var collabPage = shellPage("collab-decide", `{{if .Apart.Marked}}<style>
+p bdi mark{direction:ltr;unicode-bidi:isolate;border:1px solid var(--warn);border-radius:.25rem;padding:0 .125rem;background:transparent;color:var(--warn)}
+</style>
+{{end}}{{if .Blocks}}<style>
+.block h2,.block pre{white-space:break-spaces}
+.block pre i{font-style:normal;border:1px solid var(--muted);border-radius:.25rem;padding:0 .125rem;color:var(--muted);user-select:none}
+.block pre i::after{content:"\21B5"}
+.block bdi,.block mark{direction:ltr;unicode-bidi:isolate}
+.block.rtl h2,.block.rtl pre{border-left:.25rem solid var(--warn);padding-left:.5rem}
+.block p.direction{color:var(--warn)}
+</style>
+<p>In the blocks below, a boxed return sign marks a real line break. A line that ends without one only wraps to fit the page.</p>
+{{end}}{{range .Blocks}}{{$direction := .DirectionLine}}<section class="block{{if $direction}} rtl{{end}}"><h2>{{range .HeadingPieces}}{{if .Isolated}}<bdi dir="ltr">{{end}}{{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}{{if .Isolated}}</bdi>{{end}}{{end}}</h2>
 <p>{{.CountLine}}</p>
-<pre>
-{{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</pre></section>
+{{with $direction}}<p class="direction">{{.}}</p>
+{{end}}<pre>
+{{range .TextPieces}}{{if .Isolated}}<bdi dir="ltr">{{end}}{{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{range $i, $line := .Lines}}{{if $i}}<i></i>{{"\n"}}{{end}}{{$line}}{{end}}{{end}}{{end}}{{if .Isolated}}</bdi>{{end}}{{end}}</pre></section>
 {{end}}{{if .SignIn}}<form class="actions" method="post" action="{{.SignIn.Action}}">
 <input type="hidden" name="kind" value="{{.SignIn.Kind}}">
 <input type="hidden" name="id" value="{{.SignIn.ID}}">
@@ -234,6 +272,7 @@ type collabButton struct {
 
 type collabPageData struct {
 	Blocks []collabPageBlock
+	Apart  collabApart
 	Wide   bool
 	SignIn *struct{ Action, Kind, ID string }
 	Decide *struct {
@@ -248,7 +287,7 @@ func (d *collabDecider) render(w http.ResponseWriter, status int, title string, 
 		formAction += " https://" + u.Host
 	}
 	renderShellPage(w, status, "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'",
-		collabPage, shellData{Title: title, Lines: lines, Wide: p.Wide, Page: p})
+		collabPage, shellData{Title: title, Lines: lines, Apart: p.Apart, Wide: p.Wide, Page: p})
 }
 
 func (d *collabDecider) failed(w http.ResponseWriter, status int, msg string) {
@@ -420,7 +459,7 @@ func collabAllowed(v collabPageView, now time.Time) []string {
 // lines are the record as the page prints it, without the greeting.
 func (v collabPageView) lines() []string {
 	out := []string{
-		"Project: " + v.ProjectTitle + " (" + v.ProjectID + "), owner team: " + v.OwnerTenant,
+		collabProjectLine + v.ProjectTitle + " (" + v.ProjectID + "), owner team: " + v.OwnerTenant,
 		"Owner: " + v.OwnerPrincipal,
 	}
 	if v.Kind == collabKindInvitation {
@@ -464,7 +503,7 @@ var collabM1Buttons = []collabButton{
 func (d *collabDecider) record(v collabPageView) collabPageRecord {
 	v.ExpiresAt = v.expires.UTC().Format(time.RFC3339Nano)
 	return collabPageRecord{
-		View: v, viewDigestOnly: true,
+		View: v, viewDigestOnly: true, Apart: collabApart{Before: collabProjectLine, Text: v.ProjectTitle},
 		Title: "Decide this " + v.Kind, Lines: v.lines(), Archived: v.Archived,
 		Allowed: collabAllowed(v, d.now()), Buttons: collabM1Buttons,
 	}
@@ -477,7 +516,7 @@ func (d *collabDecider) invitationKind() collabPageKind {
 		Read: func(ctx context.Context, id, signer string) (collabPageRecord, *collabRefusal) {
 			det, err := d.opts.Store.GetInvitationFor(ctx, id, signer)
 			if err != nil {
-				return collabPageRecord{}, collabM1ReadRefusal(collabKindInvitation, collabCodeWrongRecip, err)
+				return collabPageRecord{}, collabM1ReadRefusal(collabKindInvitation, err)
 			}
 			v := collabPageView{Kind: collabKindInvitation, ID: id, signer: signer,
 				State: det.EffectiveState, expires: det.ExpiresAt,
@@ -513,7 +552,7 @@ func (d *collabDecider) grantKind() collabPageKind {
 		Read: func(ctx context.Context, id, signer string) (collabPageRecord, *collabRefusal) {
 			det, err := d.opts.Store.GetGrantFor(ctx, id, signer)
 			if err != nil {
-				return collabPageRecord{}, collabM1ReadRefusal(collabKindGrant, collabCodeNotOwner, err)
+				return collabPageRecord{}, collabM1ReadRefusal(collabKindGrant, err)
 			}
 			v := collabPageView{Kind: collabKindGrant, ID: id, signer: signer,
 				State: det.EffectiveState, expires: det.ExpiresAt,
@@ -542,16 +581,10 @@ func (d *collabDecider) grantKind() collabPageKind {
 	}
 }
 
-// collabM1ReadRefusal answers a failed invitation or grant read. signerCode
-// is the audit code of ErrWrongSigner.
-func collabM1ReadRefusal(kind, signerCode string, err error) *collabRefusal {
-	switch {
-	case errors.Is(err, collab.ErrNotFound):
+// collabM1ReadRefusal answers a failed invitation or grant read.
+func collabM1ReadRefusal(kind string, err error) *collabRefusal {
+	if errors.Is(err, collab.ErrNotFound) || errors.Is(err, collab.ErrWrongSigner) || errors.Is(err, collab.ErrNotOwner) {
 		return collabReadNotFound("collab_" + kind + "_not_found")
-	case errors.Is(err, collab.ErrWrongSigner):
-		return collabReadNotFound(signerCode)
-	case errors.Is(err, collab.ErrNotOwner):
-		return collabReadNotFound(collabCodeNotOwner)
 	}
 	return collabReadUnavailable(kind, err)
 }
@@ -563,6 +596,8 @@ func collabM1Failure(res collabResource) func(error) (collabPageFailure, bool) {
 		f := collabPageFailure{Status: status, Code: code}
 		switch {
 		case errors.Is(err, collab.ErrNotFound), errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
+			// One code: see collabReadNotFound.
+			_, f.Code = collabErrorCode(collab.ErrNotFound, res, collabCodeWrongRecip)
 			f.NotFound = true
 		case errors.Is(err, collab.ErrStateConflict), errors.Is(err, collab.ErrExpired):
 			f.Message = "This was already decided or has expired; nothing was decided."
@@ -581,6 +616,41 @@ func collabM1Failure(res collabResource) func(error) (collabPageFailure, bool) {
 		}
 		return f, true
 	}
+}
+
+const (
+	// collabPageLargeSlots is how many pages of Large kinds are worked on at
+	// once in this process, from the read of the record until the response is
+	// written. A publication preview of the largest snapshot, shown as markers
+	// throughout, allocates tens of megabytes.
+	collabPageLargeSlots = 2
+	// collabPageLargeWait is how long a page waits for such a slot.
+	collabPageLargeWait = 2 * time.Second
+
+	// collabPageLargeBusy says that reloading cannot help: the one-time sign-in
+	// or confirmation was taken before the page could know it needs a slot.
+	collabPageLargeBusy = "Too many large pages are being prepared right now; nothing was decided. Your sign-in is used up, so reloading will not help: wait a few seconds, then open the link and sign in again."
+)
+
+// admit takes the slot that the work on a page of kind k needs, if it needs
+// one. release must be called after the response is written. False means none
+// came free in time: the request has been answered and audited. It says
+// nothing about the record, which has not been read.
+func (d *collabDecider) admit(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, k collabPageKind, rid string) (release func(), ok bool) {
+	if !k.Large {
+		return func() {}, true
+	}
+	wait := time.NewTimer(d.largeWait)
+	defer wait.Stop()
+	select {
+	case d.large <- struct{}{}:
+		return func() { <-d.large }, true
+	case <-wait.C:
+	case <-r.Context().Done():
+	}
+	// No Retry-After: repeating this request finds its one-time entry gone.
+	d.refuse(w, r, user, id, k, rid, &collabRefusal{status: http.StatusServiceUnavailable, msg: collabPageLargeBusy, audit: collabCodeBusy})
+	return nil, false
 }
 
 // readCollab reads the record as signer. Every "not yours" reads like "no
@@ -703,13 +773,18 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 		d.collabPageNotFound(w)
 		return
 	}
+	release, ok := d.admit(w, r, user, id, k, c.ID)
+	if !ok {
+		return
+	}
+	defer release()
 	rec, ref := d.readCollab(r.Context(), user, k, c.ID)
 	if ref != nil {
 		d.refuse(w, r, user, id, k, c.ID, ref)
 		return
 	}
 	lines := append([]string{"Signed in as " + display + "."}, rec.Lines...)
-	shown := collabPageData{Blocks: rec.Blocks, Wide: rec.Wide}
+	shown := collabPageData{Blocks: rec.Blocks, Apart: rec.Apart, Wide: rec.Wide}
 	if rec.Archived {
 		d.auditPage(r, user, id, "page.signin", "denied", k, c.ID, rec, "collab_project_archived")
 		d.render(w, http.StatusConflict, "This project is archived", append(lines, "There is nothing to decide here."), shown)
@@ -747,6 +822,12 @@ func (d *collabDecider) callback(w http.ResponseWriter, r *http.Request) {
 	if err := d.put(r.Context(), collabKindDecide, basketDecideKey(challenge, csrf, browser), entry, left); err != nil {
 		d.storeDown(w, err)
 		return
+	}
+	// A page that offers a decision on blocks has released their content, which
+	// is audited whether or not a decision follows (contract C15). The
+	// invitation and grant pages hold no blocks and write no row here.
+	if !rec.viewDigestOnly {
+		d.auditPage(r, user, id, "page.signin", "succeeded", k, c.ID, rec, "")
 	}
 	shown.Decide = &struct {
 		Action, Challenge, CSRF string
@@ -798,6 +879,11 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 		d.collabPageNotFound(w)
 		return
 	}
+	release, ok := d.admit(w, r, user, id, k, c.ID)
+	if !ok {
+		return
+	}
+	defer release()
 	rec, ref := d.readCollab(r.Context(), user, k, c.ID)
 	if ref != nil {
 		d.refuse(w, r, user, id, k, c.ID, ref)
@@ -846,8 +932,13 @@ func (d *collabDecider) confirm(w http.ResponseWriter, r *http.Request) {
 	d.render(w, http.StatusOK, "Done: "+decision, []string{"Your decision was recorded.", "You can close this tab."}, collabPageData{})
 }
 
+// collabOutcomeUnknown answers a decision whose result was not observed.
+const collabOutcomeUnknown = "The server could not confirm the outcome of your decision: it may or may not have been applied."
+
 // confirmFailed answers a decision the kind could not apply. An error the
-// kind does not name is a failure of the store, never a refusal.
+// kind does not name is a failure of the store, never a refusal. Such an error
+// may be a commit whose answer was lost, so no kind but invitation and grant,
+// whose pages keep their sentence, says that nothing was decided.
 func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, user *auth.User, id auth.Identity, op string, k collabPageKind, rid string, rec collabPageRecord, err error) {
 	var f collabPageFailure
 	known := false
@@ -866,6 +957,10 @@ func (d *collabDecider) confirmFailed(w http.ResponseWriter, r *http.Request, us
 		return
 	}
 	d.auditPage(r, user, id, op, st, k, rid, rec, f.Code)
+	if !known && !rec.viewDigestOnly {
+		d.render(w, f.Status, "Outcome unknown", []string{collabOutcomeUnknown, "Open the link again to see the current state."}, collabPageData{})
+		return
+	}
 	d.failed(w, f.Status, f.Message)
 }
 

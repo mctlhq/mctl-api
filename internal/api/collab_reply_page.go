@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -346,12 +347,14 @@ func (v collabReplyPageView) blocks(c collabReplyContent) []collabPageBlock {
 		if s.StartLine != 0 || s.EndLine != 0 {
 			lines = fmt.Sprintf("%d to %d", s.StartLine, s.EndLine)
 		}
-		meta := fmt.Sprintf("source_id: %s\ncited lines: %s\npath: %s\nsection: %s\nrevision: %s\nkind: %s\nclassification: %s\nsize: %d bytes\nlines: %d\ncontent_sha256: %s",
-			s.SourceID, lines, s.Path, s.Section, s.Revision, s.Kind, s.Classification, s.Size, s.Lines, s.ContentSHA256)
+		tail := fmt.Sprintf("\nkind: %s\nclassification: %s\nsize: %d bytes\nlines: %d\ncontent_sha256: %s",
+			s.Kind, s.Classification, s.Size, s.Lines, s.ContentSHA256)
 		if s.Kind == collab.SourceKindSummary {
-			meta += "\nnote: a summary is generated text, not authored evidence"
+			tail += "\nnote: a summary is generated text, not authored evidence"
 		}
-		out = append(out, newCollabPageBlock(fmt.Sprintf("Citation %d of %d", i+1, len(v.Citations)), meta))
+		meta := slices.Concat(collabPlain("source_id: "+s.SourceID+"\ncited lines: "+lines+"\n"),
+			collabSourceLabels(s.Path, s.Section, s.Revision), collabPlain(tail))
+		out = append(out, newCollabPartsBlock(collabPlain(fmt.Sprintf("Citation %d of %d", i+1, len(v.Citations))), meta))
 	}
 	return out
 }
@@ -382,7 +385,7 @@ func replyPageKinds(_ *collabDecider, svc collab.ReplyApprovalService) []collabP
 			// The service binds the request to its recipient. A preview that
 			// names somebody else is not shown whatever it holds.
 			if r := p.Request.RecipientPrincipal; r != "" && r != signer {
-				return collabPageRecord{}, collabReadNotFound(collabCodeWrongRecip)
+				return collabPageRecord{}, collabReadNotFound(collabCodeRequestNotFound)
 			}
 			if p.AuthorityLost || inboxAuthorityLost(p.Request) {
 				return collabReplyLostRecord(p), nil
@@ -487,7 +490,8 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 }
 
 // collabReplyReadRefusal answers a failed preview. An unknown request and a
-// signer who is not its recipient read the same.
+// signer who is not its recipient read the same, in the audit row too: see
+// collabReadNotFound.
 func collabReplyReadRefusal(id string, err error) *collabRefusal {
 	if f, ok := collabReplyFailure(err); ok {
 		if f.NotFound {
@@ -507,12 +511,10 @@ func collabReplyFailure(err error) (collabPageFailure, bool) {
 	status, code := collabErrorCode(err, collabResProject, collabCodeWrongRecip)
 	f := collabPageFailure{Status: status, Code: code}
 	switch {
-	case errors.Is(err, collab.ErrRequestNotFound), errors.Is(err, collab.ErrNotFound):
+	case errors.Is(err, collab.ErrRequestNotFound), errors.Is(err, collab.ErrNotFound),
+		errors.Is(err, collab.ErrWrongSigner), errors.Is(err, collab.ErrNotOwner):
+		// One code: see collabReadNotFound.
 		f.Code, f.NotFound = collabCodeRequestNotFound, true
-	case errors.Is(err, collab.ErrWrongSigner):
-		f.Code, f.NotFound = collabCodeWrongRecip, true
-	case errors.Is(err, collab.ErrNotOwner):
-		f.Code, f.NotFound = collabCodeNotOwner, true
 	case errors.Is(err, collab.ErrAuthorityLost):
 		f.Message = collabReplyAuthorityGone
 	case errors.Is(err, collab.ErrSnapshotSuperseded):
