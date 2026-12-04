@@ -127,9 +127,28 @@ store is built with the flag on, mounted or not.
 
 A successful list writes one audit row for every owner whose snapshots it
 released, naming that owner and only their snapshot ids; an empty list writes one
-row that names no owner. Collaboration rows a reader may not see take no place in
-the newest 50 rows of `GET /api/v1/audit`, and none takes one in the workflow and
-agent-run lists. All three answer 503 if the audit log cannot be read.
+row that names no owner. The rows of one list are one write under one five second
+bound. As for every collaboration operation, a failed audit write is counted
+(`mctl_audit_write_failures_total`) and logged, and does not withhold the answer. The
+client address, user agent and request id of a collaboration row, and whether a
+list was truncated, are served to its caller and to platform admins only, not to
+the other principals it names.
+
+Collaboration rows a reader may not see take no place in the newest 50 rows of
+`GET /api/v1/audit`, and none takes one in the workflow and agent-run lists. The
+audit and workflow lists answer 503 if the audit log cannot be read. The
+agent-run list has a second source, the cluster: it answers with the history it
+could read and names the other in `operatorHistoryError` or `cronHistoryError`,
+and 503 if it could read neither.
+
+The feed is served by four partial indexes (`audit_events_feed*`). The audit
+logger builds the missing ones in the background after start, with
+`CREATE INDEX CONCURRENTLY`: reads and writes of `audit_events` go on, schema
+changes of that table wait, and the build waits for transactions that were open
+when it began. On 300000 rows (90 MB) it took about a second and 29 MB on a
+laptop. One replica builds at a time, and an index a cut-off build left invalid is
+dropped and built again at the next start. A failed build is logged
+(`could not build the feed indexes`); the feed is then complete but may be slow.
 
 Whenever the collaboration store was built, whatever the other flags and
 readiness say, a purge runs at start and then hourly. It deletes the documents of
@@ -137,6 +156,41 @@ expired stages, of publications past retention and of archived projects. A store
 that never had the snapshot tables has nothing to purge. A failed run is logged
 (`collab snapshot purge failed`) and tried again at the next one. With
 `COLLAB_ENABLED` not `true` nothing is purged.
+
+A grant page for `agent.context.query` says when published snapshots are not
+enabled. `/openapi.yaml` is the static contract of the server: it lists the
+snapshot operations whether or not they are mounted, and each says when it is
+served.
+
+### Rollback of published snapshots
+
+1. Set `COLLAB_SNAPSHOTS_ENABLED` to `"false"` and change `ROLLOUT_MARKER` in the
+   same gitops values, so that the pods restart. The tools, routes and the
+   publication page vanish and stored content is unreadable. The purge goes on.
+2. An owner who needs their content deleted before its retention ends archives
+   the project (`PATCH /api/v1/collab/projects/{id}` with `{"archived": true}` on
+   the Connect host, while Connect is ready). The next purge run, at start or
+   within an hour, deletes its documents. Archiving cannot be undone.
+3. With `COLLAB_ENABLED` not `"true"`, or with an image that has no snapshot purge,
+   nothing is purged and retention is not enforced. Before the first retention
+   ends (at most 30 days after a publication, 24 hours after a stage), restore a
+   configuration and image that purge, or delete the content by hand.
+4. A manual delete needs the owner's approval. In the collaboration database, for
+   each approved project:
+
+```sql
+BEGIN;
+SELECT id FROM collab_projects WHERE id = 'cprj_REPLACE_ME' FOR UPDATE;
+DELETE FROM collab_snapshot_documents d USING collab_snapshots s
+  WHERE d.snapshot_id = s.id AND s.project_id = 'cprj_REPLACE_ME';
+UPDATE collab_snapshots
+  SET state = CASE state WHEN 'published' THEN 'unshared' ELSE 'discarded' END, ended_at = now()
+  WHERE project_id = 'cprj_REPLACE_ME' AND state IN ('staged', 'published') AND ended_at IS NULL;
+COMMIT;
+```
+
+   It leaves the tombstones, which hold no path and no content. It writes no
+   project event, so record who approved it and when.
 
 ## Tools and scopes
 

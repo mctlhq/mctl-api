@@ -3404,7 +3404,10 @@ paths:
         when, and which workflow was triggered. Collaboration entries
         (operation collab.*) are returned to platform admins and to the
         principals the entry names as caller, owner or recipient only; those a
-        caller may not read do not count towards the 50.
+        caller may not read do not count towards the 50. The client address, user
+        agent and request id of a collaboration entry, and whether a shared
+        snapshot list was truncated, are returned to its caller and to platform
+        admins only.
       tags: [Audit]
       responses:
         '200':
