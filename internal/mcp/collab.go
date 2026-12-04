@@ -105,7 +105,10 @@ const collabRequestNote = `The record stays pending. The person must open the re
 
 // collabDecideNotes replaces collabRequestNote, the block appended to the answer
 // of a tool with a decide page, for the tools that need other words.
-var collabDecideNotes = map[string]string{"mctl_stage_collab_snapshot": collabStageNote}
+var collabDecideNotes = map[string]string{
+	"mctl_stage_collab_snapshot": collabStageNote,
+	"mctl_stage_collab_reply":    collabReplyNote,
+}
 
 func collabDecideNote(tool string) string {
 	if note, ok := collabDecideNotes[tool]; ok {

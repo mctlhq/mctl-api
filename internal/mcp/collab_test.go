@@ -211,6 +211,8 @@ type envOpts struct {
 	streamMCP bool
 	// snapshots enables the published-snapshot tools.
 	snapshots bool
+	// inbox adds the question-inbox tools to the Connect registry.
+	inbox bool
 }
 
 func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
@@ -259,6 +261,9 @@ func newCollabEnv(t *testing.T, eo envOpts) *collabEnv {
 	e.srv = mctlmcp.NewServer(e.ts.URL, eo.apiToken)
 	if eo.snapshots {
 		e.srv.EnableConnectSnapshots()
+	}
+	if eo.inbox {
+		e.srv.EnableConnectInbox()
 	}
 	opts := api.Options{OAuthServer: e.o, AuthMiddleware: mw, AuditLog: audit.NewLogger(),
 		TenantAuthzMode: api.TenantAuthzPrincipal, PrincipalMembership: fakeRoles{},
