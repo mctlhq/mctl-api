@@ -499,7 +499,7 @@ func collabReplyReadRefusal(id string, err error) *collabRefusal {
 			return collabReadNotFound(f.Code)
 		}
 		if errors.Is(err, collab.ErrDigestMismatch) {
-			slog.Error("collab page: stored reply does not match its digest", "request_id", id)
+			slog.Error("collab page: stored reply or its pinned snapshot does not match its digest", "request_id", id)
 		}
 		return &collabRefusal{status: f.Status, msg: f.Message, audit: f.Code}
 	}

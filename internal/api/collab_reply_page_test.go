@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -962,6 +964,22 @@ func TestCollabReplyPageReadRefusals(t *testing.T) {
 				t.Fatalf("audit = %+v", last)
 			}
 		})
+	}
+}
+
+// A preview that does not match its digest may mean damage in the request or in
+// the snapshot it pins: the log line sends an operator to both, as the page does.
+func TestCollabReplyPageDigestMismatchIsLogged(t *testing.T) {
+	logs := &bytes.Buffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	e := newReplyEnv(t, rpPreview(t))
+	e.svc.readErr = fmt.Errorf("preview: %w", collab.ErrDigestMismatch)
+	e.open()
+	want := `level=ERROR msg="collab page: stored reply or its pinned snapshot does not match its digest" request_id=` + rpID
+	if !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %s, want %s", logs.String(), want)
 	}
 }
 
