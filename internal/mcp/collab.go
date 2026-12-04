@@ -104,7 +104,7 @@ var collabDecidePages = map[string]collabDecidePage{
 const collabRequestNote = `The record stays pending. The person must open the returned decide_url and sign in to confirm it; this tool cannot confirm, accept or activate anything.`
 
 // collabDecideNotes replaces collabRequestNote, the block appended to the answer
-// of a tool with a decide page, for the tools that say more.
+// of a tool with a decide page, for the tools that need other words.
 var collabDecideNotes = map[string]string{"mctl_stage_collab_snapshot": collabStageNote}
 
 func collabDecideNote(tool string) string {
