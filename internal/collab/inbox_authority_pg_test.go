@@ -1154,3 +1154,109 @@ func TestPGPurgeUndecidedRequestsHoldBackNoOthers(t *testing.T) {
 		})
 	}
 }
+
+// A loss R can see without a read that fails is a loss: an unreadable owner
+// role, or snapshot, does not keep the request and its content. That holds for
+// what the database says (revision, archive, membership, grants) and for either
+// of the two reads when the other answers definitively.
+func TestPGLossIsDecidedBesideAFailedRead(t *testing.T) {
+	ctx := context.Background()
+	boom := errors.New("read broke")
+	losses := authorityLosses()
+	// Two more ways to differ from the record that raise no revision.
+	losses["ask grant id differs"] = func(e *inboxEnv, p Project, sender string, _, _ Grant) {
+		e.exec(`UPDATE collab_requests SET ask_grant_id = 'cgr_gone' WHERE sender_principal = $1`, sender)
+	}
+	losses["query grant id differs"] = func(e *inboxEnv, p Project, sender string, _, _ Grant) {
+		e.exec(`UPDATE collab_requests SET query_grant_id = 'cgr_gone' WHERE sender_principal = $1`, sender)
+	}
+	losses["revision raised by another grant"] = func(e *inboxEnv, p Project, _ string, _, _ Grant) {
+		g := e.grantOp(p, e.member(p), OperationQuery, time.Hour)
+		if _, _, err := e.s.RevokeGrant(ctx, g.ID, p.OwnerPrincipal, false); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	roleFails := func(e *inboxEnv) { e.roles.set(nil, boom) }
+	gateFails := func(e *inboxEnv) { e.gate.fail(boom) }
+	type blind struct {
+		read  func(e *inboxEnv)
+		sees  func(loss string) bool
+		label string
+	}
+	gateLoss := func(loss string) bool { return loss == "snapshot superseded" || loss == "snapshot gone" }
+	e := newInbox(t)
+	for _, bl := range []blind{
+		{roleFails, func(loss string) bool { return loss != "owner role lost" }, "role unreadable"},
+		{gateFails, func(loss string) bool { return !gateLoss(loss) }, "snapshot unreadable"},
+	} {
+		for loss, apply := range losses {
+			if !bl.sees(loss) {
+				continue
+			}
+			for _, call := range []string{"status", "claim", "purge", "replay"} {
+				name := bl.label + " / " + loss + " / " + call
+				e.roles.set([][]string{{"owner"}}, nil)
+				e.gate.fail(nil)
+				p := e.shared(e.prn())
+				b := e.member(p)
+				query, ask := e.allow(p, b)
+				in := askInput(p, b)
+				r, err := e.s.Ask(ctx, in)
+				if err != nil {
+					t.Fatal(err)
+				}
+				apply(e, p, b, query, ask)
+				bl.read(e)
+				switch call {
+				case "status":
+					got, err := e.s.RequestStatus(ctx, r.ID, b)
+					if err != nil || got.State != RequestStateAuthorityLost {
+						t.Errorf("%s: %+v %v", name, got, err)
+						continue
+					}
+				case "claim":
+					if _, err := e.s.Claim(ctx, ClaimInput{RequestID: r.ID, Recipient: r.RecipientPrincipal, IdempotencyKey: key()}); !errors.Is(err, ErrAuthorityLost) {
+						t.Errorf("%s: %v", name, err)
+						continue
+					}
+				case "purge":
+					if n, err := e.s.PurgeRequestContent(ctx); err != nil || n != 1 {
+						t.Errorf("%s: %d %v", name, n, err)
+						continue
+					}
+				case "replay":
+					_, err := e.s.Ask(ctx, in)
+					if !errors.Is(err, ErrAuthorityLost) {
+						t.Errorf("%s: %v", name, err)
+						continue
+					}
+				}
+				e.wantLost(r.ID)
+			}
+		}
+	}
+}
+
+// A store without the ask operation keeps its v2.3 answer whatever the record
+// shows: nothing is decided from it, beside a failed read or not.
+func TestPGStoreWithoutAskOperationVoidsNoStoredLoss(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	p, b := e.pair()
+	r := e.ask(p, b)
+	e.exec(`UPDATE collab_projects SET authority_revision = authority_revision + 1 WHERE id = $1`, p.ID)
+	e.exec(`UPDATE collab_grants SET expires_at = $2 WHERE project_id = $1`, p.ID, e.clock())
+	dark := e.replica(false)
+	e.roles.set(nil, errors.New("unreadable"))
+	before := e.dump()
+	var de *DeniedError
+	if _, err := dark.RequestStatus(ctx, r.ID, b); !errors.As(err, &de) || de.Reason != ReasonOperationNotAllowed {
+		t.Fatalf("status: %v", err)
+	}
+	if n, err := dark.PurgeRequestContent(ctx); n != 0 || err != nil {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	if got := e.dump(); got != before {
+		t.Fatalf("changed:\n%s\n%s", before, got)
+	}
+}

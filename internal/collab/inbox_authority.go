@@ -50,38 +50,53 @@ const (
 // persists. An error: R could not be decided, so the call fails and nothing is
 // voided. That includes an unreadable role or snapshot, and a store that does
 // not allow OperationAsk: no authority changed there.
+//
+// One definitive failure is enough, so a read that can fail hides none. What
+// the locked rows say (recipient, revision, membership, archive, grants) is
+// decided first, and an unreadable owner role still lets the snapshot answer.
 func (s *Store) requestAuthority(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, now time.Time) (ev AccessEvidence, lost bool, err error) {
 	if p.OwnerPrincipal != r.recipient {
 		return AccessEvidence{}, true, nil
 	}
+	// Ahead of everything the record could show: such a store decides no R.
+	if !s.operationAllowed(OperationAsk) {
+		return AccessEvidence{}, false, &DeniedError{Reason: ReasonOperationNotAllowed}
+	}
+	if p.AuthorityRevision != r.revision {
+		return AccessEvidence{}, true, nil
+	}
+	var allowed Decision
 	var expires time.Time
 	for _, need := range []struct{ operation, grantID string }{
 		{OperationAsk, r.askGrantID},
 		{OperationQuery, r.queryGrantID},
 	} {
-		d, err := s.accessInTx(ctx, tx, p, r.sender, need.operation, now)
-		if err != nil {
-			return AccessEvidence{}, false, err
-		}
-		if !d.Allowed {
-			if d.Reason == ReasonOperationNotAllowed {
-				return AccessEvidence{}, false, &DeniedError{Reason: d.Reason}
+		d, refused := s.refuseShape(p.ID, r.sender, need.operation)
+		if !refused {
+			if d, err = evaluateStored(ctx, tx, p, r.sender, need.operation, now.UTC()); err != nil {
+				return AccessEvidence{}, false, err
 			}
-			return AccessEvidence{}, true, nil
 		}
-		if d.GrantID != need.grantID {
+		if !d.Allowed || d.GrantID != need.grantID {
 			return AccessEvidence{}, true, nil
 		}
 		if expires.IsZero() || d.ExpiresAt.Before(expires) {
 			expires = d.ExpiresAt
 		}
+		allowed = d
 	}
-	if p.AuthorityRevision != r.revision {
+	// The one role both access decisions rest on. If it cannot be read, the
+	// snapshot is asked all the same.
+	role, roleErr := s.applyOwnerRole(p, allowed, OwnerRoleReader.LoadedMemberRolesForPrincipal)
+	if roleErr == nil && !role.Allowed {
 		return AccessEvidence{}, true, nil
 	}
 	err = s.gate().CheckForReader(ctx, tx, *p, r.sender, r.snapshot, now)
 	if errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrSnapshotSuperseded) {
 		return AccessEvidence{}, true, nil
+	}
+	if roleErr != nil {
+		return AccessEvidence{}, false, roleErr
 	}
 	if err != nil {
 		return AccessEvidence{}, false, fmt.Errorf("collab: request snapshot: %w", err)
