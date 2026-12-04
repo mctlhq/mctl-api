@@ -27,8 +27,20 @@ import (
 // with much content still fits a call budget.
 const requestPurgeBatch = 50
 
+// requestClocksAgreeSQL holds for a content-holding request whose state and times
+// are ones its writers produce: the deadline within the bounds of an ask from its
+// creation (less the microsecond the database may drop), and either open and not
+// ended, or completed, ended when its reply was approved and before the
+// deadline. A request that holds content in any other shape is damaged, and its
+// age says nothing.
+const requestClocksAgreeSQL = `COALESCE(
+	deadline >= created_at + interval '5 minutes' - interval '1 microsecond' AND deadline <= created_at + interval '72 hours'
+	AND ((state IN ('pending','claimed','running','awaiting_approval') AND ended_at IS NULL)
+		OR (state = 'completed' AND ended_at = reply_approved_at AND ended_at < deadline)), false)`
+
 // PurgeRequestContent deletes the question, draft and reply of requests: 30
-// days after they ended, or after their deadline if they never did, and for any
+// days after they ended, or after their deadline if they never did, unless their
+// record contradicts itself (requestClocksAgreeSQL), which is reported; and for any
 // request on which R now fails definitively, which becomes authority_lost. It
 // returns how many requests lost content.
 //
@@ -74,21 +86,34 @@ func requestTableExists(ctx context.Context, q requestQuerier) (bool, error) {
 	return exists, nil
 }
 
-// purgeAged deletes the content whose retention ran out.
+// purgeAged deletes the content whose retention ran out. Requests that look
+// that old but contradict their record keep it and are reported.
 func (s *Store) purgeAged(ctx context.Context) (int64, error) {
 	const aged = requestHasContentSQL + ` AND COALESCE(ended_at, deadline) <= $1`
 	projects, err := s.requestProjects(ctx, aged, s.now().Add(-RequestContentRetention))
 	if err != nil {
 		return 0, err
 	}
-	return s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) (int64, error) {
+	var contradicting int64
+	total, err := s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) (int64, error) {
 		tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+`
-			WHERE `+aged+` AND project_id = $2`, now.Add(-RequestContentRetention), p.ID)
+			WHERE `+aged+` AND project_id = $2 AND `+requestClocksAgreeSQL, now.Add(-RequestContentRetention), p.ID)
 		if err != nil {
 			return 0, fmt.Errorf("collab: purge aged requests: %w", err)
 		}
+		var left int64
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM collab_requests WHERE `+aged+` AND project_id = $2`,
+			now.Add(-RequestContentRetention), p.ID).Scan(&left); err != nil {
+			return 0, fmt.Errorf("collab: count aged requests: %w", err)
+		}
+		contradicting += left
 		return tag.RowsAffected(), nil
 	})
+	if contradicting != 0 {
+		err = errors.Join(err, fmt.Errorf("collab: purge: %d requests contradict their record and keep their content: %w",
+			contradicting, ErrDigestMismatch))
+	}
+	return total, err
 }
 
 // purgeArchived deletes the content of every request in an archived project.
@@ -101,6 +126,9 @@ func (s *Store) purgeArchived(ctx context.Context) (int64, error) {
 	return s.purgeEach(ctx, projects, func(ctx context.Context, tx pgx.Tx, p *Project, _ time.Time) (int64, error) {
 		if p.ArchivedAt == nil {
 			return 0, nil
+		}
+		if err := archiveRecorded(ctx, tx, p.ID); err != nil {
+			return 0, err
 		}
 		tag, err := tx.Exec(ctx, `UPDATE collab_requests SET `+deleteRequestContentSQL+`
 			WHERE `+requestHasContentSQL+` AND project_id = $1`, p.ID)

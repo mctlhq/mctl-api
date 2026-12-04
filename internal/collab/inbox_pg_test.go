@@ -317,6 +317,15 @@ func (e *inboxEnv) seedReply(id, state string) {
 		ended_at = $8 WHERE id = $1`, id, state, view.ClaimFence, in.Outcome, in.Text, string(cites), digest, ended)
 }
 
+// age moves the whole record of a request in time, so that it ended at end, or
+// has its deadline there, and its times still agree with each other.
+func (e *inboxEnv) age(id string, end time.Time) {
+	e.t.Helper()
+	const d = `($2::timestamptz - COALESCE(ended_at, deadline))`
+	e.exec(`UPDATE collab_requests SET created_at = created_at + `+d+`, deadline = deadline + `+d+`,
+		ended_at = ended_at + `+d+`, reply_approved_at = reply_approved_at + `+d+` WHERE id = $1`, id, end)
+}
+
 func (e *inboxEnv) row(id string) requestRow {
 	e.t.Helper()
 	r, err := scanRequest(e.s.pool.QueryRow(context.Background(), `SELECT `+requestCols+` FROM collab_requests WHERE id = $1`, id))

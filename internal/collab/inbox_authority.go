@@ -68,6 +68,11 @@ func (s *Store) requestAuthority(ctx context.Context, tx pgx.Tx, p *Project, r *
 	if p.AuthorityRevision != r.revision {
 		return AccessEvidence{}, true, nil
 	}
+	// Archiving raises the revision, and no request is admitted afterwards: an
+	// archived project at the recorded revision was never archived.
+	if p.ArchivedAt != nil {
+		return AccessEvidence{}, false, fmt.Errorf("collab: project is archived at the revision of an open request: %w", ErrDigestMismatch)
+	}
 	var allowed Decision
 	var expires time.Time
 	for _, need := range []struct{ operation, grantID string }{

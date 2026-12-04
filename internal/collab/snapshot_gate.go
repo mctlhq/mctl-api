@@ -51,6 +51,45 @@ func publishedRef(r *snapshotRow) (SnapshotRef, error) {
 	return SnapshotRef{SnapshotID: r.ID, Version: *r.Version, ManifestDigest: r.ManifestDigest}, nil
 }
 
+// confirmEnd holds a definitive answer about ref to the pinned row itself,
+// because that answer deletes the content of requests. The row is a tombstone
+// that is never removed, so it must exist in the project, be consistent
+// (checkRecord) and carry the pinned version and digest. A publication that is
+// still stored as one with its documents must also match the manifest, which
+// covers its retention; an ended one must hold no document. Anything else is
+// ErrDigestMismatch, or the failure of the read. A nil error leaves the answer
+// as it was.
+func confirmEnd(ctx context.Context, tx pgx.Tx, projectID string, ref SnapshotRef, answer error) error {
+	if !errors.Is(answer, ErrSnapshotNotFound) && !errors.Is(answer, ErrSnapshotSuperseded) {
+		return answer
+	}
+	r, err := getSnapshot(ctx, tx, projectID, ref.SnapshotID)
+	if errors.Is(err, ErrNotFound) {
+		return ErrDigestMismatch
+	}
+	if err != nil {
+		return err
+	}
+	if err := r.checkRecord(); err != nil {
+		return err
+	}
+	if r.Version == nil || *r.Version != ref.Version || r.ManifestDigest != ref.ManifestDigest {
+		return ErrDigestMismatch
+	}
+	sources, err := readSources(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	if r.EndedAt != nil {
+		if len(sources) != 0 {
+			return ErrDigestMismatch
+		}
+	} else if err := r.verifySources(sources); err != nil {
+		return err
+	}
+	return answer
+}
+
 // pinned refuses a current publication that is not the one ref pins. Another id
 // is a newer publication and definitive. The pinned id with another version or
 // manifest digest is a row that does not match what was pinned, which is a
@@ -103,10 +142,10 @@ func (publishedGate) ResolveForReader(ctx context.Context, tx pgx.Tx, p Project,
 // CheckForReader holds ref to the current publication of reader at now.
 func (publishedGate) CheckForReader(ctx context.Context, tx pgx.Tx, p Project, reader string, ref SnapshotRef, now time.Time) error {
 	r, err := currentVerified(ctx, tx, &p, reader, now)
-	if err != nil {
-		return err
+	if err == nil {
+		err = pinned(&r, ref)
 	}
-	return pinned(&r, ref)
+	return confirmEnd(ctx, tx, p.ID, ref, err)
 }
 
 // VerifyCitations holds every citation to a stored document of the pinned
@@ -121,17 +160,19 @@ func (publishedGate) CheckForReader(ctx context.Context, tx pgx.Tx, p Project, r
 func (publishedGate) VerifyCitations(ctx context.Context, tx pgx.Tx, p Project, ref SnapshotRef, cites []Citation, now time.Time) ([]Source, error) {
 	r, err := currentSnapshot(ctx, tx, p.ID, now)
 	if err != nil {
-		return nil, err
+		return nil, confirmEnd(ctx, tx, p.ID, ref, err)
 	}
-	if err := pinned(&r, ref); err != nil {
-		return nil, err
-	}
+	// The current publication is read and verified before it is taken to
+	// supersede the pinned one.
 	docs, err := readDocuments(ctx, tx, r.ID)
 	if err != nil {
 		return nil, err
 	}
 	if err := r.verify(docs); err != nil {
 		return nil, err
+	}
+	if err := pinned(&r, ref); err != nil {
+		return nil, confirmEnd(ctx, tx, p.ID, ref, err)
 	}
 	out := make([]Source, 0, len(cites))
 	for _, c := range cites {

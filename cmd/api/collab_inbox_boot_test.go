@@ -119,7 +119,10 @@ func (s *wiredSchema) pendingRequest(t *testing.T, then time.Time) seededRequest
 	must(err)
 	r, err := st.Ask(ctx, collab.AskInput{ProjectID: p.ID, Sender: member, Question: "which database?", IdempotencyKey: "ask-" + member})
 	must(err)
-	s.exec(t, `UPDATE `+s.name+`.collab_snapshots SET retain_until = now() + interval '1 day' WHERE id = '`+snap.ID+`'`)
+	// The whole record moves, so that its times still agree with each other.
+	const d = `(date_trunc('second', now()) + interval '1 day' - retain_until)`
+	s.exec(t, `UPDATE `+s.name+`.collab_snapshots SET created_at = created_at + `+d+`, stage_expires_at = stage_expires_at + `+d+`,
+		published_at = published_at + `+d+`, retain_until = retain_until + `+d+` WHERE id = '`+snap.ID+`'`)
 	out := seededRequest{id: r.ID, projectID: p.ID, snapshotID: snap.ID, askGrantID: askGrant}
 	if got := s.question(t, out.id); got != "pending with a question" {
 		t.Fatalf("seeded request is %s", got)

@@ -113,7 +113,8 @@ func TestPGSnapshotGateReaders(t *testing.T) {
 	staged := e.stage(p, reader)
 	none := SnapshotRef{SnapshotID: staged.ID, Version: 1, ManifestDigest: staged.ManifestDigest}
 	_, _, got := e.call(p, reader, "", none, e.clock())
-	wantGate(t, "a stage only", got, ErrSnapshotNotFound, ErrSnapshotNotFound, ErrSnapshotNotFound)
+	// No request can pin a stage: a reference to one contradicts the row.
+	wantGate(t, "a stage only", got, ErrSnapshotNotFound, ErrDigestMismatch, ErrDigestMismatch)
 
 	first := e.publish(staged)
 	ref := first.Ref()
@@ -182,7 +183,7 @@ func TestPGSnapshotGateJudgesTheGivenTime(t *testing.T) {
 
 	// The retention is over by the clock of the database; a time inside it is
 	// still inside it.
-	e.exec(`UPDATE collab_snapshots SET retain_until = now() - interval '1 hour' WHERE id = $1`, snap.ID)
+	e.retainUntil(snap.ID, time.Now().Add(-time.Hour).UTC().Truncate(time.Microsecond))
 	_, _, got = e.call(p, reader, snap.ID, snap.Ref(), time.Now().Add(-2*time.Hour), gateCitation(p, 0, 0))
 	wantGate(t, "inside by the given time", got, nil, nil, nil)
 	_, _, got = e.call(p, reader, snap.ID, snap.Ref(), time.Now().Add(-time.Minute))
@@ -283,9 +284,10 @@ func TestPGSnapshotGateVerifiesCitations(t *testing.T) {
 			}
 		}
 	}
-	// The reference of another project's publication pins nothing here.
+	// A pin is a publication of the project, and its row stays: one that is not
+	// there is not a publication that ended.
 	_, _, got = e.call(p, reader, "", otherSnap.Ref(), e.clock(), a)
-	wantGate(t, "a foreign reference", got, nil, ErrSnapshotSuperseded, ErrSnapshotSuperseded)
+	wantGate(t, "a foreign reference", got, nil, ErrDigestMismatch, ErrDigestMismatch)
 }
 
 // On a store that has no snapshot tables nothing can be observed.
@@ -436,7 +438,7 @@ func TestPGRetentionEndingInsideTheAdmissionWindow(t *testing.T) {
 	ctx := context.Background()
 	p, sender, snap := e.shared()
 	claimed := e.in.claim(e.in.ask(p, sender))
-	e.exec(`UPDATE collab_snapshots SET retain_until = $2 WHERE id = $1`, snap.ID, e.clock().Add(admissionWindow/2))
+	e.retainUntil(snap.ID, e.clock().Add(admissionWindow/2))
 	before := e.in.dump()
 	_, err := e.s.Ask(ctx, askInput(p, sender))
 	wantErr(t, err, ErrBusy)

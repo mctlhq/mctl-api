@@ -155,6 +155,9 @@ func (s *Store) StageSnapshot(ctx context.Context, in StageInput) (Snapshot, err
 			if prev.RequestDigest != request {
 				return ErrIdempotencyConflict
 			}
+			if err := prev.checkRecord(); err != nil {
+				return err
+			}
 			out = prev.ownerSnapshot(p, nil, now)
 			out.Replayed = true
 			if !releasable(out.EffectiveState) {
@@ -349,6 +352,9 @@ func (s *Store) GetSnapshotPreviewFor(ctx context.Context, snapshotID, signer st
 		if row, err = getSnapshot(ctx, tx, p.ID, snapshotID); err != nil {
 			return err
 		}
+		if err := row.checkRecord(); err != nil {
+			return err
+		}
 		live = p.ArchivedAt == nil && releasable(row.effectiveState(now))
 		if live {
 			if docs, err = readDocuments(ctx, tx, row.ID); err != nil {
@@ -479,6 +485,9 @@ func (s *Store) PublishSnapshot(ctx context.Context, snapshotID, signer, expecte
 		if err != nil {
 			return err
 		}
+		if err := row.checkRecord(); err != nil {
+			return err
+		}
 		state := row.effectiveState(now)
 		switch {
 		case state == SnapshotStateStaged, state == SnapshotStatePublished:
@@ -535,7 +544,11 @@ func (s *Store) publishStage(ctx context.Context, tx pgx.Tx, p *Project, row *sn
 		return err
 	}
 	for _, m := range row.Audience {
-		if invitation, ok := invitations[m.PrincipalID]; !ok || invitation != m.InvitationID {
+		member, err := audienceMember(ctx, tx, p.ID, row.ID, m, invitations[m.PrincipalID])
+		if err != nil {
+			return err
+		}
+		if !member {
 			return ErrNotMember
 		}
 	}

@@ -52,6 +52,9 @@ func currentSnapshot(ctx context.Context, tx pgx.Tx, projectID string, now time.
 	if err != nil {
 		return snapshotRow{}, fmt.Errorf("collab: current snapshot: %w", err)
 	}
+	if err := r.checkRecord(); err != nil {
+		return snapshotRow{}, err
+	}
 	if r.effectiveState(now) != SnapshotStatePublished {
 		return snapshotRow{}, ErrSnapshotNotFound
 	}
@@ -84,7 +87,11 @@ func currentForReader(ctx context.Context, tx pgx.Tx, p *Project, reader string,
 	if err != nil {
 		return snapshotRow{}, err
 	}
-	if invitation, ok := invitations[reader]; !ok || invitation != r.Audience[i].InvitationID {
+	member, err := audienceMember(ctx, tx, p.ID, r.ID, r.Audience[i], invitations[reader])
+	if err != nil {
+		return snapshotRow{}, err
+	}
+	if !member {
 		return snapshotRow{}, notForReader(ctx, tx, &r)
 	}
 	if err := r.verifyVersion(); err != nil {
@@ -97,7 +104,8 @@ func currentForReader(ctx context.Context, tx pgx.Tx, p *Project, reader string,
 // answer is an observation only if the audience is the published one, so the
 // manifest, which covers its principals, is recomputed first: rows that do not
 // match it are a failed read, never an absence a caller may act on. The
-// membership an entry names is not in the manifest.
+// membership an entry names is not in the manifest: audienceMember holds it to
+// the history of the project.
 func notForReader(ctx context.Context, tx pgx.Tx, r *snapshotRow) error {
 	sources, err := readSources(ctx, tx, r.ID)
 	if err != nil {
@@ -210,6 +218,9 @@ func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, w
 			return err
 		}
 		for i := range rows {
+			if err := rows[i].checkRecord(); err != nil {
+				return err
+			}
 			record, err := readMetadata(ctx, tx, p, &rows[i], caller, now)
 			if err != nil {
 				return err
@@ -255,8 +266,8 @@ func (s *Store) releaseMetadata(ctx context.Context, projectID, caller string, w
 // "staged" until an unshare, are left in the database: their number has no bound
 // and the project lock is held.
 func liveStages(ctx context.Context, tx pgx.Tx, projectID string, now time.Time) ([]snapshotRow, error) {
-	rows, err := tx.Query(ctx, `SELECT `+snapshotCols+` FROM collab_snapshots
-		WHERE project_id = $1 AND state = 'staged' AND ended_at IS NULL AND stage_expires_at > $2
+	rows, err := tx.Query(ctx, `SELECT `+snapshotCols+` FROM collab_snapshots s
+		WHERE project_id = $1 AND state = 'staged' AND ((ended_at IS NULL AND stage_expires_at > $2) OR `+recordContradictsSQL+`)
 		ORDER BY created_at, id`, projectID, now)
 	if err != nil {
 		return nil, fmt.Errorf("collab: live stages: %w", err)
@@ -390,8 +401,10 @@ const audienceUnreadableSQL = `CASE WHEN jsonb_typeof(s.audience) <> 'array' THE
 // the caller owns or is a member of, and leaves out what its one read shows to
 // be unreadable: an ended or expired publication, an archived project and, for
 // anyone but the owner, a project without their live query grant or an audience
-// entry whose membership is gone. A membership without an invitation and an
-// audience that cannot be read cannot be judged here, so their fence gets them.
+// entry whose membership is gone. A membership without an invitation, an
+// audience that cannot be read and a row whose times contradict each other
+// cannot be judged here, so their fence gets them. An entry whose stored
+// membership was altered is left out here; the list releases nothing by that.
 //
 // It is one statement, so that a publication replaced while a list runs cannot
 // fall between two pages of it. It holds a global slot only for its own
@@ -402,7 +415,8 @@ func (s *Store) snapshotCandidates(ctx context.Context, caller string) ([]string
 	err := s.boundedLookup(ctx, &wait, func(ctx context.Context) error {
 		rows, err := s.pool.Query(ctx, `SELECT s.project_id FROM collab_snapshots s
 			JOIN collab_projects p ON p.id = s.project_id
-			WHERE s.state = 'published' AND s.ended_at IS NULL AND s.retain_until > $2 AND p.archived_at IS NULL
+			WHERE s.state = 'published' AND ((s.ended_at IS NULL AND s.retain_until > $2) OR `+recordContradictsSQL+`)
+			AND p.archived_at IS NULL
 			AND s.project_id IN (SELECT id FROM collab_projects WHERE owner_principal = $1 AND archived_at IS NULL
 				UNION ALL SELECT project_id FROM collab_memberships WHERE principal_id = $1 AND state = 'active')
 			AND (p.owner_principal = $1 OR (
@@ -443,7 +457,8 @@ func (c contentRead) ref() SnapshotRef {
 
 // releaseContent reads the current snapshot of a project with its documents.
 // pin, if not empty, must name it: any other id is ErrSnapshotSuperseded, but
-// only for a caller who may read the current one. The digests are recomputed
+// only for a caller who may read the current one, and only once that one has
+// been verified. The digests are recomputed
 // after the commit, and nothing is returned unless both succeed.
 func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin string) (contentRead, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.timeout)
@@ -462,9 +477,6 @@ func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin strin
 		if out.row, err = currentFor(ctx, tx, p, caller, now); err != nil {
 			return err
 		}
-		if pin != "" && pin != out.row.ID {
-			return ErrSnapshotSuperseded
-		}
 		out.docs, err = readDocuments(ctx, tx, out.row.ID)
 		return err
 	})
@@ -481,6 +493,10 @@ func (s *Store) releaseContent(ctx context.Context, projectID, caller, pin strin
 	}
 	if err := out.row.verify(out.docs); err != nil {
 		return contentRead{}, err
+	}
+	// Only a publication that was read and verified supersedes another.
+	if pin != "" && pin != out.row.ID {
+		return contentRead{}, ErrSnapshotSuperseded
 	}
 	return out, nil
 }

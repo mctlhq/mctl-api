@@ -139,11 +139,14 @@ func TestPGSnapshotListDropsWhatEndedWhileItRan(t *testing.T) {
 	e.grantEnds(newer, m, time.Hour)
 	onlyOld("grant", m)
 	e.grantEnds(newer, m, MaxGrantTTL)
-	e.exec(`UPDATE collab_snapshots SET retain_until = $2 WHERE id = $1`, newSnap.ID, e.clock().Add(time.Hour))
+	e.retainUntil(newSnap.ID, e.clock().Add(time.Hour))
 	onlyOld("retention", m)
 	onlyOld("retention, owner", e.owner)
 	// Nothing left is the empty list.
-	e.exec(`UPDATE collab_snapshots SET retain_until = $2 WHERE project_id = $1`, older.ID, e.clock().Add(time.Hour))
+	for _, id := range strings.Fields(e.scalar(`SELECT string_agg(id, ' ') FROM collab_snapshots
+		WHERE project_id = $1 AND state = 'published'`, older.ID)) {
+		e.retainUntil(id, e.clock().Add(time.Hour))
+	}
 	if got, err := list(m); err != nil || gotAnything(got) {
 		t.Fatalf("nothing left: %+v %v", got, err)
 	}
@@ -198,7 +201,7 @@ func TestPGSnapshotListTruncatedByWhatStillStands(t *testing.T) {
 		t.Fatalf("with one more: %d %v", len(got.Items), got.Truncated)
 	}
 	// Without it the list is full and complete.
-	e.exec(`UPDATE collab_snapshots SET ended_at = $2 WHERE id = $1`, published[0].ID, e.clock())
+	e.exec(`UPDATE collab_snapshots SET ended_at = retain_until WHERE id = $1`, published[0].ID)
 	got = list()
 	if len(got.Items) != MaxSharedSnapshotsListed || got.Truncated {
 		t.Fatalf("without one more: %d %v", len(got.Items), got.Truncated)
@@ -718,8 +721,10 @@ func TestPGSnapshotPreviewVerifiesTheReplacedPublication(t *testing.T) {
 	if got, err := preview(); err == nil || errors.Is(err, ErrDigestMismatch) || gotAnything(got) {
 		t.Fatalf("unreadable sources: %+v %v", got, err)
 	}
-	// Emptied by the purge, there is nothing left to match.
-	e.exec(`UPDATE collab_snapshots SET retain_until = $2 WHERE id = $1`, current.ID, e.clock())
+	// Emptied by the purge, there is nothing left to match. The purge deletes
+	// by retention only what it can read.
+	e.exec(`UPDATE collab_snapshot_documents SET revision = '' WHERE snapshot_id = $1`, current.ID)
+	e.retainUntil(current.ID, e.clock())
 	if _, err := e.s.PurgeSnapshotContent(ctx); err != nil {
 		t.Fatal(err)
 	}

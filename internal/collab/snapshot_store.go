@@ -120,6 +120,54 @@ func (r snapshotRow) principals() []string {
 	return out
 }
 
+// checkRecord holds a row to what the statements that write it make true of
+// each other. The manifest covers none of the times, and deciding on a time or a
+// state the row cannot have would delete or release on damage, so a row that
+// contradicts itself is a failed read, ErrDigestMismatch:
+//
+//   - a stage expires SnapshotStageTTL after it was created;
+//   - a publication happened before its stage expired and is retained for
+//     retain_days from then;
+//   - a live row the purge emptied was ended no earlier than its expiry;
+//   - a row in a terminal state was ended.
+//
+// Both ends of each comparison were written from one clock reading, or are
+// compared as the writer compared them, so the clocks of replicas do not enter.
+// retain_days is in the manifest; a deletion by retention verifies that too.
+func (r snapshotRow) checkRecord() error {
+	if !r.StageExpiresAt.Equal(r.CreatedAt.Add(SnapshotStageTTL)) {
+		return ErrDigestMismatch
+	}
+	if r.PublishedAt != nil && (r.RetainUntil == nil || !r.PublishedAt.Before(r.StageExpiresAt) ||
+		!r.RetainUntil.Equal(r.PublishedAt.Add(time.Duration(r.RetainDays)*24*time.Hour))) {
+		return ErrDigestMismatch
+	}
+	switch r.State {
+	case SnapshotStateStaged:
+		if r.EndedAt != nil && r.EndedAt.Before(r.StageExpiresAt) {
+			return ErrDigestMismatch
+		}
+	case SnapshotStatePublished:
+		if r.RetainUntil == nil || (r.EndedAt != nil && r.EndedAt.Before(*r.RetainUntil)) {
+			return ErrDigestMismatch
+		}
+	default:
+		if r.EndedAt == nil {
+			return ErrDigestMismatch
+		}
+	}
+	return nil
+}
+
+// recordContradictsSQL holds for a live row of collab_snapshots s whose times
+// checkRecord refuses and that a filter on those times could leave out. Reads
+// that select by time take such rows along, so that they are refused rather
+// than missing from an answer. The intervals are in hours, which no time zone
+// stretches.
+const recordContradictsSQL = `(s.stage_expires_at <> s.created_at + interval '24 hours'
+	OR s.retain_until <> s.published_at + make_interval(hours => s.retain_days * 24)
+	OR s.ended_at < COALESCE(s.retain_until, s.stage_expires_at))`
+
 // releasable reports whether a snapshot in the effective state may show its
 // sources. An ended or expired one is shown as metadata only, whether or not
 // its documents are already deleted.
@@ -225,6 +273,9 @@ func (r snapshotRow) verifyVersion() error {
 // the manifest digest recomputed from the document metadata. A release of
 // metadata alone needs no more.
 func (r snapshotRow) verifySources(sources []Source) error {
+	if err := r.checkRecord(); err != nil {
+		return err
+	}
 	if err := r.verifyVersion(); err != nil {
 		return err
 	}
@@ -376,6 +427,50 @@ func (s *Store) requireRelation(ctx context.Context, wait *time.Duration, projec
 		}
 		return nil
 	})
+}
+
+// invitationHistory is what the events of a project say of the membership of
+// principal: the invitation it was held under when the snapshot was staged, and
+// the one accepted last. The events are written under the project lock in the
+// transaction of the change they record, and numbered in that order, so no
+// clock enters. A snapshot or a membership they do not account for is
+// ErrDigestMismatch.
+func invitationHistory(ctx context.Context, tx pgx.Tx, projectID, snapshotID, principal string) (atStage, latest string, err error) {
+	var before, last *string
+	const accepted = `SELECT a.detail->>'invitation_id' FROM collab_events a
+		WHERE a.project_id = st.project_id AND a.kind = 'invitation_accepted' AND a.recipient_principal = $3`
+	err = tx.QueryRow(ctx, `SELECT (`+accepted+` AND a.seq < st.seq ORDER BY a.seq DESC LIMIT 1),
+			(`+accepted+` ORDER BY a.seq DESC LIMIT 1)
+		FROM collab_events st WHERE st.project_id = $1 AND st.kind = 'snapshot_staged' AND st.detail->>'snapshot_id' = $2
+		ORDER BY st.seq LIMIT 1`, projectID, snapshotID, principal).Scan(&before, &last)
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return "", "", ErrDigestMismatch
+	case err != nil:
+		return "", "", fmt.Errorf("collab: membership history: %w", err)
+	case before == nil || last == nil:
+		return "", "", ErrDigestMismatch
+	}
+	return *before, *last, nil
+}
+
+// audienceMember judges the audience entry m of a snapshot against the
+// membership of its principal: current is the invitation of the active
+// membership, "" without one. The manifest does not cover the invitation an
+// entry names, so it is held to the history of the project: it must be the one
+// in force when the snapshot was staged, and an active membership the one
+// accepted last. member says that the principal is still the member the entry
+// names; false with a nil error is an observed departure or rejoin, anything
+// the history does not bear out is ErrDigestMismatch.
+func audienceMember(ctx context.Context, tx pgx.Tx, projectID, snapshotID string, m snapshotMember, current string) (member bool, err error) {
+	atStage, latest, err := invitationHistory(ctx, tx, projectID, snapshotID, m.PrincipalID)
+	switch {
+	case err != nil:
+		return false, err
+	case m.InvitationID != atStage, current != "" && current != latest:
+		return false, ErrDigestMismatch
+	}
+	return current == m.InvitationID, nil
 }
 
 // activeInvitations maps each of principals that is an active member of the

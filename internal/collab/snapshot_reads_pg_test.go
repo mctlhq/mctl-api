@@ -302,7 +302,8 @@ func TestPGSnapshotReadOwnerPath(t *testing.T) {
 	stale := e.stage(p, m)
 	e.advance(SnapshotStageTTL) // expired, not purged
 	purged := e.stage(p, m)
-	e.exec(`UPDATE collab_snapshots SET ended_at = $2 WHERE id = $1`, purged.ID, e.clock())
+	// What a replica with a faster clock writes: ended at the expiry it saw.
+	e.exec(`UPDATE collab_snapshots SET ended_at = stage_expires_at WHERE id = $1`, purged.ID)
 	e.exec(`DELETE FROM collab_snapshot_documents WHERE snapshot_id = $1`, purged.ID)
 	dropped := e.stage(p, m)
 	if _, err := e.s.DiscardSnapshot(ctx, dropped.ID, e.owner); err != nil {

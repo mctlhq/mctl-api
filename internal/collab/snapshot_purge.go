@@ -46,6 +46,11 @@ func duePredicate(archived string) string {
 // returns how many snapshots lost their content. An expired row keeps its
 // stored state; one of an archived project becomes unshared or discarded.
 //
+// Nothing is deleted by time on a row that contradicts itself (checkRecord), nor
+// by retention on a publication that no longer matches its manifest, which
+// covers retain_days: such a row keeps its documents and is reported. A project
+// is archived only if its history says so.
+//
 // It runs whatever features the store was built with. If the snapshot tables
 // were never created there is nothing to do. Any read or write that fails is
 // returned: a project that could not be purged does not stop the others, and
@@ -101,72 +106,164 @@ func (s *Store) purgeCandidates(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// purgeProject ends everything due in a project, a batch at a time. A batch
-// that runs out of the call budget is tried again at a tenth of its size, down
-// to one snapshot, so that a slow database still lets the backlog shrink. The
-// count covers the batches known to be committed, also when a later one fails.
-// A batch that ran out of time at its commit may have committed all the same,
-// so the retries go on but the call reports that its count may be short.
+// purgeProject ends everything due in a project, a batch at a time, in the order
+// of the ids. A batch that runs out of the call budget is tried again at a tenth
+// of its size, down to one snapshot, so that a slow database still lets the
+// backlog shrink. The count covers the batches known to be committed, also when
+// a later one fails. A batch that ran out of time at its commit may have
+// committed all the same, so the retries go on but the call reports that its
+// count may be short. Rows left alone because they contradict their record are
+// reported, and the batches after them still run.
 func (s *Store) purgeProject(ctx context.Context, projectID string) (int64, error) {
 	var total int64
-	var unconfirmed error
-	limit := purgeBatch
+	var failed error
+	limit, after := purgeBatch, ""
 	for {
-		n, committing, err := s.purgeProjectBatch(ctx, projectID, limit)
-		total += n
+		b, err := s.purgeProjectBatch(ctx, projectID, after, limit)
+		total += b.ended
 		switch {
-		case err == nil && n < int64(limit):
-			return total, unconfirmed
-		// An ended row is no longer due, so every full batch makes progress.
 		case err == nil:
+			failed = errors.Join(failed, b.contradicting)
+			if b.read < limit {
+				return total, failed
+			}
+			after = b.last
 		case limit > 1 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil:
-			if committing {
-				unconfirmed = errors.Join(unconfirmed, fmt.Errorf("collab: purge: a batch may have committed uncounted: %w", err))
+			if b.committing {
+				failed = errors.Join(failed, fmt.Errorf("collab: purge: a batch may have committed uncounted: %w", err))
 			}
 			limit = max(1, limit/10)
 		default:
-			return total, errors.Join(unconfirmed, err)
+			return total, errors.Join(failed, err)
 		}
 	}
 }
 
-// purgeProjectBatch ends up to limit due snapshots of a project in one fence.
-// committing reports that all statements succeeded, so that an error is one of
-// the commit, whose outcome may be unknown.
-func (s *Store) purgeProjectBatch(ctx context.Context, projectID string, limit int) (n int64, committing bool, err error) {
+// purgedBatch is what one fence of the purge did.
+type purgedBatch struct {
+	ended int64
+	// read is how many due rows the fence read, and last the id of the last.
+	read int
+	last string
+	// contradicting reports the rows it left alone.
+	contradicting error
+	// committing says that all statements succeeded, so that an error is one of
+	// the commit, whose outcome may be unknown.
+	committing bool
+}
+
+// dueRow reads the due rows of the project after id after.
+func dueRows(ctx context.Context, tx pgx.Tx, p *Project, now time.Time, after string, limit int) ([]snapshotRow, error) {
+	// Not scanSnapshot: an audience that cannot be read must not keep a stage
+	// or the content of an archived project past its end.
+	rows, err := tx.Query(ctx, `SELECT s.id, s.state, s.retain_days, s.created_at, s.stage_expires_at, s.published_at, s.retain_until
+		FROM collab_snapshots s WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 AND s.id > $4 ORDER BY s.id LIMIT $5`,
+		now, p.ID, p.ArchivedAt != nil, after, limit)
+	if err != nil {
+		return nil, fmt.Errorf("collab: due snapshots: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (snapshotRow, error) {
+		r := snapshotRow{ProjectID: p.ID}
+		err := row.Scan(&r.ID, &r.State, &r.RetainDays, &r.CreatedAt, &r.StageExpiresAt, &r.PublishedAt, &r.RetainUntil)
+		return r, err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("collab: due snapshots: %w", err)
+	}
+	return out, nil
+}
+
+// checkExpiry holds a row that is due by time to its record and, for a
+// publication, to the manifest, which covers retain_days. A read that fails is
+// returned as it is; ErrDigestMismatch says the row must be left alone.
+func checkExpiry(ctx context.Context, tx pgx.Tx, r *snapshotRow) error {
+	if err := r.checkRecord(); err != nil {
+		return err
+	}
+	if r.State != SnapshotStatePublished {
+		return nil
+	}
+	full, err := getSnapshot(ctx, tx, r.ProjectID, r.ID)
+	if errors.Is(err, errStoredAudience) {
+		return ErrDigestMismatch
+	}
+	if err != nil {
+		return err
+	}
+	sources, err := readSources(ctx, tx, r.ID)
+	if err != nil {
+		return err
+	}
+	return full.verifySources(sources)
+}
+
+// archiveRecorded confirms from the history of the locked project that it was
+// archived, before its content is deleted for that. An archived_at nothing
+// accounts for is ErrDigestMismatch.
+func archiveRecorded(ctx context.Context, tx pgx.Tx, projectID string) error {
+	var recorded bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM collab_events WHERE project_id = $1 AND kind = 'project_archived')`,
+		projectID).Scan(&recorded); err != nil {
+		return fmt.Errorf("collab: archive history: %w", err)
+	}
+	if !recorded {
+		return fmt.Errorf("collab: project %s is stored as archived without having been archived: %w", projectID, ErrDigestMismatch)
+	}
+	return nil
+}
+
+// purgeProjectBatch ends up to limit due snapshots of a project, those after the
+// id after, in one fence.
+func (s *Store) purgeProjectBatch(ctx context.Context, projectID, after string, limit int) (b purgedBatch, err error) {
 	err = s.withFence(ctx, projectID, fenceBounded, func(ctx context.Context, tx pgx.Tx, p *Project, now time.Time) error {
-		n, committing = 0, false
+		b = purgedBatch{}
 		archived := p.ArchivedAt != nil
-		refs, err := collectStateRefs(tx.Query(ctx, `SELECT s.id, s.state FROM collab_snapshots s
-			WHERE `+duePredicate(`$3`)+` AND s.project_id = $2 ORDER BY s.id LIMIT $4`, now, p.ID, archived, limit))
+		due, err := dueRows(ctx, tx, p, now, after, limit)
 		if err != nil {
 			return err
 		}
-		ends := make([]snapshotEnd, len(refs))
-		events := make([]snapshotEvent, len(refs))
-		for i, ref := range refs {
-			state := ref.State
+		if archived && len(due) != 0 {
+			if err := archiveRecorded(ctx, tx, p.ID); err != nil {
+				return err
+			}
+		}
+		var ends []snapshotEnd
+		var events []snapshotEvent
+		for i := range due {
+			r := &due[i]
+			b.read, b.last = b.read+1, r.ID
+			state := r.State
 			switch {
-			case archived && ref.State == SnapshotStatePublished:
+			case archived && r.State == SnapshotStatePublished:
 				state = SnapshotStateUnshared
 			case archived:
 				state = SnapshotStateDiscarded
+			default:
+				err := checkExpiry(ctx, tx, r)
+				if errors.Is(err, ErrDigestMismatch) {
+					b.contradicting = errors.Join(b.contradicting,
+						fmt.Errorf("collab: purge: snapshot %s contradicts its record and keeps its content: %w", r.ID, err))
+					continue
+				}
+				if err != nil {
+					return err
+				}
 			}
-			ends[i] = snapshotEnd{ref.ID, ref.State, state}
-			events[i] = snapshotEvent{eventSnapshotPurged, map[string]any{"snapshot_id": ref.ID, "state": state, "archived": archived}}
+			ends = append(ends, snapshotEnd{r.ID, r.State, state})
+			events = append(events, snapshotEvent{eventSnapshotPurged, map[string]any{"snapshot_id": r.ID, "state": state, "archived": archived}})
 		}
 		if err := s.endSnapshots(ctx, tx, p, ends, now); err != nil {
 			return err
 		}
-		n = int64(len(refs))
+		b.ended = int64(len(ends))
 		if err := s.appendSnapshotEvents(ctx, tx, p, purgeActor, events); err != nil {
 			return err
 		}
-		committing = true
+		b.committing = true
 		return nil
 	})
 	if err != nil {
-		return 0, committing, err
+		return purgedBatch{committing: b.committing}, err
 	}
-	return n, committing, nil
+	return b, nil
 }

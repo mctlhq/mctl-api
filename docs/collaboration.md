@@ -158,7 +158,9 @@ served.
 Whenever the collaboration store was built, whatever the other flags and
 readiness say, a purge runs at start and then hourly. It deletes the documents of
 expired stages, of publications past retention and of archived projects, so
-deletion follows the due time by up to one interval. A store that never had the
+deletion follows the due time by up to one interval, except for a row that
+contradicts its record (see "Stored rows that contradict their record"), which
+keeps its documents and fails the run. A store that never had the
 snapshot tables has nothing to purge. A failed run is logged
 (`collab snapshot purge failed`) and tried again at the next one. With
 `COLLAB_ENABLED` not `true` nothing is purged. Publishing a new version,
@@ -369,6 +371,16 @@ the inbox not mounted while Connect is ready, one log line says why
 whenever the store is built with the flag on, mounted or not; with the flag off a
 fresh database never gets it.
 
+The schema step of the inbox runs after, and apart from, that of Connect and the
+snapshots, within half of what is left of the start budget. If it fails, the
+store still starts: Connect and published snapshots are served, the inbox is not
+mounted, and two lines say so (`collab inbox schema failed` with the error, and
+`collab inbox not mounted`). It is tried again at the next start. The request
+purge then deletes by age and archive only. If a `collab_requests` table exists
+that cannot be read, that purge fails (`collab request purge failed`), and so
+does every end of a published snapshot (publishing over it, unsharing, its
+purge): ending it has to void the requests pinned to it.
+
 ### Tool contract
 
 | Tool | REST route (under `/api/v1/collab`) | Caller | Class |
@@ -464,6 +476,39 @@ and changes nothing. That includes a stored snapshot audience that no longer
 matches the manifest: it is not read as a sender who left it. Content already
 delivered cannot be recalled.
 
+### Stored rows that contradict their record
+
+The manifest does not cover the times and state of a snapshot or a request, nor
+the invitation an audience entry names. Before something is released, voided or
+deleted on them, they are held to the other stored facts. A contradiction is a
+failed read, `collab_digest_mismatch`: nothing is released, voided or deleted.
+
+| Stored | Must agree with |
+| --- | --- |
+| stage expiry | creation plus 24 hours |
+| publication time and retention end | published before the stage expired; end is publication plus `retain_days`, which the manifest covers |
+| end of a snapshot | a terminal state has one; a live row has none, or one not before its expiry |
+| pinned snapshot of a request, before it is taken as ended or superseded | the row exists with the pinned version and digest; ended, it holds no document; live, its manifest matches |
+| invitation of an audience entry, and of the membership | the `invitation_accepted` events of the project, in their order relative to `snapshot_staged` |
+| archived project, before content is deleted for it | a `project_archived` event; an open request still at the current authority revision cannot be in one |
+| a request due for deletion by age | deadline 5 minutes to 72 hours after creation; open and not ended, or completed and ended at its approval, before the deadline |
+
+The snapshot purge deletes by retention only a publication that also matches its
+manifest. A row it or the request purge leaves alone keeps its content past its
+retention and fails every run (`collab snapshot purge failed`,
+`collab request purge failed`, with the snapshot or a count of requests) until
+someone repairs it, or deletes the content by the manual procedure under
+"Rollback of published snapshots". Discarding, unsharing, refusing, cancelling
+and rejecting still work on such a row. Rejecting a draft on the reply page does
+not need the snapshot to be readable: it deletes the draft that was shown and no
+other.
+
+Not detected: a rewrite that keeps all of the above consistent; the state, expiry
+and operation of a grant, the state of a membership, the owner and authority
+revision of a project, and the sender, recipient, grants and revision recorded on
+a request, which are read as they are stored and can end a request as
+`authority_lost`; and a request whose times were moved within their bounds.
+
 ### Hops, quotas and limits
 
 | Rule | Bound |
@@ -494,8 +539,8 @@ a recipient-side agent are gates of a separate, later pilot.
 Question, draft and reply are deleted 30 days after a request ended, or after its
 deadline if it never did. Refusing and cancelling delete the question and draft
 at once. The hourly purge that runs whenever the collaboration store was built
-also deletes request content: by age always; for requests in archived projects
-always; and, where the inbox is mounted, for every request whose authority is
+also deletes request content: by age (except rows that contradict their record,
+above); for requests in archived projects; and, where the inbox is mounted, for every request whose authority is
 definitively gone. A failed run is logged (`collab request purge failed`) and
 tried again; a run that deleted something logs
 `collab request purge deleted content`.
@@ -521,7 +566,7 @@ Names are Go test names. Postgres-backed tests skip without `TEST_DATABASE_URL`.
 | claim and release races | `TestPGConcurrentClaimHasOneWinner`, `TestPGRevokeVersusClaim`, `TestPGRevokeVersusReply`, `TestPGSnapshotEndingVersusRequest` [internal/collab] |
 | stale snapshot or lease | `TestPGSnapshotEndedVoidsPinnedRequests`, `TestPGClaimAndStartLeases`, `TestPGRequestTransitionTable`, `TestPGInboxOverPublishedSnapshots` [internal/collab], `TestCollabE2EInbox` [cmd/api] |
 | replay and conflict | `TestPGAskStoresAndReplays`, `TestPGStageReplyReplayAndConflict` [internal/collab], `TestCollabReplyPageReplayAndBrowserBinding` [internal/api] |
-| ambiguous crash | `TestEffectiveState`, `TestPGRequestTransitionTable` [internal/collab] (a lapsed running lease is final `outcome_unknown`; a lost answer is recovered by the same key or by status) |
+| ambiguous crash | `TestCollabE2ELostClaimAnswerIsRetried` [cmd/api] (a committed claim whose answer is lost, retried through a fresh server instance: same request and fence, one claim event), `TestEffectiveState`, `TestPGRequestTransitionTable` [internal/collab] (a lapsed running lease is final `outcome_unknown`), `TestPGAskStoresAndReplays`, `TestPGStageReplyReplayAndConflict` [internal/collab] (a repeated key at the store) |
 | prohibited content or source | `TestPGAskProhibitedQuestionIsNotStored`, `TestPGStageReplyRefusals`, `TestPGApproveScreensAgain` [internal/collab] |
 | rate limit and recursive hops | `TestPGAskRateLimit`, `TestPGSenderQuotaAndVoidedRequests`, `TestPGProjectQuota`, `TestPGClaimQuota`, `TestPGHops`, `TestPGHopsEveryOrderOfACycle`, `TestPGHopsEveryOrderOfAFourRequestChain`, `TestPGConcurrentAsksCannotJointlyCompleteAChain` [internal/collab] |
 | revoke prevents new work and fences release of in-flight results; delivered content cannot be recalled | `TestCollabE2EInbox` [cmd/api], `TestPGRevokeVersusReply`, `TestPGReleaseRechecksTimeAfterCommit` [internal/collab], `TestCollabInboxToolDescriptions` [internal/mcp] (the tools say that delivered content cannot be recalled) |
