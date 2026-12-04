@@ -447,12 +447,22 @@ Ask, claim, start, reply staging, the reply preview, approval, status of an open
 or completed request and every inbox listing decide it again in a fence: the
 sender's ask and query grants (the recorded ones), the project's
 `authority_revision`, the pinned snapshot being current and shared with the
-sender, and the recipient still being the owner. A definitive failure stores
+sender, the recipient still being the stored project owner, and that owner still
+holding the owner role in the project's tenant. A definitive failure stores
 `authority_lost` and deletes question, draft and reply; it is never revived.
-Publishing a new version and unsharing do the same to every pinned request inside
-their own transaction, completed ones included. A read that fails, including a
-role that cannot be read or stored content that does not match its digest, fails
-the call and changes nothing. Content already delivered cannot be recalled.
+
+Editing tenant members is therefore destructive: once the recipient's owner role
+is observed as gone, every request pinned to their project is voided by the next
+call that decides it, delivered replies included (status, or the hourly purge of
+a mounted inbox; a listing voids the open ones), and giving the role back
+restores none of them.
+
+Publishing a new version and unsharing void every pinned request inside their own
+transaction, completed ones included. A read that fails, including a role that
+cannot be read or stored content that does not match its digest, fails the call
+and changes nothing. That includes a stored snapshot audience that no longer
+matches the manifest: it is not read as a sender who left it. Content already
+delivered cannot be recalled.
 
 ### Hops, quotas and limits
 
@@ -505,7 +515,7 @@ Names are Go test names. Postgres-backed tests skip without `TEST_DATABASE_URL`.
 | --- | --- |
 | two non-admin principals exchange a correlated question and reply | `TestCollabE2EInbox` [cmd/api], `TestPGReplyCorrelatedInBothDirections` [internal/collab] |
 | an unrelated third is denied before delivery; cross-project access denied; reverse direction tested separately | `TestCollabE2EInbox` [cmd/api], `TestCollabInboxThirdPartyIsUnknown` [internal/api], `TestPGAskAdmission`, `TestPGRequestStatusParties` [internal/collab] |
-| a withheld fact is absent; citations bound to the authorized snapshot | `TestCollabE2EInbox` [cmd/api], `TestPGSnapshotGateVerifiesCitations`, `TestPGSnapshotGateRecomputesTheManifest`, `TestPGStageReplyRefusals` [internal/collab] |
+| a withheld fact is absent; citations bound to the authorized snapshot | `TestCollabE2EInbox` [cmd/api], `TestPGSnapshotGateVerifiesCitations`, `TestPGSnapshotGateRecomputesTheManifest`, `TestPGDamagedAudienceDecidesNothing`, `TestPGStageReplyRefusals` [internal/collab] |
 | forged sender or recipient | `TestCollabInboxToolsSendNoForgedIdentity` [internal/mcp], `TestCollabInboxAsk`, `TestCollabInboxRefusesForeignAudiences` [internal/api], `TestPGRequestStatusParties` [internal/collab] |
 | revoked or expired grant, changed authority revision | `TestPGDefinitiveLossVoids`, `TestPGLostAuthorityIsNeverRevived`, `TestPGRevokeVersusReply` [internal/collab], `TestCollabE2EInbox` [cmd/api] |
 | claim and release races | `TestPGConcurrentClaimHasOneWinner`, `TestPGRevokeVersusClaim`, `TestPGRevokeVersusReply`, `TestPGSnapshotEndingVersusRequest` [internal/collab] |
