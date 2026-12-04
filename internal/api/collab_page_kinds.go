@@ -204,6 +204,13 @@ func collabJoin(parts []collabPart) string {
 	return b.String()
 }
 
+// collabSourceLabels are the metadata lines of a source that hold its stored
+// labels.
+func collabSourceLabels(path, section, revision string) []collabPart {
+	return slices.Concat(collabPlain("path: "), collabPath(path), collabPlain("\nsection: "), collabLabel(section),
+		collabPlain("\nrevision: "), collabLabel(revision))
+}
+
 // newCollabHeadedBlock is newCollabPageBlock for a heading that holds a stored
 // label.
 func newCollabHeadedBlock(heading []collabPart, text string) collabPageBlock {

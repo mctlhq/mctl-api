@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -403,8 +404,8 @@ func TestCollabReplyPageNotYours(t *testing.T) {
 		{"a platform admin", rpID, "z-admin", collabCodeRequestNotFound, false},
 		{"an unknown id", rpUnknown, "z-owner", collabCodeRequestNotFound, false},
 		// A service that previews to anybody is not believed.
-		{"the sender, unbound service", rpID, "z-recipient", collabCodeWrongRecip, true},
-		{"an admin, unbound service", rpID, "z-admin", collabCodeWrongRecip, true},
+		{"the sender, unbound service", rpID, "z-recipient", collabCodeRequestNotFound, true},
+		{"an admin, unbound service", rpID, "z-admin", collabCodeRequestNotFound, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			e := newReplyEnv(t, rpPreview(t))
@@ -551,8 +552,9 @@ func TestCollabReplyPageUnexpectedAnswer(t *testing.T) {
 			e.svc.change(func(f *fakeReplies) { f.answer = &c.answer })
 			got := e.confirm(ck, form, c.decision)
 			body := got.Body.String()
-			// What the page says of an error without a name is the framework's.
-			if got.Code != http.StatusServiceUnavailable || strings.Contains(body, "was recorded") || strings.Contains(body, "Done:") {
+			// The answer says nothing of what the service did.
+			if got.Code != http.StatusServiceUnavailable || !strings.Contains(body, collabOutcomeUnknown) ||
+				strings.Contains(strings.ToLower(body), "nothing was decided") || strings.Contains(body, "was recorded") || strings.Contains(body, "Done:") {
 				t.Fatalf("confirm = %d %s", got.Code, body)
 			}
 			if calls := e.svc.decided(); len(calls) != 1 {
@@ -564,6 +566,76 @@ func TestCollabReplyPageUnexpectedAnswer(t *testing.T) {
 				t.Fatalf("audit = %+v", last)
 			}
 		})
+	}
+}
+
+// The page that offers the decision releases the question and the reply, so it
+// is audited whether or not a decision follows (contract C15).
+func TestCollabReplyPageOfferAudited(t *testing.T) {
+	e := newReplyEnv(t, rpPreview(t))
+	e.offer()
+	entries := e.log.List(10)
+	if len(entries) != 1 {
+		t.Fatalf("entries = %+v", entries)
+	}
+	last := entries[0]
+	want := map[string]string{
+		"caller_principal": cpOwner, "owner_principal": cpOwner, "recipient_principal": cpOwner,
+		"project_id": rpProject, "request_id": rpID, "sender_principal": cpRecipient,
+		"snapshot_id": rpSnapshot, "snapshot_version": "3", "claim_fence": "2", "citation_count": "2",
+		"authority_revision_observed": "7", "state": collab.RequestStateAwaitingApproval,
+		"surface": "collab-decide-page", "provider": "zitadel", "subject": "z-owner",
+	}
+	if last.Operation != "collab.page.signin" || last.Status != "succeeded" || last.RefusalCode != "" || !maps.Equal(last.Parameters, want) {
+		t.Fatalf("audit = %+v", last)
+	}
+}
+
+// The labels of a cited source stand beside other text: every component of the
+// path is isolated, the section and the revision too, and a block with
+// right-to-left text says so, the question and the reply included.
+func TestCollabReplyPageIsolatesLabels(t *testing.T) {
+	const alef, bet = "\u05d0", "\u05d1"
+	p := rpPreview(t)
+	p.Request.Question, p.Request.Reply.Text = alef+" 1", "one "+bet
+	p.Cited[0].Path, p.Cited[0].Section, p.Cited[0].Revision = "docs/"+alef+"/"+bet+".md", alef+" 1", bet
+	rpDigest(t, &p)
+	e := newReplyEnv(t, p)
+	rec, _, _ := e.open()
+	body := rec.Body.String()
+	texts := elements(t, body, "pre")
+	if rec.Code != http.StatusOK || len(texts) != 5 {
+		t.Fatalf("page = %d, %d texts", rec.Code, len(texts))
+	}
+	// The second citation names the first source.
+	meta := drawnApart(texts[4])
+	want := "\npath: [docs]/[" + alef + "]/[" + bet + ".md]\nsection: [" + alef + " 1]\nrevision: [" + bet + "]\nkind: original\n"
+	if !strings.Contains(meta, want) {
+		t.Errorf("metadata %q has no %q", meta, want)
+	}
+	// So is a summary's, which has no section.
+	if got := drawnApart(texts[3]); !strings.Contains(got, "\npath: [docs]/[summary-path-sentinel.md]\nsection: \nrevision: [revision-sentinel]\n") {
+		t.Errorf("metadata %q", got)
+	}
+	counts := []int{0, 1, 1, 0, 4}
+	sections := elements(t, body, "section")
+	if len(sections) != len(counts) {
+		t.Fatalf("%d sections", len(sections))
+	}
+	for i, section := range sections {
+		line := ""
+		for c := section.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode && c.Data == "p" && len(c.Attr) == 1 && c.Attr[0].Val == "direction" {
+				line = c.FirstChild.Data
+			}
+		}
+		wantLine := ""
+		if counts[i] != 0 {
+			wantLine = fmt.Sprintf("Right-to-left characters in this block: %d.", counts[i])
+		}
+		if (wantLine == "") != (line == "") || !strings.HasPrefix(line, wantLine) {
+			t.Errorf("section %d: line %q, want %q", i, line, wantLine)
+		}
 	}
 }
 
@@ -861,8 +933,8 @@ func TestCollabReplyPageReadRefusals(t *testing.T) {
 	}{
 		{collab.ErrRequestNotFound, 404, "", "denied", "collab_request_not_found"},
 		{collab.ErrNotFound, 404, "", "denied", "collab_request_not_found"},
-		{collab.ErrWrongSigner, 404, "", "denied", "collab_wrong_recipient"},
-		{collab.ErrNotOwner, 404, "", "denied", "collab_not_owner"},
+		{collab.ErrWrongSigner, 404, "", "denied", "collab_request_not_found"},
+		{collab.ErrNotOwner, 404, "", "denied", "collab_request_not_found"},
 		{collab.ErrAuthorityLost, 409, collabReplyAuthorityGone, "denied", "collab_authority_lost"},
 		{collab.ErrBusy, 503, collabReplyBusy, "error", "collab_busy"},
 		{collab.ErrOwnerRoleUnavailable, 503, collabReplyRoleUnknown, "error", "collab_role_unavailable"},
@@ -902,8 +974,8 @@ func TestCollabReplyPageDecisionRefusals(t *testing.T) {
 	}{
 		{collab.ErrRequestNotFound, 404, collabNotFoundMessage, "denied", "collab_request_not_found"},
 		{collab.ErrNotFound, 404, collabNotFoundMessage, "denied", "collab_request_not_found"},
-		{collab.ErrWrongSigner, 404, collabNotFoundMessage, "denied", "collab_wrong_recipient"},
-		{collab.ErrNotOwner, 404, collabNotFoundMessage, "denied", "collab_not_owner"},
+		{collab.ErrWrongSigner, 404, collabNotFoundMessage, "denied", "collab_request_not_found"},
+		{collab.ErrNotOwner, 404, collabNotFoundMessage, "denied", "collab_request_not_found"},
 		{collab.ErrAuthorityLost, 409, collabReplyAuthorityGone, "failed", "collab_authority_lost"},
 		{collab.ErrSnapshotSuperseded, 409, collabReplySuperseded, "failed", "collab_snapshot_superseded"},
 		{collab.ErrSnapshotNotFound, 409, collabReplySnapshotGone, "failed", "collab_snapshot_not_found"},
@@ -921,8 +993,8 @@ func TestCollabReplyPageDecisionRefusals(t *testing.T) {
 		{collab.ErrOwnerRoleUnavailable, 503, collabReplyRoleUnknown, "failed", "collab_role_unavailable"},
 		{collab.ErrSnapshotUnavailable, 503, collabReplySnapshotUnread, "failed", "collab_snapshot_unavailable"},
 		{collab.ErrBusy, 503, collabReplyBusy, "failed", "collab_busy"},
-		// What the page says of an error without a name is the framework's.
-		{context.DeadlineExceeded, 503, "", "error", "collab_store_unavailable"},
+		// A decision that failed without a name may have been applied.
+		{context.DeadlineExceeded, 503, collabOutcomeUnknown, "error", "collab_store_unavailable"},
 	} {
 		t.Run(c.err.Error(), func(t *testing.T) {
 			e := newReplyEnv(t, rpPreview(t))

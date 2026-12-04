@@ -241,8 +241,7 @@ func (v collabPublicationView) blocks(contents []string) []collabPageBlock {
 		if d.Kind == collab.SourceKindSummary {
 			tail += "\nnote: a summary is generated text, not authored evidence"
 		}
-		meta := slices.Concat(collabPlain("source_id: "+d.SourceID+"\npath: "), collabPath(d.Path),
-			collabPlain("\nsection: "), collabLabel(d.Section), collabPlain("\nrevision: "), collabLabel(d.Revision), collabPlain(tail))
+		meta := slices.Concat(collabPlain("source_id: "+d.SourceID+"\n"), collabSourceLabels(d.Path, d.Section, d.Revision), collabPlain(tail))
 		out = append(out, newCollabPartsBlock(collabPlain(name+": metadata"), meta),
 			newCollabHeadedBlock(slices.Concat(collabPlain(name+": content of "), collabPath(d.Path)), contents[i]))
 	}

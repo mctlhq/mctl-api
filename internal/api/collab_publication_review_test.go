@@ -188,16 +188,25 @@ func TestCollabPageAuditHidesExistence(t *testing.T) {
 		p := maps.Clone(e.Parameters)
 		return outcome{status: e.Status, code: e.RefusalCode, operation: e.Operation, params: p}
 	}
-	refusals := []error{collab.ErrNotFound, collab.ErrWrongSigner, collab.ErrNotOwner}
+	refusals := []error{collab.ErrNotFound, collab.ErrWrongSigner, collab.ErrNotOwner, collab.ErrRequestNotFound}
 	for _, k := range []struct{ kind, id, code, decision string }{
 		{collabKindInvitation, cpInvID, "collab_invitation_not_found", "confirm"},
 		{collabKindGrant, cpGrantID, "collab_grant_not_found", "confirm"},
 		{collabKindPublication, cpSnapID, "collab_snapshot_not_found", "publish"},
+		{collabKindReply, rpID, "collab_request_not_found", "approve"},
 	} {
 		for _, atDecision := range []bool{false, true} {
 			var rows []outcome
+			// Only the reply service answers that a request was not found.
+			refusals := refusals
+			if k.kind != collabKindReply {
+				refusals = refusals[:3]
+			}
 			for _, refusal := range refusals {
 				e := newPublicationEnv(t, cpDefaultPreview(t))
+				replies := &fakeReplies{preview: rpPreview(t)}
+				e.opts.Replies = replies
+				e.page = e.h.collabPageRoutes()
 				wrapped := fmt.Errorf("wrapped: %w", refusal)
 				if !atDecision {
 					switch k.kind {
@@ -206,13 +215,15 @@ func TestCollabPageAuditHidesExistence(t *testing.T) {
 					case collabKindGrant:
 						e.opts.Store = grantReadStore{pageStore: e.store, err: wrapped}
 						e.page = e.h.collabPageRoutes()
+					case collabKindReply:
+						replies.readErr = wrapped
 					default:
 						e.svc.readErr = wrapped
 					}
 				}
 				_, ck, form := e.signIn(k.kind, k.id, "z-owner")
 				if atDecision {
-					e.store.writeErr, e.svc.applyErr = wrapped, wrapped
+					e.store.writeErr, e.svc.applyErr, replies.applyErr = wrapped, wrapped, wrapped
 					if got := e.confirm(ck, form, k.decision); got.Code != http.StatusNotFound {
 						t.Fatalf("%s: confirm = %d", k.kind, got.Code)
 					}
@@ -251,6 +262,7 @@ func (w *gatedWriter) Write(b []byte) (int, error) {
 func TestCollabPublicationPageAdmission(t *testing.T) {
 	e := newPublicationEnv(t, cpDefaultPreview(t))
 	e.opts.largeWait = 50 * time.Millisecond
+	e.opts.Replies = &fakeReplies{preview: rpPreview(t)}
 	routes := e.h.collabPageRoutes()
 	held, let := make(chan struct{}), make(chan struct{})
 	gate := func(path string) http.Handler {
@@ -305,6 +317,9 @@ func TestCollabPublicationPageAdmission(t *testing.T) {
 	// Pages that hold no documents do not wait.
 	if rec, _, _ := e.signIn(collabKindGrant, cpGrantID, "z-owner"); rec.Code != http.StatusOK {
 		t.Fatalf("grant page while full = %d", rec.Code)
+	}
+	if rec, _, _ := e.signIn(collabKindReply, rpID, "z-owner"); rec.Code != http.StatusOK {
+		t.Fatalf("reply page while full = %d", rec.Code)
 	}
 	for range collabPageLargeSlots {
 		let <- struct{}{}
