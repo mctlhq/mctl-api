@@ -201,7 +201,7 @@ func TestPGReplyCorrelatedInBothDirections(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, x := range exchanges {
-		for _, secret := range []string{x.question, x.answer, x.digest, x.in.Citations[0].SourceID, x.in.Citations[0].ContentSHA256, "docs/adr.md"} {
+		for _, secret := range []string{x.question, x.answer, x.digest, x.in.Citations[0].SourceID, x.in.Citations[0].ContentSHA256, "docs/adr.md", OutcomeAnswered} {
 			if strings.Contains(events, secret) {
 				t.Errorf("an event holds %q", secret)
 			}

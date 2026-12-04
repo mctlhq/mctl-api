@@ -221,7 +221,7 @@ func (s *Store) StageReply(ctx context.Context, in ReplyInput) (Request, error) 
 			return Request{}, err
 		}
 		if err := s.appendEvent(ctx, tx, p, "request_reply_staged", r.recipient, r.sender,
-			map[string]any{"request_id": r.id, "claim_fence": r.claimFence, "outcome": in.Outcome, "citation_count": len(citations)}); err != nil {
+			map[string]any{"request_id": r.id, "claim_fence": r.claimFence, "citation_count": len(citations)}); err != nil {
 			return Request{}, err
 		}
 		out := next.view(now)
