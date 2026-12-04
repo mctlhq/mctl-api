@@ -338,3 +338,59 @@ func TestCollabPGMalformedTenantNeverReachesReader(t *testing.T) {
 		}
 	}
 }
+
+// The grant page against the real store: a pending ask grant is offered for
+// confirmation only by a store that allows the operation.
+func TestCollabPGPageAskGrantOffer(t *testing.T) {
+	p := newPGCollab(t)
+	ctx := context.Background()
+	asking, err := collab.NewStore(ctx, os.Getenv("TEST_DATABASE_URL"), collab.WithOwnerRoleReader(p.roles))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	t.Cleanup(asking.Close)
+	asking.EnableAskOperation()
+	id := p.createProject(p.a, "page ask")
+	inv, err := asking.RequestInvitation(ctx, id, p.a, p.b, collabFuture(), "inv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asking.ConfirmInvitation(ctx, inv.ID, p.a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := asking.AcceptInvitation(ctx, inv.ID, p.b); err != nil {
+		t.Fatal(err)
+	}
+	g, err := asking.RequestGrant(ctx, id, p.a, p.b, collab.OperationAsk, collabFuture(), "ask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := func(s *collab.Store) *collabPageEnv {
+		e := newCollabPageEnv(t)
+		e.opts.Store = s
+		e.opts.Principals = &fakeSignInPrincipals{ids: map[string]string{"z-owner": p.a}}
+		return e
+	}
+
+	rec, _, form := env(p.store).signIn("grant", g.ID, "z-owner")
+	if rec.Code != http.StatusOK || form.Get("challenge") != "" || !strings.Contains(rec.Body.String(), collabOperationUnavailable) {
+		t.Fatalf("store without ask: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Offered by a server that allows it, decided on one that no longer does.
+	e := env(asking)
+	rec, ck, form := e.signIn("grant", g.ID, "z-owner")
+	if rec.Code != http.StatusOK || form.Get("challenge") == "" {
+		t.Fatalf("store with ask: %d %s", rec.Code, rec.Body.String())
+	}
+	e.opts.Store = p.store
+	if got := e.confirm(ck, form, "confirm"); got.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("confirm without ask: %d %s", got.Code, got.Body.String())
+	}
+
+	e = env(asking)
+	_, ck, form = e.signIn("grant", g.ID, "z-owner")
+	if got := e.confirm(ck, form, "confirm"); got.Code != http.StatusOK {
+		t.Fatalf("confirm: %d %s", got.Code, got.Body.String())
+	}
+}

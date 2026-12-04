@@ -72,6 +72,11 @@ func IsAllowedOperation(op string) bool { return op == OperationQuery }
 // inbox is mounted. Revocation never depends on it.
 func (s *Store) EnableAskOperation() { s.askEnabled.Store(true) }
 
+// OperationAllowed reports whether this store allows grants for operation. It
+// reads nothing: the set is a property of the store, and a grant page uses it
+// so as not to offer a confirmation the store would refuse.
+func (s *Store) OperationAllowed(operation string) bool { return s.operationAllowed(operation) }
+
 // operationAllowed is the allowed set of this store.
 func (s *Store) operationAllowed(op string) bool {
 	return IsAllowedOperation(op) || (op == OperationAsk && s.askEnabled.Load())
