@@ -150,6 +150,14 @@ laptop. One replica builds at a time, and an index a cut-off build left invalid 
 dropped and built again at the next start. A failed build is logged
 (`could not build the feed indexes`); the feed is then complete but may be slow.
 
+A start changes `audit_events` only where a column or index is missing, so another
+replica or a restart during a build neither waits for it nor holds back writes. A
+change that is needed waits at most 1 s for its table lock, then lets the queued
+writes through and asks again until the start budget ends. A release without this
+check, started during a build (a rollback, for example), asks for that lock in any
+case: its start can fail, and audit writes of the running replicas can be lost
+while it waits. Roll back after the four indexes are valid.
+
 Whenever the collaboration store was built, whatever the other flags and
 readiness say, a purge runs at start and then hourly. It deletes the documents of
 expired stages, of publications past retention and of archived projects. A store
