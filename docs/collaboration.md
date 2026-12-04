@@ -86,6 +86,7 @@ by default: no environment sets the flags below, and the chart ships them as `"f
 | `COLLAB_ENABLED` | exactly `true` builds the collaboration store and may open Connect |
 | `COLLAB_UI_ENABLED` | exactly `true` mounts the decide pages (needs Connect ready) |
 | `COLLAB_SNAPSHOTS_ENABLED` | exactly `true` creates the snapshot tables and mounts published snapshots (see below) |
+| `COLLAB_INBOX_ENABLED` | exactly `true` creates the inbox table and mounts the question inbox, only beside mounted snapshots (see "Question inbox") |
 | `COLLAB_DB_URL` | database of the `collab_*` tables. Required when `COLLAB_ENABLED=true`: there is no fallback to `AUDIT_DB_URL`, an unset or invalid value refuses boot, and so does a value naming the same host, port and database as `AUDIT_DB_URL` |
 | `COLLAB_UI_CLIENT_ID`, `COLLAB_UI_CLIENT_SECRET` | the ZITADEL web client of the decide pages; delivered only through the `envFromSecret` Secret, never as plain chart values |
 | `TENANT_AUTHZ_MODE` | must be `principal` for Connect to open |
@@ -344,8 +345,178 @@ invitations, memberships and grants do not run in a fence and are bounded only
 by the 5 second call budget.
 
 `agent.question.ask` is a separate operation from `agent.context.query`. A store
-refuses to request, confirm or allow it unless wiring enabled it, and nothing
-does so yet. Revoking a grant never depends on that.
+refuses to request, confirm or allow it unless wiring enabled it, which it does
+only where the question inbox is mounted. Revoking a grant never depends on that.
+
+## Question inbox (M3, mctl-api#1232)
+
+A member of a project asks its owner one question about the snapshot the owner
+published for them. The owner (the recipient) lists it, claims it, drafts a reply
+in their own client and approves that exact reply on a decide page. The sender
+then reads it by polling. The server runs nothing for the recipient: there is no
+push, automatic claim, automatic reply or fallback provider, and no new model
+turn follows from the transport.
+
+### Wiring
+
+The inbox is mounted only if `COLLAB_INBOX_ENABLED` is exactly `true` and
+published snapshots are mounted. Mounted, the Connect host serves 25 tools, 28
+REST routes and the reply page, accepts `agent.question.ask` grants and logs
+`collab inbox mounted`. Otherwise none of that exists and a grant request for
+`agent.question.ask` is 422 `collab_operation_not_allowed`. With the flag on and
+the inbox not mounted while Connect is ready, one log line says why
+(`collab inbox not mounted`). The inbox table (`collab_requests`) is created
+whenever the store is built with the flag on, mounted or not; with the flag off a
+fresh database never gets it.
+
+### Tool contract
+
+| Tool | REST route (under `/api/v1/collab`) | Caller | Class |
+| --- | --- | --- | --- |
+| `mctl_ask_collab_question` | `POST /projects/{id}/requests` | member with live query and ask grants | request |
+| `mctl_get_collab_request` | `GET /requests/{id}` | sender or recipient | read |
+| `mctl_list_collab_inbox` | `GET /inbox` | recipient | request (marks what it lists) |
+| `mctl_claim_collab_request` | `POST /requests/{id}/claim` | recipient | request |
+| `mctl_start_collab_request` | `POST /requests/{id}/start` | recipient | request |
+| `mctl_stage_collab_reply` | `POST /requests/{id}/reply` | recipient | request, returns `decide_url` |
+| `mctl_refuse_collab_request` | `POST /requests/{id}/refuse` | recipient | de-escalate |
+| `mctl_cancel_collab_request` | `DELETE /requests/{id}` | sender | de-escalate |
+
+No tool and no route approves or rejects a reply. Only the recipient can, on
+`/collab/replies/{creq_id}` after a fresh interactive sign-in. Anyone else gets
+the answer of an unknown request id.
+
+- Ask: `question` (at most 4096 bytes, screened for credentials),
+  `idempotency_key`, optional `snapshot_id` (must be the current one) and
+  `deadline_seconds` (300 to 259200, default 24 hours). The sender and the
+  recipient are never arguments: the sender is the signed-in principal, the
+  recipient the stored project owner. The request is pinned to the snapshot id,
+  version and manifest digest.
+- Inbox: open requests addressed to the caller, metadata only, at most 50 with
+  `truncated`. Any failed read fails the call; it never answers a shorter list.
+  `recipient_listing` is `observed` once a listing was recorded on the server and
+  `not_observed` otherwise. It says nothing about delivery or about anyone being
+  online.
+- Claim and start release the question to the recipient and return the
+  `claim_fence` that every later step names. Status releases the question to the
+  sender only.
+- Reply: `outcome` is `answered` (at least one citation) or
+  `insufficient_evidence`; `text` at most 32 KiB, screened; at most 20 citations,
+  each exactly `source_id`, `content_sha256`, `start_line`, `end_line`. `(0,0)`
+  cites the whole source, anything else needs `1 <= start <= end <= lines`. Every
+  citation is held to a document of the pinned snapshot, at staging and again at
+  approval, and the manifest is recomputed from the stored bytes.
+- The sender receives the reply only from status, only while the request is
+  `completed` and authority still holds, with
+  `attestation: "owner_approved_text"` and `content_is_untrusted_data: true`.
+
+### States
+
+```
+ask                                    -> pending
+pending            --claim-->             claimed
+claimed            --start-->             running
+claimed            --lease lapses-->      pending (can be claimed again)
+running            --stage reply-->       awaiting_approval
+awaiting_approval  --approve (page)-->    completed
+awaiting_approval  --reject (page)-->     pending (the draft is deleted)
+open               --refuse (recipient)-> refused
+open               --cancel (sender)-->   cancelled
+open or completed  --authority lost-->    authority_lost
+```
+
+Stored states are `pending`, `claimed`, `running`, `awaiting_approval`,
+`completed`, `refused`, `cancelled` and `authority_lost`. Some answers are derived
+from the stored state, the deadline and the lease when they are read:
+
+| Answered state | Meaning |
+| --- | --- |
+| `unavailable` | the deadline passed and nobody ever claimed the request |
+| `expired` | the deadline passed after a claim had been made, or on an unapproved draft |
+| `pending` | also a claim whose lease lapsed before the deadline; it can be claimed again |
+| `outcome_unknown` | a running lease or the deadline passed on a started request. It is final: nothing is retried automatically |
+
+A claim holds for at most 15 minutes and a start for at most 60, neither past the
+deadline. Open states are `pending`, `claimed`, `running` and
+`awaiting_approval`. A request that is over answers every further step with
+`collab_request_closed`. A sender who still wants an answer asks again.
+
+### Authority
+
+Ask, claim, start, reply staging, the reply preview, approval, status of an open
+or completed request and every inbox listing decide it again in a fence: the
+sender's ask and query grants (the recorded ones), the project's
+`authority_revision`, the pinned snapshot being current and shared with the
+sender, and the recipient still being the owner. A definitive failure stores
+`authority_lost` and deletes question, draft and reply; it is never revived.
+Publishing a new version and unsharing do the same to every pinned request inside
+their own transaction, completed ones included. A read that fails, including a
+role that cannot be read or stored content that does not match its digest, fails
+the call and changes nothing. Content already delivered cannot be recalled.
+
+### Hops, quotas and limits
+
+| Rule | Bound |
+| --- | --- |
+| chains | an ask is refused with `collab_hop_limit` if it would complete a chain of three distinct open requests, in any projects, each recipient being the next sender, wherever the new one sits. A to B and B to A is allowed; A to B to C to A is not |
+| open requests | 3 per sender and project, 20 per project |
+| asks | 30 per sender and project in a rolling 24 hours |
+| active claims | 3 claimed or running per recipient and project |
+| deadline | 5 minutes to 72 hours, default 24 hours |
+| question, reply, citations, inbox page | 4096 bytes, 32 KiB, 20, 50 |
+| rate | the shared 120 requests a minute per user |
+
+Beyond a quota is 429 `collab_limit_requests`. There is no client-supplied parent
+request and no delegation. Comparing leases across replicas assumes that their
+clocks agree.
+
+### Human replies are transport only
+
+A reply is text its owner approved. `owner_approved_text` states that and nothing
+else: not who wrote it, not that any model ran, and not that it is correct. A
+reply typed or pasted by a person proves the transport only and must never be
+presented as fresh inference of the recipient's agent. Running third-party
+questions through a personal subscription, provider eligibility and isolation of
+a recipient-side agent are gates of a separate, later pilot.
+
+### Retention, purge and rollback
+
+Question, draft and reply are deleted 30 days after a request ended, or after its
+deadline if it never did. Refusing and cancelling delete the question and draft
+at once. The hourly purge that runs whenever the collaboration store was built
+also deletes request content: by age always; for requests in archived projects
+always; and, where the inbox is mounted, for every request whose authority is
+definitively gone. A failed run is logged (`collab request purge failed`) and
+tried again; a run that deleted something logs
+`collab request purge deleted content`.
+
+To turn the inbox off, set `COLLAB_INBOX_ENABLED` to `"false"` and change
+`ROLLOUT_MARKER`. Tools, routes and the reply page vanish and stored content is
+unreadable; the purge goes on by age and archive. An owner who needs content gone
+sooner archives the project. With `COLLAB_ENABLED` not `"true"`, or an image
+without the request purge, nothing deletes it: follow "Rollback of published
+snapshots", whose manual delete also covers the inbox table.
+
+### Acceptance coverage of mctl-api#1232
+
+Names are Go test names. Postgres-backed tests skip without `TEST_DATABASE_URL`.
+
+| Acceptance bullet | Covered by |
+| --- | --- |
+| two non-admin principals exchange a correlated question and reply | `TestCollabE2EInbox` [cmd/api], `TestPGReplyCorrelatedInBothDirections` [internal/collab] |
+| an unrelated third is denied before delivery; cross-project access denied; reverse direction tested separately | `TestCollabE2EInbox` [cmd/api], `TestCollabInboxThirdPartyIsUnknown` [internal/api], `TestPGAskAdmission`, `TestPGRequestStatusParties` [internal/collab] |
+| a withheld fact is absent; citations bound to the authorized snapshot | `TestCollabE2EInbox` [cmd/api], `TestPGSnapshotGateVerifiesCitations`, `TestPGSnapshotGateRecomputesTheManifest`, `TestPGStageReplyRefusals` [internal/collab] |
+| forged sender or recipient | `TestCollabInboxToolsSendNoForgedIdentity` [internal/mcp], `TestCollabInboxAsk`, `TestCollabInboxRefusesForeignAudiences` [internal/api], `TestPGRequestStatusParties` [internal/collab] |
+| revoked or expired grant, changed authority revision | `TestPGDefinitiveLossVoids`, `TestPGLostAuthorityIsNeverRevived`, `TestPGRevokeVersusReply` [internal/collab], `TestCollabE2EInbox` [cmd/api] |
+| claim and release races | `TestPGConcurrentClaimHasOneWinner`, `TestPGRevokeVersusClaim`, `TestPGRevokeVersusReply`, `TestPGSnapshotEndingVersusRequest` [internal/collab] |
+| stale snapshot or lease | `TestPGSnapshotEndedVoidsPinnedRequests`, `TestPGClaimAndStartLeases`, `TestPGRequestTransitionTable`, `TestPGInboxOverPublishedSnapshots` [internal/collab], `TestCollabE2EInbox` [cmd/api] |
+| replay and conflict | `TestPGAskStoresAndReplays`, `TestPGStageReplyReplayAndConflict` [internal/collab], `TestCollabReplyPageReplayAndBrowserBinding` [internal/api] |
+| ambiguous crash | `TestEffectiveState`, `TestPGRequestTransitionTable` [internal/collab] (a lapsed running lease is final `outcome_unknown`; a lost answer is recovered by the same key or by status) |
+| prohibited content or source | `TestPGAskProhibitedQuestionIsNotStored`, `TestPGStageReplyRefusals`, `TestPGApproveScreensAgain` [internal/collab] |
+| rate limit and recursive hops | `TestPGAskRateLimit`, `TestPGSenderQuotaAndVoidedRequests`, `TestPGProjectQuota`, `TestPGClaimQuota`, `TestPGHops`, `TestPGHopsEveryOrderOfACycle`, `TestPGHopsEveryOrderOfAFourRequestChain`, `TestPGConcurrentAsksCannotJointlyCompleteAChain` [internal/collab] |
+| revoke prevents new work and fences release of in-flight results; delivered content cannot be recalled | `TestCollabE2EInbox` [cmd/api], `TestPGRevokeVersusReply`, `TestPGReleaseRechecksTimeAfterCommit` [internal/collab], `TestCollabInboxToolDescriptions` [internal/mcp] (the tools say that delivered content cannot be recalled) |
+| a human reply is a transport-only proof; no credential transfer, live test or deployment | `TestCollabE2EInbox` (`owner_approved_text`), `TestCollabBootInboxOff` [cmd/api] and the chart golden (flag `"false"`); the live pilot is a separate GO (mctlhq/.github#455) |
+| documented tool contract and negative evidence | this section, and the tests above |
 
 ## Test coverage matrix T1-T17
 
