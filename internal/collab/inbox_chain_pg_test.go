@@ -70,10 +70,11 @@ func (e *inboxEnv) wantHopLimit(x edge) {
 func completesChain(have []edge, add edge) bool {
 	all := append(slices.Clone(have), add)
 	last := len(all) - 1
-	for i, a := range all {
-		for j, b := range all {
-			for k, c := range all {
-				if i != j && j != k && i != k && (i == last || j == last || k == last) && a.to == b.from && b.to == c.from {
+	for i := range all {
+		for j := range all {
+			for k := range all {
+				if i != j && j != k && i != k && (i == last || j == last || k == last) &&
+					all[i].to == all[j].from && all[j].to == all[k].from {
 					return true
 				}
 			}
