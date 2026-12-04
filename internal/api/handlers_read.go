@@ -368,13 +368,33 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The two histories are read at once and independently, each under
+	// agentRunsReadBudget, so that a stalled one neither delays the other nor
+	// takes the time left to answer. What one of them cannot answer is named,
+	// never shown as a history with no runs.
+	readCtx, cancel := context.WithTimeout(r.Context(), agentRunsReadBudget)
+	defer cancel()
+
+	// Cron-driven runs from Argo Workflow API. The audit log only
+	// records operator triggers (REST POST → Append), so without
+	// this the response misses every scheduled mctl-agents-daily /
+	// mctl-agents-shepherd firing. Limit to 14d so the merge stays
+	// bounded.
+	since := time.Now().Add(-14 * 24 * time.Hour)
+	var cronItems []map[string]interface{}
+	var cronErr error
+	cronRead := make(chan struct{})
+	go func() {
+		defer close(cronRead)
+		cronItems, cronErr = h.opts.Executor.ListCronAgentRuns(readCtx, cronWorkflowNamespace, "mctl-agents-", since)
+	}()
+
 	// Operator-initiated runs from the audit log. Don't cap here —
 	// merge with cron-driven runs first, then sort+truncate so the
 	// response shows the actual most-recent activity.
 	// No collaboration row is a run, so none takes a place among the 50.
-	// The two histories are read independently: what one of them cannot
-	// answer is named, never shown as a history with no runs.
-	entries, auditErr := h.readAuditFeed(r.Context(), audit.CollabReader{})
+	entries, auditErr := h.readAuditFeed(readCtx, audit.CollabReader{})
+	<-cronRead
 	items := []map[string]interface{}{}
 	for i := range entries {
 		e := &entries[i]
@@ -406,18 +426,8 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	// Cron-driven runs from Argo Workflow API. The audit log only
-	// records operator triggers (REST POST → Append), so without
-	// this the response misses every scheduled mctl-agents-daily /
-	// mctl-agents-shepherd firing. Limit to 14d so the merge stays
-	// bounded; degrade on lookup errors instead of failing the whole
-	// response — the operator panel still wants audit-log data even if
-	// the cluster API is briefly unreachable.
-	since := time.Now().Add(-14 * 24 * time.Hour)
-	cronItems, cronErr := h.opts.Executor.ListCronAgentRuns(r.Context(), cronWorkflowNamespace, "mctl-agents-", since)
 	if cronErr != nil {
-		slog.Warn("ListCronAgentRuns failed; returning audit-only view",
-			"error", cronErr)
+		slog.Warn("ListCronAgentRuns failed; scheduled runs are not listed", "error", cronErr)
 	} else {
 		items = append(items, cronItems...)
 	}
@@ -452,6 +462,11 @@ func (h *Handlers) ListAgentRuns(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, body)
 }
+
+// agentRunsReadBudget bounds each read of the agent-run list. It ends well
+// before ServerWriteTimeout and the request timeout, which leaves the time to
+// answer with the history that was read. Tests shorten it.
+var agentRunsReadBudget = ServerWriteTimeout - 10*time.Second
 
 // The keys of the agent-run list that name a history it could not read.
 const (
