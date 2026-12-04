@@ -980,8 +980,15 @@ func (s *Server) fetchAgents(ctx context.Context, loc *time.Location) (statsAgen
 		Items []struct {
 			Status string `json:"status"`
 		} `json:"items"`
+		OperatorHistoryError string `json:"operatorHistoryError"`
+		CronHistoryError     string `json:"cronHistoryError"`
 	}
-	if _, err := s.getJSON(ctx, "/api/v1/agent-runs", &runs); err != nil {
+	_, err := s.getJSON(ctx, "/api/v1/agent-runs", &runs)
+	if missed := strings.TrimSpace(runs.OperatorHistoryError + " " + runs.CronHistoryError); err == nil && missed != "" {
+		// Counts over one of the two histories would pass for totals.
+		err = errors.New(missed)
+	}
+	if err != nil {
 		gaps = append(gaps, "Недавние запуски агентов недоступны: "+s.redactUpstream(err))
 	} else {
 		anyOK = true

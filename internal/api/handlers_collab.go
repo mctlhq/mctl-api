@@ -18,9 +18,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -126,6 +128,11 @@ type collabAuditFields struct {
 }
 
 func (h *Handlers) auditCollab(r *http.Request, user *auth.User, op, status string, f collabAuditFields) {
+	h.logAudit(r, collabAuditEntry(r, user, op, status, f))
+}
+
+// collabAuditEntry is the row of one collaboration operation.
+func collabAuditEntry(r *http.Request, user *auth.User, op, status string, f collabAuditFields) audit.Entry {
 	params := map[string]string{}
 	set := func(k, v string) {
 		if v != "" {
@@ -162,7 +169,7 @@ func (h *Handlers) auditCollab(r *http.Request, user *auth.User, op, status stri
 	if user != nil {
 		e.UserID = user.ID
 	}
-	h.logAudit(r, e)
+	return e
 }
 
 // collabAuditPrefix starts the operation of every collaboration audit row.
@@ -174,6 +181,28 @@ const collabAuditPrefix = audit.CollabOperationPrefix
 // principals the row names see it.
 func collabAuditReader(u *auth.User) audit.CollabReader {
 	return audit.CollabReader{All: u.IsAdmin(), Principal: u.PrincipalID()}
+}
+
+// collabServedEntry is e as GET /audit serves it to u. A collaboration row is
+// read by every principal it names, but what it records about the request, the
+// client's address, user agent and request id, is the caller's own: only the
+// caller and a platform admin are served it. The same holds for whether a list
+// of shared snapshots was truncated, which says something about the owners the
+// row does not name.
+func collabServedEntry(u *auth.User, e audit.Entry) audit.Entry {
+	if !strings.HasPrefix(e.Operation, collabAuditPrefix) || u.IsAdmin() {
+		return e
+	}
+	if prn := u.PrincipalID(); prn != "" && e.Parameters["caller_principal"] == prn {
+		return e
+	}
+	e.ClientIP, e.UserAgent, e.RequestID = "", "", ""
+	if e.Operation == collabAuditPrefix+"snapshot.list" {
+		// The stored row is not changed.
+		e.Parameters = maps.Clone(e.Parameters)
+		delete(e.Parameters, "truncated")
+	}
+	return e
 }
 
 // collabCaller runs decideCollabCaller on the verified user and answers and

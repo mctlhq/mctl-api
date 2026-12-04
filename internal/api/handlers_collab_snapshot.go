@@ -28,6 +28,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/jcs"
@@ -513,7 +514,12 @@ func (s *collabSnapshotAPI) listSnapshots(w http.ResponseWriter, r *http.Request
 
 // auditList writes one row for every owner whose snapshots a list released,
 // naming that owner and their snapshots only: the owner reads it, and learns
-// nothing of another owner. An empty list writes one row that names no owner.
+// nothing of another owner (see also collabServedEntry). An empty list writes
+// one row that names no owner.
+//
+// The rows are one write under one bound, however many owners there are. As for
+// every other collaboration operation, a write that fails is counted and logged
+// by the audit log and does not withhold the answer.
 func (s *collabSnapshotAPI) auditList(r *http.Request, user *auth.User, op string, list collab.SnapshotList) {
 	var owners []string
 	ids := map[string][]string{}
@@ -527,11 +533,13 @@ func (s *collabSnapshotAPI) auditList(r *http.Request, user *auth.User, op strin
 	if len(owners) == 0 {
 		owners = []string{""}
 	}
+	entries := make([]audit.Entry, 0, len(owners))
 	for _, owner := range owners {
 		extra := snapshotExtra("items", strconv.Itoa(len(ids[owner])), "truncated", strconv.FormatBool(list.Truncated))
 		snapshotAuditIDs(extra, "snapshot_id", ids[owner])
-		s.h.auditCollab(r, user, op, "succeeded", collabAuditFields{OwnerPrincipal: owner, Extra: extra})
+		entries = append(entries, collabAuditEntry(r, user, op, "succeeded", collabAuditFields{OwnerPrincipal: owner, Extra: extra}))
 	}
+	s.h.logAuditBatch(r, entries)
 }
 
 func (s *collabSnapshotAPI) getSnapshot(w http.ResponseWriter, r *http.Request) {

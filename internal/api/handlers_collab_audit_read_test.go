@@ -165,9 +165,9 @@ func TestCollabSnapshotListIsAuditedPerOwner(t *testing.T) {
 
 	hh := &Handlers{opts: Options{AuditLog: h.log}}
 	for owner, want := range map[string]map[string]string{
-		collabA: {"caller_principal": collabB, "owner_principal": collabA, "items": "2", "truncated": "true",
+		collabA: {"caller_principal": collabB, "owner_principal": collabA, "items": "2",
 			"snapshot_id_1": "csn_first", "snapshot_id_2": "csn_third"},
-		collabC: {"caller_principal": collabB, "owner_principal": collabC, "items": "1", "truncated": "true",
+		collabC: {"caller_principal": collabB, "owner_principal": collabC, "items": "1",
 			"snapshot_id_1": "csn_second"},
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil)
@@ -182,6 +182,89 @@ func TestCollabSnapshotListIsAuditedPerOwner(t *testing.T) {
 		}
 		if len(body.Items) != 1 || body.Items[0].Operation != "collab.snapshot.list" || !reflect.DeepEqual(body.Items[0].Parameters, want) {
 			t.Errorf("%s sees %+v, want one list row %v", owner, body.Items, want)
+		}
+	}
+}
+
+// writeCounter records how audit rows reach the log.
+type writeCounter struct {
+	*audit.Logger
+	single  int
+	batches [][]audit.Entry
+}
+
+func (w *writeCounter) Log(audit.Entry) { w.single++ }
+
+func (w *writeCounter) LogBatch(_ context.Context, entries []audit.Entry) {
+	w.batches = append(w.batches, entries)
+}
+
+// The rows of one list are one write, whose bound the audit log sets once: a row
+// for each of fifty owners written one after the other would each wait for a
+// stalled database on its own.
+func TestCollabSnapshotListAuditIsOneWrite(t *testing.T) {
+	var list collab.SnapshotList
+	for _, owner := range []string{collabA, collabC, prnOf('E')} {
+		snap := snapFixture()
+		snap.OwnerPrincipal = owner
+		list.Items = append(list.Items, collab.SnapshotRead{Snapshot: snap})
+	}
+	log := &writeCounter{Logger: audit.NewLogger()}
+	s := &collabSnapshotAPI{collabAPI: &collabAPI{h: &Handlers{opts: Options{AuditLog: log}}}}
+	user := withPrincipal(t, auth.NewGitHubUser("u", []string{"someteam"}), collabB)
+	ctx := context.WithValue(auth.WithUser(context.Background(), user), clientMetaKey{}, ClientMeta{IP: "192.0.2.7", UserAgent: "agent", RequestID: "req"})
+	s.auditList(httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), user, "snapshot.list", list)
+	if log.single != 0 || len(log.batches) != 1 || len(log.batches[0]) != 3 {
+		t.Fatalf("writes: %d single, batches %v", log.single, log.batches)
+	}
+	for _, e := range log.batches[0] {
+		if e.Operation != "collab.snapshot.list" || e.UserID != user.ID || e.PrincipalID != collabB || e.ClientIP != "192.0.2.7" || e.RequestID != "req" {
+			t.Errorf("row is not stamped: %+v", e)
+		}
+	}
+}
+
+// A collaboration row is read by everyone it names. What it says about the
+// caller's request, and whether a list was truncated, is not theirs to read.
+func TestCollabAuditRequestFactsAreServedToTheCallerOnly(t *testing.T) {
+	log := audit.NewLogger()
+	ops := []string{"collab.snapshot.get", "collab.snapshot.list", "collab.snapshot.search", "collab.snapshot.read", "collab.grant.request"}
+	for _, op := range ops {
+		log.Log(audit.Entry{Operation: op, ClientIP: "192.0.2.7", UserAgent: "their-agent", RequestID: "their-request",
+			Parameters: map[string]string{"caller_principal": collabB, "owner_principal": collabA, "truncated": "true"}})
+	}
+	hh := &Handlers{opts: Options{AuditLog: log}}
+	read := func(u *auth.User) []audit.Entry {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		hh.ListAudit(rec, httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil).WithContext(auth.WithUser(context.Background(), u)))
+		var body struct {
+			Items []audit.Entry `json:"items"`
+		}
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &body) != nil || len(body.Items) != len(ops) {
+			t.Fatalf("feed = %d %s", rec.Code, rec.Body.String())
+		}
+		return body.Items
+	}
+	member := func(prn string) *auth.User {
+		return withPrincipal(t, auth.NewGitHubUser("u-"+prn, []string{"someteam"}), prn)
+	}
+	for _, e := range read(member(collabA)) {
+		if e.ClientIP != "" || e.UserAgent != "" || e.RequestID != "" {
+			t.Errorf("owner is served the caller's request facts: %+v", e)
+		}
+		// Only a list's truncation reaches beyond the owner's own project.
+		if _, has := e.Parameters["truncated"]; has == (e.Operation == "collab.snapshot.list") {
+			t.Errorf("owner: truncated on %s = %v", e.Operation, has)
+		}
+	}
+	// The caller and a platform admin read the row as it is stored, after the
+	// owner has been served a copy.
+	for _, u := range []*auth.User{member(collabB), {ID: "root", Groups: []string{"admins"}}} {
+		for _, e := range read(u) {
+			if e.ClientIP != "192.0.2.7" || e.UserAgent != "their-agent" || e.RequestID != "their-request" || e.Parameters["truncated"] != "true" {
+				t.Errorf("%s: %+v", u.ID, e)
+			}
 		}
 	}
 }

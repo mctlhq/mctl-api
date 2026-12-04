@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	mctlapi "github.com/mctlhq/mctl-api/internal/api"
 	"github.com/mctlhq/mctl-api/internal/argocd"
@@ -242,11 +244,68 @@ func (failingFeedLog) ListFeed(context.Context, int, audit.CollabReader) ([]audi
 // A feed that could not be read is not an empty feed.
 func TestCollabAuditFeedReadFailureIsNotAnEmptyFeed(t *testing.T) {
 	router, _ := auditRouter(failingFeedLog{audit.NewLogger()})
-	for _, path := range []string{"/api/v1/audit", "/api/v1/workflows", "/api/v1/agent-runs"} {
+	for _, path := range []string{"/api/v1/audit", "/api/v1/workflows"} {
 		w := getAs(t, router, path, adminUser)
 		wantStatus(t, path, w.Code, http.StatusServiceUnavailable, w.Body.String())
 		if strings.Contains(w.Body.String(), "pool closed") {
 			t.Errorf("%s leaks the cause: %s", path, w.Body.String())
+		}
+	}
+}
+
+// cronHistory answers the scheduled runs of the agent-run list.
+type cronHistory struct {
+	*fakeExecutor
+	err error
+}
+
+func (c cronHistory) ListCronAgentRuns(context.Context, string, string, time.Time) ([]map[string]interface{}, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return []map[string]interface{}{{"workflowName": "wf-cron", "source": "cron", "timestamp": "2026-12-01T00:00:00Z"}}, nil
+}
+
+// The agent-run list has two histories. One that cannot be read is named and
+// does not hide the other; with neither there is no list.
+func TestCollabAgentRunsNameTheHistoryThatCouldNotBeRead(t *testing.T) {
+	ok := audit.NewLogger()
+	ok.Log(audit.Entry{Operation: "mctl-agents-daily", WorkflowName: "wf-operator"})
+	broken := errors.New("pool closed")
+	for name, c := range map[string]struct {
+		log     audit.Log
+		cronErr error
+		status  int
+		run     string
+		errors  []string
+	}{
+		"both read":       {ok, nil, http.StatusOK, "", nil},
+		"no audit":        {failingFeedLog{audit.NewLogger()}, nil, http.StatusOK, "wf-cron", []string{"operatorHistoryError"}},
+		"no cluster":      {ok, broken, http.StatusOK, "wf-operator", []string{"cronHistoryError"}},
+		"neither history": {failingFeedLog{audit.NewLogger()}, broken, http.StatusServiceUnavailable, "", nil},
+	} {
+		router := mctlapi.NewRouter(mctlapi.Options{Registry: operations.NewRegistry(), GitReader: &fakeGitReader{},
+			ArgoCD: &fakeArgoCD{apps: map[string]*argocd.AppStatus{}}, AuditLog: c.log,
+			Executor: cronHistory{&fakeExecutor{}, c.cronErr}})
+		w := getAs(t, router, "/api/v1/agent-runs", adminUser)
+		wantStatus(t, name, w.Code, c.status, w.Body.String())
+		if strings.Contains(w.Body.String(), "pool closed") {
+			t.Errorf("%s leaks the cause: %s", name, w.Body.String())
+		}
+		if c.status != http.StatusOK {
+			continue
+		}
+		body := decodeJSON(t, w)
+		for _, key := range []string{"operatorHistoryError", "cronHistoryError"} {
+			if _, has := body[key]; has != slices.Contains(c.errors, key) {
+				t.Errorf("%s: %s present = %v: %v", name, key, has, body)
+			}
+		}
+		if c.run != "" {
+			items, _ := body["items"].([]interface{})
+			if len(items) != 1 || items[0].(map[string]interface{})["workflowName"] != c.run {
+				t.Errorf("%s: items %v, want %s", name, items, c.run)
+			}
 		}
 	}
 }

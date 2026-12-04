@@ -115,7 +115,7 @@ func (c CollabReader) Sees(e *Entry) bool {
 		return false
 	}
 	// The SQL of PostgresLogger.ListFeed names the same parameters.
-	for _, key := range []string{"caller_principal", "owner_principal", "recipient_principal"} {
+	for _, key := range feedNameKeys {
 		if e.Parameters[key] == c.Principal {
 			return true
 		}
@@ -140,6 +140,9 @@ type SupportReader interface {
 // Log is the interface for recording and querying audit events.
 type Log interface {
 	Log(entry Entry)
+	// LogBatch is Log for the entries of one event that is recorded in several
+	// rows: they are written together, under one bound on the whole write.
+	LogBatch(ctx context.Context, entries []Entry)
 	List(limit int) []Entry
 	// ListFeed is List for a feed shown to a reader: the collaboration rows the
 	// reader may not see are left out before the limit, so that they cannot
@@ -223,6 +226,13 @@ func (l *Logger) Log(entry Entry) {
 		"status", entry.Status,
 		"riskLevel", entry.RiskLevel,
 	)
+}
+
+// LogBatch records the entries. The in-memory store cannot fail or stall.
+func (l *Logger) LogBatch(_ context.Context, entries []Entry) {
+	for i := range entries {
+		l.Log(entries[i])
+	}
 }
 
 // List returns recent audit entries, most recent first.
