@@ -125,19 +125,26 @@ type collabReplyContent struct {
 // offered on it.
 func newCollabReplyPageView(p collab.ReplyPreview) (collabReplyPageView, collabReplyContent, error) {
 	q := p.Request
-	state := inboxState(q)
+	state := q.EffectiveState
 	incomplete := func(what string) (collabReplyPageView, collabReplyContent, error) {
 		return collabReplyPageView{}, collabReplyContent{}, errors.New("collab page: incomplete reply preview: " + what)
 	}
+	// The effective state is required as it is: the stored one in its place
+	// could offer a decision on a request that is over.
 	switch {
-	case q.State == "":
+	case !collabReplyStoredState(q.State) || !collabReplyEffectiveState(q.EffectiveState):
 		return incomplete("state")
-	case q.ProjectID == "" || p.Project.ID != q.ProjectID || p.Project.OwnerPrincipal == "":
+	case q.ProjectID == "" || p.Project.ID != q.ProjectID || p.Project.Title == "" || p.Project.OwnerPrincipal == "" ||
+		p.Project.OwnerTenant == "" || p.Project.AuthorityRevision <= 0:
 		return incomplete("project")
 	case q.SenderPrincipal == "" || q.RecipientPrincipal == "":
 		return incomplete("principals")
 	case q.Snapshot.SnapshotID == "" || q.Snapshot.Version <= 0 || q.Snapshot.ManifestDigest == "":
 		return incomplete("snapshot")
+	case q.CreatedAt.IsZero() || q.Deadline.IsZero():
+		return incomplete("times")
+	case q.ClaimFence < 0 || (q.ClaimFence == 0 && (q.Reply != nil || collabReplyClaimed(state))):
+		return incomplete("claim fence")
 	}
 	v := collabReplyPageView{
 		ID: q.ID, State: q.State, EffectiveState: state,
@@ -154,8 +161,10 @@ func newCollabReplyPageView(p collab.ReplyPreview) (collabReplyPageView, collabR
 	}
 	awaiting := state == collab.RequestStateAwaitingApproval
 	c := collabReplyContent{question: q.Question}
+	// The question of a request that is not over is never deleted (contract
+	// C9), so one that is missing was not read.
 	switch {
-	case awaiting && q.Question == "":
+	case q.Question == "" && collabReplyOpen(state):
 		return incomplete("question")
 	case awaiting && q.Reply == nil:
 		return incomplete("reply")
@@ -190,7 +199,12 @@ func newCollabReplyPageView(p collab.ReplyPreview) (collabReplyPageView, collabR
 	}
 	for _, cite := range r.Citations {
 		s, ok := sources[cite.SourceID]
-		if !ok || s.ContentSHA256 != cite.ContentSHA256 || s.Path == "" {
+		// A source has a path and content (contract C4), and a kind and a
+		// classification of the known ones (C6): without its kind a summary
+		// would pass for authored evidence.
+		if !ok || cite.SourceID == "" || cite.ContentSHA256 == "" || s.ContentSHA256 != cite.ContentSHA256 ||
+			s.Path == "" || s.Size <= 0 || s.Lines <= 0 ||
+			!collabReplySourceKind(s.Kind) || !collabReplyClassification(s.Classification) {
 			return incomplete("cited source")
 		}
 		v.Citations = append(v.Citations, collabReplyPageCitation{
@@ -203,10 +217,58 @@ func newCollabReplyPageView(p collab.ReplyPreview) (collabReplyPageView, collabR
 	return v, c, nil
 }
 
-func collabReplyTime(t time.Time) string {
-	if t.IsZero() {
-		return ""
+// collabReplyStoredState reports a state a request with its authority is
+// stored in (contract C9).
+func collabReplyStoredState(s string) bool {
+	switch s {
+	case collab.RequestStatePending, collab.RequestStateClaimed, collab.RequestStateRunning,
+		collab.RequestStateAwaitingApproval, collab.RequestStateCompleted, collab.RequestStateRefused,
+		collab.RequestStateCancelled:
+		return true
 	}
+	return false
+}
+
+// collabReplyEffectiveState reports a state such a request can be in on read.
+func collabReplyEffectiveState(s string) bool {
+	switch s {
+	case collab.StateExpired, collab.RequestStateUnavailable, collab.RequestStateOutcomeUnknown:
+		return true
+	}
+	return collabReplyStoredState(s)
+}
+
+// collabReplyOpen reports an effective state that is not over.
+func collabReplyOpen(effective string) bool {
+	switch effective {
+	case collab.RequestStatePending, collab.RequestStateClaimed, collab.RequestStateRunning,
+		collab.RequestStateAwaitingApproval:
+		return true
+	}
+	return false
+}
+
+// collabReplyClaimed reports an effective state only a claimed request reaches,
+// whose claim fence is therefore positive. A pending, refused or cancelled one
+// may never have been claimed, and an unavailable one never was.
+func collabReplyClaimed(effective string) bool {
+	switch effective {
+	case collab.RequestStateClaimed, collab.RequestStateRunning, collab.RequestStateAwaitingApproval,
+		collab.RequestStateCompleted, collab.StateExpired, collab.RequestStateOutcomeUnknown:
+		return true
+	}
+	return false
+}
+
+func collabReplySourceKind(k string) bool {
+	return k == collab.SourceKindOriginal || k == collab.SourceKindExcerpt || k == collab.SourceKindSummary
+}
+
+func collabReplyClassification(c string) bool {
+	return c == collab.ClassificationPublic || c == collab.ClassificationInternal
+}
+
+func collabReplyTime(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
 
@@ -383,12 +445,15 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 		Apply: func(ctx context.Context, decision string) error {
 			var out collab.Request
 			var err error
+			var want string
 			// The digest of the record as read, which the shown digest has just
 			// been checked to cover.
 			switch decision {
 			case collabDecisionApprove:
+				want = collab.RequestStateCompleted
 				out, err = svc.ApproveReply(ctx, v.ID, signer, v.ReplyDigest)
 			case collabDecisionReject:
+				want = collab.RequestStatePending
 				out, err = svc.RejectReply(ctx, v.ID, signer, v.ReplyDigest)
 			default:
 				return errCollabNoSuchDecision
@@ -396,12 +461,19 @@ func collabReplyRecord(svc collab.ReplyApprovalService, signer string, v collabR
 			if err != nil {
 				return err
 			}
-			state = inboxState(out)
 			// A service may answer a lost authority as a record instead of an
 			// error (contract C9). Nothing was decided either way.
 			if inboxAuthorityLost(out) {
+				state = collab.RequestStateAuthorityLost
 				return collab.ErrAuthorityLost
 			}
+			// Only the record the decision leaves is a success (contract C9).
+			// Any other answer is no refusal the service gave: it has no name
+			// and the page answers it as a failure.
+			if out.ID != v.ID || inboxState(out) != want {
+				return errors.New("collab page: unexpected answer to a reply decision")
+			}
+			state = want
 			return nil
 		},
 		Failure: collabReplyFailure,

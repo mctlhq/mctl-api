@@ -509,11 +509,61 @@ func TestCollabReplyPageRevokedBeforeApprove(t *testing.T) {
 				}
 				replyNoSentinel(t, "the refusal", body)
 				last := e.log.List(1)[0]
-				if last.Operation != "collab.page.reply."+decision || last.Status != "failed" || last.RefusalCode != "collab_authority_lost" {
+				// A record answered is the state the audit names; an error
+				// leaves that of the record as read.
+				state := collab.RequestStateAwaitingApproval
+				if c.name == "record" {
+					state = collab.RequestStateAuthorityLost
+				}
+				if last.Operation != "collab.page.reply."+decision || last.Status != "failed" || last.RefusalCode != "collab_authority_lost" ||
+					last.Parameters["state"] != state {
 					t.Fatalf("audit = %+v", last)
 				}
 			})
 		}
+	}
+}
+
+// A decision the service answers without an error but not with the record that
+// decision leaves is no success: the page neither says it was recorded nor
+// names a refusal, and the audit does not take the answer for the state.
+func TestCollabReplyPageUnexpectedAnswer(t *testing.T) {
+	answer := func(id, state string) collab.Request {
+		return collab.Request{ID: id, State: state, EffectiveState: state}
+	}
+	for _, c := range []struct {
+		name, decision string
+		answer         collab.Request
+	}{
+		{"nothing", "approve", collab.Request{}},
+		{"nothing", "reject", collab.Request{}},
+		{"still waiting", "approve", answer(rpID, collab.RequestStateAwaitingApproval)},
+		{"still waiting", "reject", answer(rpID, collab.RequestStateAwaitingApproval)},
+		{"pending", "approve", answer(rpID, collab.RequestStatePending)},
+		{"completed", "reject", answer(rpID, collab.RequestStateCompleted)},
+		{"effectively expired", "approve", collab.Request{ID: rpID, State: collab.RequestStateCompleted, EffectiveState: collab.StateExpired}},
+		{"another request", "approve", answer(rpUnknown, collab.RequestStateCompleted)},
+		{"another request", "reject", answer(rpUnknown, collab.RequestStatePending)},
+	} {
+		t.Run(c.decision+"/"+c.name, func(t *testing.T) {
+			e := newReplyEnv(t, rpPreview(t))
+			ck, form := e.offer()
+			e.svc.change(func(f *fakeReplies) { f.answer = &c.answer })
+			got := e.confirm(ck, form, c.decision)
+			body := got.Body.String()
+			// What the page says of an error without a name is the framework's.
+			if got.Code != http.StatusServiceUnavailable || strings.Contains(body, "was recorded") || strings.Contains(body, "Done:") {
+				t.Fatalf("confirm = %d %s", got.Code, body)
+			}
+			if calls := e.svc.decided(); len(calls) != 1 {
+				t.Fatalf("calls = %q", calls)
+			}
+			last := e.log.List(1)[0]
+			if last.Operation != "collab.page.reply."+c.decision || last.Status != "error" || last.RefusalCode != collabCodeStoreUnavail ||
+				last.Parameters["state"] != collab.RequestStateAwaitingApproval {
+				t.Fatalf("audit = %+v", last)
+			}
+		})
 	}
 }
 
@@ -602,6 +652,12 @@ func TestCollabReplyPageOffers(t *testing.T) {
 			}
 		}
 	}
+	emptied := func(stored, effective string, fence int64) func(*collab.ReplyPreview) {
+		return func(p *collab.ReplyPreview) {
+			state(stored, effective, false)(p)
+			p.Request.Question, p.Request.ClaimFence = "", fence
+		}
+	}
 	for _, c := range []struct {
 		name            string
 		set             func(*collab.ReplyPreview)
@@ -623,6 +679,16 @@ func TestCollabReplyPageOffers(t *testing.T) {
 			state("refused", "refused", false)(p)
 			p.Request.Question = ""
 		}, 1, collabReplyNoQuestion, true},
+		// Over, so the question may be deleted; never claimed where it can be.
+		{"cancelled", emptied("cancelled", "cancelled", 0), 1, collabReplyNoQuestion, true},
+		{"refused unclaimed", emptied("refused", "refused", 0), 1, collabReplyNoQuestion, true},
+		{"unavailable", emptied("pending", "unavailable", 0), 1, "State: unavailable (stored as pending)", true},
+		{"expired, purged", emptied("awaiting_approval", "expired", 2), 1, "State: expired (stored as awaiting_approval)", true},
+		{"outcome unknown, purged", emptied("running", "outcome_unknown", 2), 1, "State: outcome_unknown (stored as running)", true},
+		{"pending unclaimed", func(p *collab.ReplyPreview) {
+			state("pending", "pending", false)(p)
+			p.Request.ClaimFence = 0
+		}, 2, "Claim fence: 0", false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			p := rpPreview(t)
@@ -660,6 +726,25 @@ func TestCollabReplyPageIncomplete(t *testing.T) {
 	plain := func(fn func(*collab.ReplyPreview)) func(*testing.T, *collab.ReplyPreview) {
 		return func(_ *testing.T, p *collab.ReplyPreview) { fn(p) }
 	}
+	// noDraft leaves a request in the states with its question and no draft.
+	noDraft := func(stored, effective string) func(*collab.ReplyPreview) {
+		return func(p *collab.ReplyPreview) {
+			p.Request.State, p.Request.EffectiveState = stored, effective
+			p.Request.Reply, p.Request.ReplyDigest, p.Cited = nil, "", nil
+		}
+	}
+	unclaimed := func(stored, effective string) func(*testing.T, *collab.ReplyPreview) {
+		return plain(func(p *collab.ReplyPreview) {
+			noDraft(stored, effective)(p)
+			p.Request.ClaimFence = 0
+		})
+	}
+	unasked := func(stored, effective string) func(*testing.T, *collab.ReplyPreview) {
+		return plain(func(p *collab.ReplyPreview) {
+			noDraft(stored, effective)(p)
+			p.Request.Question = ""
+		})
+	}
 	const unread = http.StatusServiceUnavailable
 	cases := []struct {
 		name   string
@@ -692,6 +777,46 @@ func TestCollabReplyPageIncomplete(t *testing.T) {
 		{"other fence than digested", plain(func(p *collab.ReplyPreview) { p.Request.ClaimFence++ }), http.StatusConflict},
 		{"other citation than digested", plain(func(p *collab.ReplyPreview) { p.Request.Reply.Citations[1].EndLine = 1 }), http.StatusConflict},
 		{"other sender than digested", plain(func(p *collab.ReplyPreview) { p.Request.SenderPrincipal = cpStranger }), http.StatusConflict},
+		// What the reply digest does not cover is just as much a part.
+		{"no creation time", plain(func(p *collab.ReplyPreview) { p.Request.CreatedAt = time.Time{} }), unread},
+		{"no deadline", plain(func(p *collab.ReplyPreview) { p.Request.Deadline = time.Time{} }), unread},
+		{"no project title", plain(func(p *collab.ReplyPreview) { p.Project.Title = "" }), unread},
+		{"no owner team", plain(func(p *collab.ReplyPreview) { p.Project.OwnerTenant = "" }), unread},
+		{"no authority revision", plain(func(p *collab.ReplyPreview) { p.Project.AuthorityRevision = 0 }), unread},
+		{"archived, no owner team", plain(func(p *collab.ReplyPreview) { p.Project.Archived, p.Project.OwnerTenant = true, "" }), unread},
+		{"no effective state", plain(func(p *collab.ReplyPreview) { p.Request.EffectiveState = "" }), unread},
+		{"unknown effective state", plain(func(p *collab.ReplyPreview) { p.Request.EffectiveState = "other" }), unread},
+		{"unknown stored state", plain(func(p *collab.ReplyPreview) { p.Request.State = "other" }), unread},
+		{"a derived state as stored", plain(func(p *collab.ReplyPreview) { p.Request.State = collab.StateExpired }), unread},
+		{"a draft without a claim fence", redigest(func(p *collab.ReplyPreview) { p.Request.ClaimFence = 0 }), unread},
+		{"a draft of a refused request without a claim fence", redigest(func(p *collab.ReplyPreview) {
+			p.Request.State, p.Request.EffectiveState, p.Request.ClaimFence = collab.RequestStateRefused, collab.RequestStateRefused, 0
+		}), unread},
+		{"a negative claim fence", plain(func(p *collab.ReplyPreview) {
+			noDraft(collab.RequestStatePending, collab.RequestStatePending)(p)
+			p.Request.ClaimFence = -1
+		}), unread},
+		{"claimed without a claim fence", unclaimed(collab.RequestStateClaimed, collab.RequestStateClaimed), unread},
+		{"running without a claim fence", unclaimed(collab.RequestStateRunning, collab.RequestStateRunning), unread},
+		{"outcome unknown without a claim fence", unclaimed(collab.RequestStateRunning, collab.RequestStateOutcomeUnknown), unread},
+		{"completed without a claim fence", unclaimed(collab.RequestStateCompleted, collab.RequestStateCompleted), unread},
+		{"expired claim without a claim fence", unclaimed(collab.RequestStateClaimed, collab.StateExpired), unread},
+		{"pending without a question", unasked(collab.RequestStatePending, collab.RequestStatePending), unread},
+		{"claimed without a question", unasked(collab.RequestStateClaimed, collab.RequestStateClaimed), unread},
+		{"running without a question", unasked(collab.RequestStateRunning, collab.RequestStateRunning), unread},
+		{"lapsed claim without a question", unasked(collab.RequestStateClaimed, collab.RequestStatePending), unread},
+		{"a cited source without a kind", plain(func(p *collab.ReplyPreview) { p.Cited[1].Kind = "" }), unread},
+		{"a cited source of an unknown kind", plain(func(p *collab.ReplyPreview) { p.Cited[1].Kind = "other" }), unread},
+		{"a cited source without a classification", plain(func(p *collab.ReplyPreview) { p.Cited[0].Classification = "" }), unread},
+		{"a cited source of an unknown classification", plain(func(p *collab.ReplyPreview) { p.Cited[0].Classification = "secret" }), unread},
+		{"a cited source without a size", plain(func(p *collab.ReplyPreview) { p.Cited[0].Size = 0 }), unread},
+		{"a cited source without lines", plain(func(p *collab.ReplyPreview) { p.Cited[0].Lines = 0 }), unread},
+		{"a citation without a source id", redigest(func(p *collab.ReplyPreview) {
+			p.Request.Reply.Citations[1].SourceID, p.Cited[0].SourceID = "", ""
+		}), unread},
+		{"a citation without a content digest", redigest(func(p *collab.ReplyPreview) {
+			p.Request.Reply.Citations[1].ContentSHA256, p.Cited[0].ContentSHA256 = "", ""
+		}), unread},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
