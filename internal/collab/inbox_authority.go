@@ -54,6 +54,9 @@ const (
 // One definitive failure is enough, so a read that can fail hides none. What
 // the locked rows say (recipient, revision, membership, archive, grants) is
 // decided first, and an unreadable owner role still lets the snapshot answer.
+// A role that is merely not loaded yet is answered at once instead: the fence
+// loads it and decides again, which a gate read that takes the budget of the
+// call would prevent.
 func (s *Store) requestAuthority(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, now time.Time) (ev AccessEvidence, lost bool, err error) {
 	if p.OwnerPrincipal != r.recipient {
 		return AccessEvidence{}, true, nil
@@ -90,6 +93,9 @@ func (s *Store) requestAuthority(ctx context.Context, tx pgx.Tx, p *Project, r *
 	role, roleErr := s.applyOwnerRole(p, allowed, OwnerRoleReader.LoadedMemberRolesForPrincipal)
 	if roleErr == nil && !role.Allowed {
 		return AccessEvidence{}, true, nil
+	}
+	if roleLoadAhead(ctx, roleErr) {
+		return AccessEvidence{}, false, roleErr
 	}
 	err = s.gate().CheckForReader(ctx, tx, *p, r.sender, r.snapshot, now)
 	if errors.Is(err, ErrSnapshotNotFound) || errors.Is(err, ErrSnapshotSuperseded) {

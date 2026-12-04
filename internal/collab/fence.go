@@ -218,8 +218,18 @@ func (s *Store) fenced(ctx context.Context, projectID string, class fenceClass, 
 	// no slot, connection or lock, and decide everything again, once. A fence
 	// that needs no role, or finds one loaded, reads no file.
 	s.roles.LoadPrincipalMembership()
-	_, err = s.boundedFence(ctx, projectID, &wait, before, fn)
+	_, err = s.boundedFence(context.WithValue(ctx, roleLoadTried{}, true), projectID, &wait, before, fn)
 	return err
+}
+
+// roleLoadTried marks the context of the run of a bounded fence that follows a
+// role load.
+type roleLoadTried struct{}
+
+// roleLoadAhead reports a role miss that the fence of ctx still answers with a
+// load and another run.
+func roleLoadAhead(ctx context.Context, err error) bool {
+	return roleNotLoaded(err) && ctx.Value(roleLoadTried{}) == nil
 }
 
 // boundedFence is one attempt of a bounded fence. wait is what is left of the
