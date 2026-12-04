@@ -811,6 +811,18 @@ func TestCollabReplyPageIncomplete(t *testing.T) {
 		{"a cited source of an unknown classification", plain(func(p *collab.ReplyPreview) { p.Cited[0].Classification = "secret" }), unread},
 		{"a cited source without a size", plain(func(p *collab.ReplyPreview) { p.Cited[0].Size = 0 }), unread},
 		{"a cited source without lines", plain(func(p *collab.ReplyPreview) { p.Cited[0].Lines = 0 }), unread},
+		{"a citation ending before it starts", redigest(func(p *collab.ReplyPreview) {
+			p.Request.Reply.Citations[0].StartLine, p.Request.Reply.Citations[0].EndLine = 2, 1
+		}), unread},
+		{"a citation with only an end line", redigest(func(p *collab.ReplyPreview) {
+			p.Request.Reply.Citations[0].StartLine, p.Request.Reply.Citations[0].EndLine = 0, 1
+		}), unread},
+		{"a citation with only a start line", redigest(func(p *collab.ReplyPreview) {
+			p.Request.Reply.Citations[0].StartLine, p.Request.Reply.Citations[0].EndLine = 1, 0
+		}), unread},
+		{"a citation past the end of its source", redigest(func(p *collab.ReplyPreview) {
+			p.Request.Reply.Citations[0].StartLine, p.Request.Reply.Citations[0].EndLine = 1, p.Cited[0].Lines+1
+		}), unread},
 		{"a citation without a source id", redigest(func(p *collab.ReplyPreview) {
 			p.Request.Reply.Citations[1].SourceID, p.Cited[0].SourceID = "", ""
 		}), unread},

@@ -207,6 +207,12 @@ func newCollabReplyPageView(p collab.ReplyPreview) (collabReplyPageView, collabR
 			!collabReplySourceKind(s.Kind) || !collabReplyClassification(s.Classification) {
 			return incomplete("cited source")
 		}
+		// A citation names the whole source (no bounds) or lines the source
+		// has (contract C5).
+		whole := cite.StartLine == 0 && cite.EndLine == 0
+		if !whole && (cite.StartLine < 1 || cite.EndLine < cite.StartLine || cite.EndLine > s.Lines) {
+			return incomplete("cited lines")
+		}
 		v.Citations = append(v.Citations, collabReplyPageCitation{
 			SourceID: cite.SourceID, ContentSHA256: cite.ContentSHA256, StartLine: cite.StartLine, EndLine: cite.EndLine,
 			Path: s.Path, Section: s.Section, Revision: s.Revision, Kind: s.Kind, Classification: s.Classification,
