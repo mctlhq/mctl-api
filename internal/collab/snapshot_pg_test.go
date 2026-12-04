@@ -1832,3 +1832,19 @@ func TestPGSnapshotSchemaInvariants(t *testing.T) {
 		t.Fatal("changed")
 	}
 }
+
+// A key the database cannot hold is a refused shape, not a failed statement.
+func TestPGSnapshotStageKeyShape(t *testing.T) {
+	e := newSnapEnv(t)
+	p := e.project(e.owner)
+	in := stageInput(p, e.member(p))
+	for name, bad := range map[string]string{"NUL": "k\x00", "newline": "k\n", "not UTF-8": "k\xff"} {
+		in.IdempotencyKey = bad
+		if _, err := e.s.StageSnapshot(context.Background(), in); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if got := e.snapshotRows(p.ID); got != "0" {
+		t.Fatalf("a refused key stored a row: %q", got)
+	}
+}
