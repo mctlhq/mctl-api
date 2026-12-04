@@ -254,11 +254,25 @@ func TestPGHopsCountsOnlyOpenRequestsOfTheCurrentRevision(t *testing.T) {
 	}
 }
 
-// raceAsks runs two asks on two replicas: the first is held just before its
-// commit until the second either waits for an advisory lock or has finished.
+// raceAsks runs two asks on two replicas, as raceAtCommit.
 func (e *inboxEnv) raceAsks(other *Store, firstIn, secondIn AskInput) (first, second Request, firstErr, secondErr error) {
 	e.t.Helper()
 	ctx := context.Background()
+	firstErr, secondErr = e.raceAtCommit(nil, func() (err error) {
+		first, err = e.s.Ask(ctx, firstIn)
+		return err
+	}, func() (err error) {
+		second, err = other.Ask(ctx, secondIn)
+		return err
+	})
+	return first, second, firstErr, secondErr
+}
+
+// raceAtCommit runs first, a call on e.s, and holds it just before its commit,
+// where held, if set, runs; then second, a call on another replica, until it
+// either waits for an advisory lock or has finished.
+func (e *inboxEnv) raceAtCommit(held func(), first, second func() error) (firstErr, secondErr error) {
+	e.t.Helper()
 	atCommit, proceed := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	e.s.fenceHook = func(point string) {
@@ -268,21 +282,16 @@ func (e *inboxEnv) raceAsks(other *Store, firstIn, secondIn AskInput) (first, se
 	}
 	defer func() { e.s.fenceHook = nil }()
 	firstDone, secondDone := make(chan error, 1), make(chan error, 1)
-	go func() {
-		var err error
-		first, err = e.s.Ask(ctx, firstIn)
-		firstDone <- err
-	}()
+	go func() { firstDone <- first() }()
 	select {
 	case <-atCommit:
 	case err := <-firstDone:
-		e.t.Fatalf("first ask did not reach its commit: %v", err)
+		e.t.Fatalf("first call did not reach its commit: %v", err)
 	}
-	go func() {
-		var err error
-		second, err = other.Ask(ctx, secondIn)
-		secondDone <- err
-	}()
+	if held != nil {
+		held()
+	}
+	go func() { secondDone <- second() }()
 	var early bool
 	for deadline := time.Now().Add(5 * time.Second); ; {
 		waiting := e.advisoryWaiters()
@@ -301,7 +310,7 @@ func (e *inboxEnv) raceAsks(other *Store, firstIn, secondIn AskInput) (first, se
 	if !early {
 		secondErr = recv(e.t, secondDone)
 	}
-	return first, second, firstErr, secondErr
+	return firstErr, secondErr
 }
 
 func (e *inboxEnv) advisoryWaiters() int {
@@ -342,8 +351,126 @@ func TestPGConcurrentAsksCannotJointlyCompleteAChain(t *testing.T) {
 	}
 }
 
+// runningMiddle is the chain A->B->C->D with B->C running and C->D open, so
+// that A->B, which it returns unasked, is refused.
+func (e *inboxEnv) runningMiddle() (ab edge, running Request) {
+	e.t.Helper()
+	a, b, c, d := e.prn(), e.prn(), e.prn(), e.prn()
+	ab, bc, cd := e.edge(a, b), e.edge(b, c), e.edge(c, d)
+	running = e.start(e.claim(e.mustAsk(bc)))
+	e.mustAsk(cd)
+	e.wantHopLimit(ab)
+	return ab, running
+}
+
+// toLeaseEnd moves the clock to d before the end of the lease of r.
+func (e *inboxEnv) toLeaseEnd(r Request, d time.Duration) {
+	e.t.Helper()
+	e.advance(r.LeaseExpiresAt.Sub(e.clock()) - d)
+}
+
+// A start decided just before the running lease ends has not committed when an
+// ask, just after that end, counts the chain. The ask waits for it: taking the
+// old lease for lapsed would leave the three requests of a chain open.
+func TestPGHopsStartAcrossALeaseEnd(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	other := e.replica(true)
+	ab, running := e.runningMiddle()
+	e.toLeaseEnd(running, time.Second)
+	startErr, askErr := e.raceAtCommit(func() { e.advance(2 * time.Second) }, func() error {
+		_, err := e.s.StartRequest(ctx, running.ID, running.RecipientPrincipal, running.ClaimFence)
+		return err
+	}, func() error {
+		_, err := other.Ask(ctx, askInput(ab.p, ab.from))
+		return err
+	})
+	if startErr != nil || !errors.Is(askErr, ErrHopLimit) {
+		t.Fatalf("start %v, ask %v", startErr, askErr)
+	}
+	if row := e.row(running.ID); !row.leaseExpiresAt.After(e.clock()) {
+		t.Fatalf("the start did not extend the lease: %v", row.leaseExpiresAt)
+	}
+}
+
+// The other order: a start that read its clock before the lease ended and then
+// waited for an admission reads it again, and does not revive the request the
+// admission may have taken for over.
+func TestPGRunningStepReadsTheClockAfterAdmission(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	_, running := e.runningMiddle()
+	e.toLeaseEnd(running, time.Second)
+	// An admission in flight.
+	tx, err := e.s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if err := lockAskAdmission(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	before := e.dump()
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.s.StartRequest(ctx, running.ID, running.RecipientPrincipal, running.ClaimFence)
+		done <- err
+	}()
+	for deadline := time.Now().Add(5 * time.Second); e.advisoryWaiters() == 0; {
+		if time.Now().After(deadline) {
+			t.Fatal("the start did not wait for the admission")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.advance(2 * time.Second)
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, recv(t, done), ErrRequestClosed)
+	if got := e.dump(); got != before {
+		t.Fatalf("a closed request changed:\n%s", got)
+	}
+}
+
+// Steps share the admission lock with each other, and their wait for an
+// admission is bounded.
+func TestPGRunningStepSharesTheAdmissionLock(t *testing.T) {
+	e := newInbox(t)
+	ctx := context.Background()
+	_, running := e.runningMiddle()
+	start := func() error {
+		_, err := e.s.StartRequest(ctx, running.ID, running.RecipientPrincipal, running.ClaimFence)
+		return err
+	}
+	for _, c := range []struct {
+		lock string
+		want error
+	}{{lockRunningStepSQL, nil}, {lockAskAdmissionSQL, ErrBusy}} {
+		tx, err := e.s.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+		if _, err := tx.Exec(ctx, c.lock); err != nil {
+			t.Fatal(err)
+		}
+		before := e.dump()
+		e.advance(time.Second)
+		if err := start(); !errors.Is(err, c.want) {
+			t.Fatalf("beside %s: %v, want %v", c.lock, err, c.want)
+		}
+		if changed := e.dump() != before; changed != (c.want == nil) {
+			t.Fatalf("beside %s: changed %v", c.lock, changed)
+		}
+		if err := tx.Rollback(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // The admission lock is taken after the project row, its wait is bounded like
-// any lock of a bounded fence, and nothing but an ask admission needs it.
+// any lock of a bounded fence, and of the other calls only a step on a running
+// request needs it.
 func TestPGAskAdmissionLock(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()

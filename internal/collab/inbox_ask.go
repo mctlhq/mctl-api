@@ -251,8 +251,11 @@ func (s *Store) admitAsk(ctx context.Context, tx pgx.Tx, p *Project, sender stri
 // share no principal and no project can still be the two ends of one chain.
 // The other projects are read without their locks. What commits there beside
 // this read keeps a request open or ends it, and no call reopens one that is
-// over, with one exception of clocks: a step on a running request decided just
-// before its lease ended can commit after this read took the lease for lapsed.
+// over. A running request is over once its lease ends, so a step that could
+// extend one decided just before that takes the same lock in shared mode: it
+// has committed before this read, or it reads its clock after this ask and
+// finds the lease lapsed as well. That compares the clocks of two calls, which
+// replicas have to agree on.
 func admitHop(ctx context.Context, tx pgx.Tx, sender, recipient string, now time.Time) (int, error) {
 	if err := lockAskAdmission(ctx, tx); err != nil {
 		return 0, err

@@ -47,17 +47,20 @@ import (
 // Lock order:
 //  1. the ask principal advisory locks, in sorted order (asks only);
 //  2. the one project row;
-//  3. the ask admission advisory lock, one for all asks (asks only, and only
-//     one that passed its quotas);
+//  3. the ask admission advisory lock, one for all projects: exclusive for an
+//     ask (only one that passed its quotas), shared for a step on a request
+//     stored as running;
 //  4. child rows of the locked project, and the new rows of it.
 //
-// An ask may write child rows of its project before it takes 3. No deadlock can
-// pass through 3: its holder waits for no lock another ask can hold. It has 1
-// and 2 already, takes no further project or principal lock, only reads the
-// other projects, without row locks, and writes only rows of its own project,
-// whose row lock it holds; a unique (sender, key) cannot be contended, because
-// asks of one sender are serialized by 1. Everything else (revocations, claims,
-// snapshot ends, purges) never takes 1 or 3.
+// An ask may write child rows of its project before it takes 3; a step takes 3
+// before it writes any. No deadlock can pass through 3: no holder of it, in
+// either mode, waits for a lock that another taker of 3 can hold. Each has 2
+// already (an ask 1 too), takes no further project or principal lock, only
+// reads the other projects, without row locks, and writes only rows of its own
+// project, whose row lock it holds; a unique (sender, key) cannot be
+// contended, because asks of one sender are serialized by 1. Everything else
+// (revocations, de-escalations, steps on other requests, snapshot ends,
+// purges) never takes 1 or 3.
 
 const (
 	// fenceSlotWait bounds the total wait for both slots of a bounded fence.
@@ -113,8 +116,11 @@ func (s *Store) withAskFence(ctx context.Context, projectID, sender string, fn f
 }
 
 // lockAskAdmissionSQL is the one lock every ask admission takes, whoever asks
-// whom.
-const lockAskAdmissionSQL = `SELECT pg_advisory_xact_lock(hashtextextended('collab_ask_admission', 0))`
+// whom. lockRunningStepSQL is the same lock in shared mode.
+const (
+	lockAskAdmissionSQL = `SELECT pg_advisory_xact_lock(hashtextextended('collab_ask_admission', 0))`
+	lockRunningStepSQL  = `SELECT pg_advisory_xact_lock_shared(hashtextextended('collab_ask_admission', 0))`
+)
 
 // lockAskAdmission serializes the admission of all asks until tx ends. Only a
 // fence of withAskFence may call it, after the project row lock; see the lock
@@ -122,6 +128,20 @@ const lockAskAdmissionSQL = `SELECT pg_advisory_xact_lock(hashtextextended('coll
 func lockAskAdmission(ctx context.Context, tx pgx.Tx) error {
 	if _, err := tx.Exec(ctx, lockAskAdmissionSQL); err != nil {
 		return fmt.Errorf("collab: ask admission lock: %w", err)
+	}
+	return nil
+}
+
+// lockRunningStep keeps ask admissions out until tx ends, without excluding
+// other steps. A running request whose lease lapsed is over, and an ask of any
+// project counts it so without its project lock; a step that keeps it open
+// must therefore not commit beside an admission. The caller holds the project
+// row lock and reads the clock again afterwards: an admission it waited for may
+// have taken the lease for lapsed. The wait is bounded by the lock timeout of a
+// bounded fence.
+func lockRunningStep(ctx context.Context, tx pgx.Tx) error {
+	if _, err := tx.Exec(ctx, lockRunningStepSQL); err != nil {
+		return fmt.Errorf("collab: running step admission lock: %w", err)
 	}
 	return nil
 }

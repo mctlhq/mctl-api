@@ -29,6 +29,10 @@ import (
 // its stored state is ErrRequestClosed. Otherwise R runs first: a definitive
 // failure is persisted, committed and then answered with ErrAuthorityLost. fn
 // runs only while R holds and sets its result afresh on every run.
+//
+// A step on a request stored as running may extend the time it stays open, so
+// it first excludes ask admissions (lockRunningStep) and decides everything, R
+// and the lease included, at a time read after that.
 func (s *Store) step(ctx context.Context, requestID, recipient string,
 	fn func(ctx context.Context, tx pgx.Tx, p *Project, r *requestRow, ev AccessEvidence, now time.Time) (Request, error)) (Request, error) {
 	var out Request
@@ -37,6 +41,12 @@ func (s *Store) step(ctx context.Context, requestID, recipient string,
 		out, refusal = Request{}, nil
 		if !isOpenState(r.state) && r.state != RequestStateCompleted {
 			return ErrRequestClosed
+		}
+		if r.state == RequestStateRunning {
+			if err := lockRunningStep(ctx, tx); err != nil {
+				return err
+			}
+			now = s.now()
 		}
 		ev, lost, err := s.holdAuthority(ctx, tx, p, r, recipient, now)
 		if err != nil {
