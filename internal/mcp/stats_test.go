@@ -235,7 +235,7 @@ func TestStatsViewHasNoNetworkAndSpeaksTheBridge(t *testing.T) {
 			t.Errorf("embedded view missing %q", need)
 		}
 	}
-	if strings.Contains(statsViewHTML, "ui://mctl-stats/view-2.html") {
+	if strings.Contains(statsViewHTML, "ui://mctl-stats/view-2.html") || strings.Contains(statsViewHTML, "ui://mctl-stats/view-3.html") {
 		t.Error("stale stats view URI is still embedded")
 	}
 	if strings.Contains(statsViewHTML, "2025-06-18") {
@@ -447,7 +447,7 @@ func TestStatsDashboard_AdminAggregatesScopedData(t *testing.T) {
 	if d.Agents.Executions.Count != 2 || len(d.Agents.Ownership.Stuck) != 1 || d.Agents.Ownership.Stuck[0].HoursSinceProgress != 10 {
 		t.Fatalf("execs=%+v stuck=%+v", d.Agents.Executions, d.Agents.Ownership.Stuck)
 	}
-	if d.Agents.RecentRuns.Succeeded != 1 || d.Agents.RecentRuns.Failed != 1 || d.Agents.SkillsCount != 2 {
+	if !d.Agents.RecentRuns.Available || d.Agents.RecentRuns.Succeeded != 1 || d.Agents.RecentRuns.Failed != 1 || d.Agents.SkillsCount != 2 {
 		t.Fatalf("runs=%+v skills=%d", d.Agents.RecentRuns, d.Agents.SkillsCount)
 	}
 	if d.Platform.Operations.Count != 2 || d.Platform.Operations.ByScope["admin"] != 1 || d.Platform.Operations.ByRisk["high"] != 1 {
@@ -1025,7 +1025,7 @@ func TestStatsDashboard_PartialAgentRunsAreNotTotals(t *testing.T) {
 		d := decodeDash(t, callStats(t, srv.URL, nil))
 		srv.Close()
 		raw, _ := json.Marshal(d)
-		if d.Agents.RecentRuns.Total != 0 || !strings.Contains(string(raw), "history not listed") {
+		if d.Agents.RecentRuns.Available || d.Agents.RecentRuns.Total != 0 || !strings.Contains(string(raw), "history not listed") {
 			t.Errorf("%s: runs %+v, gaps %s", key, d.Agents.RecentRuns, raw)
 		}
 	}

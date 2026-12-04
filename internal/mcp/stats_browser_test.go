@@ -226,6 +226,47 @@ func TestStatsViewHostHarness(t *testing.T) {
 	})
 }
 
+// The view says that a run history was not read; it never shows its counts.
+func TestStatsViewShowsAnUnreadRunHistory(t *testing.T) {
+	bin := findChrome(t)
+	srv := httptest.NewServer(statsBrowserMux())
+	defer srv.Close()
+
+	opts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+3)
+	opts = append(opts, chromedp.DefaultExecAllocatorOptions[:]...)
+	opts = append(opts, chromedp.ExecPath(bin), chromedp.NoSandbox, chromedp.Flag("disable-dev-shm-usage", true))
+	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
+	defer allocCancel()
+	tabCtx, tabCancel := chromedp.NewContext(allocCtx)
+	defer tabCancel()
+	ctx, cancel := context.WithTimeout(tabCtx, 60*time.Second)
+	defer cancel()
+
+	openStatsHost(t, ctx, srv.URL, 1400, 900)
+	initMsg := waitHostMethod(t, ctx, "ui/initialize", 1)
+	hostPost(t, ctx, map[string]any{"jsonrpc": "2.0", "id": initMsg["id"], "result": statsInitResult("2026-01-26", "dark")})
+	waitHostMethod(t, ctx, "ui/notifications/initialized", 1)
+	for _, c := range []struct {
+		user string
+		runs statsRecentRuns
+		want string
+	}{
+		{"unread", statsRecentRuns{}, "Последние запуски: недоступно."},
+		{"read", statsRecentRuns{Available: true, Total: 2, Succeeded: 1, Failed: 1}, "Последние запуски: 1 succeeded, 1 failed из 2."},
+	} {
+		dash := statsBrowserSnapshot(c.user)
+		agents := emptyAgents()
+		agents.Available, agents.RecentRuns = true, c.runs
+		dash["agents"] = agents
+		hostPost(t, ctx, map[string]any{"jsonrpc": "2.0", "method": "ui/notifications/tool-result",
+			"params": map[string]any{"content": []any{}, "structuredContent": dash}})
+		waitViewText(t, ctx, "hdr-user", c.user)
+		if text := viewText(t, ctx, "ownership-summary"); !strings.Contains(text, c.want) {
+			t.Errorf("%s: %q does not say %q", c.user, text, c.want)
+		}
+	}
+}
+
 func findChrome(t *testing.T) string {
 	t.Helper()
 	if p := os.Getenv("CHROME_PATH"); p != "" {

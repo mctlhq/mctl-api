@@ -41,7 +41,7 @@ import (
 // embedded and makes no network requests of its own; live numbers arrive as
 // the structuredContent of mctl_stats_dashboard.
 const (
-	statsAppURI         = "ui://mctl-stats/view-3.html"
+	statsAppURI         = "ui://mctl-stats/view-4.html"
 	statsAppMIME        = "text/html;profile=mcp-app"
 	statsCollectBudget  = 20 * time.Second
 	statsStatusCap      = 40
@@ -120,7 +120,7 @@ Read-only aggregate for the caller's own teams: tenants, services with ArgoCD sy
 
 Non-admins only receive their own teams. Pass team or namespace to narrow further; omit both (or pass "all") for every team the caller may see.
 
-The interactive console is the MCP App at ui://mctl-stats/view-3.html. structuredContent matches that view; the text is a short summary for clients without a UI.`),
+The interactive console is the MCP App at ui://mctl-stats/view-4.html. structuredContent matches that view; the text is a short summary for clients without a UI.`),
 		mcplib.WithString("team",
 			mcplib.Description("Optional team (tenant) filter. Omit or pass \"all\" for every team the caller may see."),
 		),
@@ -992,6 +992,7 @@ func (s *Server) fetchAgents(ctx context.Context, loc *time.Location) (statsAgen
 		gaps = append(gaps, "Недавние запуски агентов недоступны: "+s.redactUpstream(err))
 	} else {
 		anyOK = true
+		a.RecentRuns.Available = true
 		a.RecentRuns.Total = len(runs.Items)
 		for _, item := range runs.Items {
 			switch strings.ToLower(item.Status) {
@@ -1877,9 +1878,12 @@ type statsStuck struct {
 }
 
 type statsRecentRuns struct {
-	Total     int `json:"total"`
-	Succeeded int `json:"succeeded"`
-	Failed    int `json:"failed"`
+	// Available is false if the run histories were not read in full; the
+	// counts then say nothing.
+	Available bool `json:"available"`
+	Total     int  `json:"total"`
+	Succeeded int  `json:"succeeded"`
+	Failed    int  `json:"failed"`
 }
 
 type statsEpic struct {
