@@ -81,7 +81,8 @@ func authorityLosses() map[string]func(e *inboxEnv, p Project, sender string, qu
 func TestPGDefinitiveLossVoids(t *testing.T) {
 	e := newInbox(t)
 	ctx := context.Background()
-	calls := []string{"status by sender", "status by recipient", "claim", "start", "stage", "preview", "approve", "status of a completed one"}
+	calls := []string{"status by sender", "status by recipient", "claim", "start", "stage", "preview", "approve",
+		"status of a completed one", "preview of a completed one", "preview of an expired draft"}
 	for loss, apply := range authorityLosses() {
 		for _, call := range calls {
 			// The recipient binding is the one loss that moves the recipient.
@@ -102,8 +103,11 @@ func TestPGDefinitiveLossVoids(t *testing.T) {
 			case "preview", "approve":
 				e.seedReply(r.ID, RequestStateAwaitingApproval)
 				digest = *e.replyDigest(r.ID)
-			case "status of a completed one":
+			case "status of a completed one", "preview of a completed one":
 				e.seedReply(r.ID, RequestStateCompleted)
+			case "preview of an expired draft":
+				e.seedReply(r.ID, RequestStateAwaitingApproval)
+				e.exec(`UPDATE collab_requests SET deadline = $2 WHERE id = $1`, r.ID, e.clock())
 			}
 			apply(e, p, b, query, ask)
 			var got Request
@@ -123,7 +127,7 @@ func TestPGDefinitiveLossVoids(t *testing.T) {
 				got, err = e.s.ApproveReply(ctx, r.ID, p.OwnerPrincipal, digest)
 			case "status of a completed one":
 				got, err = e.s.RequestStatus(ctx, r.ID, b)
-			case "preview":
+			case "preview", "preview of a completed one", "preview of an expired draft":
 				var preview ReplyPreview
 				preview, err = e.s.GetReplyPreviewFor(ctx, r.ID, p.OwnerPrincipal)
 				if !preview.AuthorityLost || preview.Cited != nil || preview.Project.Title != "" {

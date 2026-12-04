@@ -258,6 +258,16 @@ func TestPGStageReplyRefusals(t *testing.T) {
 			one(func(c *Citation) { c.SourceID = "\xff" })(in)
 			in.ClaimFence++
 		}, ErrCitationInvalid},
+		"content digest not UTF-8 under another fence": {func(in *ReplyInput) {
+			one(func(c *Citation) { c.ContentSHA256 = "\xff" })(in)
+			in.ClaimFence++
+		}, ErrCitationInvalid},
+		"range past exact integers under another fence": {func(in *ReplyInput) {
+			one(func(c *Citation) { c.EndLine = maxExactInteger + 1 })(in)
+			in.ClaimFence++
+		}, ErrCitationInvalid},
+		// No claim ever has this fence, so it is a shape and not a stale one.
+		"fence past exact integers": {func(in *ReplyInput) { in.ClaimFence = maxExactInteger + 1 }, ErrInvalid},
 		// State and fence come before content.
 		"prohibited text under another fence": {func(in *ReplyInput) { in.Text, in.ClaimFence = secret, in.ClaimFence+1 }, ErrStaleFence},
 	} {
@@ -512,6 +522,13 @@ func TestPGUnobservedAuthorityStopsReplies(t *testing.T) {
 			}
 			return err
 		},
+		"preview of a completed one": func() error {
+			got, err := e.s.GetReplyPreviewFor(ctx, done.ID, p.OwnerPrincipal)
+			if !reflect.DeepEqual(got, ReplyPreview{}) {
+				t.Errorf("a failed preview released %+v", got)
+			}
+			return err
+		},
 		"approve": func() error { _, err := e.s.ApproveReply(ctx, waiting.ID, p.OwnerPrincipal, digest); return err },
 		"approve replay": func() error {
 			_, err := e.s.ApproveReply(ctx, done.ID, p.OwnerPrincipal, doneDigest)
@@ -552,7 +569,7 @@ func TestPGUnobservedAuthorityStopsReplies(t *testing.T) {
 	for name, want := range map[string]error{"unreadable": boom, "invalid": ErrCitationInvalid} {
 		e.gate.onVerify(func([]Source, error) ([]Source, error) { return nil, want })
 		before := e.dump()
-		for _, call := range []string{"stage", "preview", "approve"} {
+		for _, call := range []string{"stage", "preview", "preview of a completed one", "approve"} {
 			if err := calls[call](); !errors.Is(err, want) {
 				t.Errorf("citations %s / %s: %v", name, call, err)
 			}
@@ -747,6 +764,19 @@ func TestPGRevokeVersusReply(t *testing.T) {
 			r, _ := e.awaiting(p, sender)
 			return r.ID, func() error {
 				got, err := e.s.GetReplyPreviewFor(ctx, r.ID, p.OwnerPrincipal)
+				if got.AuthorityLost && got.Cited != nil {
+					return errors.New("a lost preview cites")
+				}
+				return lostOr(got.Request, err)
+			}
+		}},
+		"preview completed": {after: ErrAuthorityLost, prepare: func(e *inboxEnv, p Project, sender string) (string, func() error) {
+			r, _ := e.completed(p, sender)
+			return r.ID, func() error {
+				got, err := e.s.GetReplyPreviewFor(ctx, r.ID, p.OwnerPrincipal)
+				if err == nil && !got.AuthorityLost && got.Request.Reply == nil {
+					return errors.New("a completed request previewed no reply")
+				}
 				if got.AuthorityLost && got.Cited != nil {
 					return errors.New("a lost preview cites")
 				}
