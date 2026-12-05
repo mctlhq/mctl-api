@@ -181,10 +181,10 @@ backups are outside the purge, and their retention has not been verified here.
    (`PATCH /api/v1/collab/projects/{id}` with `{"archived": true}` on the Connect
    host, while Connect is ready, as the owner, with a Connect access token of
    theirs). The next purge run, at start or within an hour, deletes its
-   documents. Archiving cannot be undone. No tool archives and no supported
-   client path for it exists yet: how a person obtains such a token outside their
-   MCP client is not defined. This is an open item for the rollback runbook
-   (M2-G); it has not been rehearsed.
+   documents. Archiving cannot be undone. No tool archives. The client path for
+   it is the operator script `scripts/archive-collab-project.sh --token-file`
+   in mctl-gitops, with a token from `mctl auth connect-login` (see "A Connect
+   token for operator scripts"). That path has not been rehearsed on production.
 3. With `COLLAB_ENABLED` not `"true"`, or with an image that has no snapshot purge,
    nothing is purged and retention is not enforced. Before the first retention
    ends (at most 30 days after a publication, 24 hours after a stage), restore a
@@ -313,8 +313,37 @@ a local stack and the clients got test bearer tokens, so neither
   not tried.
 - Interactive Codex was not tried.
 
-There is no supported way yet to put a Connect access token into a file for
-operator scripts.
+## A Connect token for operator scripts
+
+Scripts that call the Connect host themselves (`scripts/archive-collab-project.sh`
+and `scripts/smoke-agent-connect.sh`, both in mctl-gitops, take `--token-file`)
+need one access token whose audience is exactly `https://connect.mctl.ai/mcp`. The
+mctl CLI writes one:
+
+```bash
+mctl auth connect-login --token-file ./connect.token
+# Token file: /abs/path/connect.token
+# Expires: 2026-12-05T13:00:00Z
+scripts/archive-collab-project.sh PROJECT_ID --token-file ./connect.token
+rm ./connect.token
+```
+
+- The command opens the browser sign-in (`--no-browser` prints the URL instead).
+  It uses a loopback redirect on `127.0.0.1`, PKCE S256 and a client registered
+  dynamically for the run, and asks for the Connect resource and no scope. It
+  listens for one callback, with a 5 minute limit.
+- The file is created with mode 0600 in a directory that must already exist.
+  An existing file is refused unless `--overwrite` is given; a symlink is always
+  refused. The token is never printed and is not accepted as an argument.
+- The token is a credential for the signer's Connect account: anyone who reads
+  the file can call Connect as them until it expires (the API's access token
+  lifetime, `OAUTH_TOKEN_TTL`, 1 hour by default, at most 24 hours). It cannot be
+  renewed: no refresh token is written and the one the API issues is revoked. An
+  access token cannot be revoked early. Delete the file when the script has run,
+  keep it out of backups, repositories and shared directories.
+- The token has the Connect audience, so the main API refuses it
+  (`connectAudienceGate`). The helper checks the audience of what it receives
+  and writes nothing if it is not exactly the Connect resource.
 
 ## Onboarding steps
 
