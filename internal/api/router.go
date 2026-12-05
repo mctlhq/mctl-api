@@ -109,6 +109,11 @@ type Options struct {
 	// ReleaseWindows mounts the release window routes (sync-window write
 	// path, S1). Nil, or without a head reader, leaves them unmounted.
 	ReleaseWindows *ReleaseWindowOptions
+	// CloudflareApply mounts the cloudflare-apply grant on
+	// POST /api/v1/release/grants (kind cloudflare-apply) and its execute
+	// route. Nil leaves that kind unmounted. The approval page also needs
+	// ReleaseApproval.
+	CloudflareApply *CloudflareApplyOptions
 	// ReleaseApproval is the release approval page (mctl-api#1022 S2), the
 	// only place a release grant is decided. Mounted only when complete and
 	// ReleaseGrants is enabled.
@@ -522,6 +527,8 @@ type Handlers struct {
 	glovoAccessSelf *glovoAccessSelf
 	// releaseWindowApproval is the release window approval page; nil when not mounted.
 	releaseWindowApproval *windowDecider
+	// cloudflareApplyApproval is the cloudflare-apply grant page; nil when not mounted.
+	cloudflareApplyApproval *cloudflareApplyDecider
 }
 
 // NewRouter creates the HTTP router with all API routes.
@@ -572,6 +579,12 @@ func NewRouter(opts Options) http.Handler {
 	// deciders, required amr) and needs the window routes as well.
 	if opts.ReleaseApproval.enabled() && opts.ReleaseWindows.enabled() && opts.WorkItems != nil {
 		h.releaseWindowApproval = newWindowDecider(opts.ReleaseApproval)
+	}
+	// The cloudflare-apply page shares the release page's ZITADEL client,
+	// deciders and required amr. Its own callback has to be registered on
+	// that client.
+	if opts.ReleaseApproval.enabled() && opts.CloudflareApply.enabled() && opts.WorkItems != nil {
+		h.cloudflareApplyApproval = newCloudflareApplyDecider(opts.ReleaseApproval)
 	}
 	if opts.OAuthZitadel != nil {
 		h.oauthZitadel = &oauthZitadel{opts: opts.OAuthZitadel, lazyOIDCProvider: lazyOIDCProvider{issuer: opts.OAuthZitadel.Issuer}}
@@ -711,6 +724,12 @@ func NewRouter(opts Options) http.Handler {
 			r.Post(releaseWindowConfirmPath, h.handleReleaseWindowApprovalConfirm)
 			r.Get(releaseWindowPagePrefix+"{approval_ref}", h.handleReleaseWindowApprovalPage)
 			r.Get(releaseWindowRemovalPagePrefix+"{approval_ref}", h.handleReleaseWindowRemovalApprovalPage)
+		}
+		if h.cloudflareApplyApproval != nil {
+			r.Post(cloudflareApplyStartPath, h.handleCloudflareApplyApprovalStart)
+			r.Get(cloudflareApplyCallbackPath, h.handleCloudflareApplyApprovalCallback)
+			r.Post(cloudflareApplyConfirmPath, h.handleCloudflareApplyApprovalConfirm)
+			r.Get(cloudflareApplyPagePrefix+"{approval_ref}", h.handleCloudflareApplyApprovalPage)
 		}
 	})
 	r.Group(func(r chi.Router) {
@@ -901,9 +920,14 @@ func NewRouter(opts Options) http.Handler {
 			r.Get("/deploy/plans/{id}", h.GetDeployPlan)
 			r.Post("/deploy/plans/{id}/approval", h.RequestDeployApproval)
 			r.Post("/deploy/apply", h.DeployApply)
-			if h.opts.ReleaseGrants.enabled() && h.opts.WorkItems != nil {
+			if h.opts.WorkItems != nil && (h.opts.ReleaseGrants.enabled() || h.opts.CloudflareApply.enabled()) {
 				r.Post("/release/grants", h.RequestReleaseGrant)
-				r.Get("/release/grants", h.ListReleaseGrants)
+				if h.opts.ReleaseGrants.enabled() {
+					r.Get("/release/grants", h.ListReleaseGrants)
+				}
+				if h.opts.CloudflareApply.enabled() {
+					r.Post("/release/grants/{approval_id}/execute", h.ExecuteCloudflareApplyGrant)
+				}
 			}
 			if h.opts.ReleaseWindows.enabled() && h.opts.WorkItems != nil {
 				r.Post("/release/windows", h.RequestReleaseWindow)
