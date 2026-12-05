@@ -5,9 +5,9 @@ Slice M1b of mctl-api#1230 (issue mctl-api#1236). The parent specification is
 in mctl-gitops (merge commit `e3571ca5`). Later slices (M1a, M1c-M1e) append their
 own sections here.
 
-The first release that carries the M2 and M3 code and was meant for deployment is
-4.186.1. The 4.186.0 image was built but never deployed: its release ledger
-decision window lapsed.
+The first release that carries the M2 and M3 code and reaches deployment is
+4.186.2 or later. The 4.186.0 and 4.186.1 images were built but never deployed:
+their release ledger decision windows lapsed.
 
 ## Connect contract audit
 
