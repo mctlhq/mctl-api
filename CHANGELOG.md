@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.186.2](https://github.com/mctlhq/mctl-api/compare/4.186.1...4.186.2) (2026-12-05)
+
+
+### Miscellaneous Chores
+
+* **release:** record why 4.186.1 was never deployed ([b6ec1b1](https://github.com/mctlhq/mctl-api/commit/b6ec1b110c254f15d2fd0bf031972ceba854f496))
+
 ## [4.186.1](https://github.com/mctlhq/mctl-api/compare/4.186.0...4.186.1) (2026-12-05)
 
 
