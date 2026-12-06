@@ -105,6 +105,33 @@ type OIDCProviderSpec struct {
 	// proven GitHub identity, which becomes Identity.Customer (customer.go).
 	// A token that fails either check is refused.
 	CustomersOrgID string
+	// CustomersGoogle accepts a customers token whose identity hook proved
+	// a Google subject instead of a GitHub id (mctl-api#1079). It is never
+	// parsed from MCTL_OIDC_PROVIDERS: BuildFederationRegistry sets it from
+	// FederationProvidersConfig.CustomersGoogleOrgID, only on the entry of
+	// that customers organization. False refuses such a token as unproven.
+	CustomersGoogle bool
+	// SubjectAudiences accepts, for exactly one verified subject each, an
+	// audience the entry's Audiences do not list (mctl-api#963). A ZITADEL
+	// machine user signing in with its own key gets only the project id in
+	// aud, never the client id the entry enforces, and adding the project
+	// id to Audiences would accept it from every client that asks ZITADEL
+	// for the project audience scope, letting any relying party replay its
+	// users' tokens here. Keyed by subject, the audience proves nothing for
+	// anyone else. The signature, issuer and expiry are checked as for every
+	// token; only the audience decision differs.
+	SubjectAudiences map[string][]string
+	// ServiceSubjects names verified machine subjects that resolve to
+	// KindService although the entry itself is human, each pinned to one
+	// audience (the glovo consent gate needs a service identity on the one
+	// ZITADEL issuer). Exact subjects only, never a pattern and never read
+	// from token claims; the token must carry the pinned audience whatever
+	// the entry's enforcement says, and such an identity carries no groups
+	// and is never a customer: with CustomersOrgID set on the same entry it
+	// skips the resourceowner requirement and the customers resolution
+	// entirely, while every other subject keeps both.
+	// Empty means every identity has the entry's Kind, as before.
+	ServiceSubjects map[string]string
 }
 
 func (s OIDCProviderSpec) withDefaults() OIDCProviderSpec {
@@ -203,11 +230,25 @@ func (p *oidcProvider) Verify(ctx context.Context, raw string) (*Verified, error
 		return nil, fmt.Errorf("invalid %s JWT: %w", p.spec.Name, err)
 	}
 
+	subject, _ := stringClaim(tok.Claims, p.spec.SubjectClaim)
+	kind := p.spec.Kind
+	serviceAud, isServiceSubject := p.spec.ServiceSubjects[subject]
 	switch {
+	case isServiceSubject:
+		// A listed machine subject is accepted only on its own pinned
+		// audience, in audit mode too: the elevated kind is never granted on
+		// an audience mismatch.
+		if serviceAud == "" || !slices.Contains(tok.Audience, serviceAud) {
+			federationAudienceRejected.WithLabelValues(p.spec.Name).Inc()
+			return nil, fmt.Errorf("token audience %v does not include the audience pinned for this service subject", tok.Audience)
+		}
+		kind = KindService
 	case p.spec.SkipAudienceCheck:
 		federationAudienceCheckSkipped.WithLabelValues(p.spec.Name).Inc()
 	case audienceMatches(tok.Audience, p.spec.Audiences):
 		// Matched; nothing to count.
+	case audienceMatches(tok.Audience, p.spec.SubjectAudiences[subject]):
+		// An audience granted to this one subject (SubjectAudiences).
 	case p.spec.AudienceEnforcement == AudienceEnforce:
 		federationAudienceRejected.WithLabelValues(p.spec.Name).Inc()
 		return nil, fmt.Errorf("token audience %v not in configured audiences %v", tok.Audience, p.spec.Audiences)
@@ -215,7 +256,6 @@ func (p *oidcProvider) Verify(ctx context.Context, raw string) (*Verified, error
 		federationAudienceMismatch.WithLabelValues(p.spec.Name).Inc()
 	}
 
-	subject, _ := stringClaim(tok.Claims, p.spec.SubjectClaim)
 	var display string
 	for _, c := range p.spec.DisplayClaims {
 		if v, ok := stringClaim(tok.Claims, c); ok && v != "" {
@@ -277,13 +317,24 @@ func (p *oidcProvider) Verify(ctx context.Context, raw string) (*Verified, error
 		}
 	}
 
+	if isServiceSubject {
+		// A machine identity proves who it is, never a tenant or admin group.
+		groups = nil
+	}
+
 	var customer *CustomerProof
-	if p.spec.CustomersOrgID != "" {
-		customer, err = ReadCustomerProof(tok.Claims, p.spec.CustomersOrgID)
+	// A service subject never takes the customers path: it is a machine user
+	// of the issuer, whose JWT-profile token carries no resourceowner claim
+	// unless one is requested, and whose identity must never become a
+	// customer (no customers-org principal, no GitHub id). It was already
+	// accepted above only on its pinned audience. Every other subject of the
+	// entry still goes through the customers checks below, unchanged.
+	if p.spec.CustomersOrgID != "" && !isServiceSubject {
+		customer, err = ReadCustomerProofWith(tok.Claims, p.spec.CustomersOrgID, p.spec.CustomersGoogle)
 		if err != nil {
 			return nil, fmt.Errorf("%s token refused: %w", p.spec.Name, err)
 		}
-		if customer != nil && p.spec.Kind != KindHuman {
+		if customer != nil && kind != KindHuman {
 			return nil, fmt.Errorf("%s token refused: a customer is a person, but the entry's kind is %q", p.spec.Name, p.spec.Kind)
 		}
 		if customer != nil {
@@ -294,7 +345,7 @@ func (p *oidcProvider) Verify(ctx context.Context, raw string) (*Verified, error
 	}
 
 	return &Verified{
-		Identity: Identity{Provider: p.spec.Name, Issuer: tok.Issuer, Subject: subject, Display: display, Kind: p.spec.Kind, Customer: customer},
+		Identity: Identity{Provider: p.spec.Name, Issuer: tok.Issuer, Subject: subject, Display: display, Kind: kind, Customer: customer},
 		Claims:   Claims{Groups: groups},
 	}, nil
 }

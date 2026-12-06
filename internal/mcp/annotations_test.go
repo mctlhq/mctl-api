@@ -46,6 +46,7 @@ var recordedHints = map[string]hints{
 	"mctl_enable_tenant_skill":               {readOnly: false, destructive: false, idempotent: true},
 	"mctl_get_agent":                         {readOnly: true, destructive: false, idempotent: false},
 	"mctl_get_dev_loop":                      {readOnly: true, destructive: false, idempotent: false},
+	"mctl_get_dev_loop_approval":             {readOnly: true, destructive: false, idempotent: false},
 	"mctl_get_epic_status":                   {readOnly: true, destructive: false, idempotent: false},
 	"mctl_get_ready_work_items":              {readOnly: true, destructive: false, idempotent: false},
 	"mctl_plan_epic_wave":                    {readOnly: true, destructive: false, idempotent: false},
@@ -80,7 +81,12 @@ var recordedHints = map[string]hints{
 	"mctl_get_service_config":                {readOnly: true, destructive: false, idempotent: false},
 	"mctl_deploy_analyze":                    {readOnly: true, destructive: false, idempotent: true},
 	"mctl_deploy_plan":                       {readOnly: false, destructive: false, idempotent: false},
+	"mctl_promote_deployment":                {readOnly: false, destructive: false, idempotent: false},
+	"mctl_rollback_deployment":               {readOnly: false, destructive: false, idempotent: false},
 	"mctl_get_deploy_plan":                   {readOnly: true, destructive: false, idempotent: true},
+	"mctl_get_deployment":                    {readOnly: true, destructive: false, idempotent: true},
+	"mctl_request_deploy_approval":           {readOnly: false, destructive: false, idempotent: true},
+	"mctl_deploy_apply":                      {readOnly: false, destructive: false, idempotent: false},
 	"mctl_get_repo_binding":                  {readOnly: true, destructive: false, idempotent: true},
 	"mctl_get_service_logs":                  {readOnly: true, destructive: false, idempotent: false},
 	"mctl_get_service_status":                {readOnly: true, destructive: false, idempotent: false},
@@ -93,6 +99,9 @@ var recordedHints = map[string]hints{
 	"mctl_list_agent_versions":               {readOnly: true, destructive: false, idempotent: false},
 	"mctl_list_agents":                       {readOnly: true, destructive: false, idempotent: false},
 	"mctl_list_agent_assets":                 {readOnly: true, destructive: false, idempotent: false},
+	"mctl_get_sync_windows":                  {readOnly: true, destructive: false, idempotent: false},
+	"mctl_propose_release_window":            {readOnly: false, destructive: false, idempotent: false},
+	"mctl_propose_window_removal":            {readOnly: false, destructive: false, idempotent: false},
 	"mctl_get_agent_preflight":               {readOnly: true, destructive: false, idempotent: false},
 	"mctl_list_domains":                      {readOnly: true, destructive: false, idempotent: false},
 	"mctl_list_incidents":                    {readOnly: true, destructive: false, idempotent: false},
@@ -119,9 +128,11 @@ var recordedHints = map[string]hints{
 	"mctl_retire_service":                    {readOnly: false, destructive: true, idempotent: false},
 	"mctl_rollback_agent":                    {readOnly: false, destructive: true, idempotent: false},
 	"mctl_rollback_agent_binding":            {readOnly: false, destructive: true, idempotent: false},
+	"mctl_rollback_revision":                 {readOnly: false, destructive: true, idempotent: false},
 	"mctl_rollback_service":                  {readOnly: false, destructive: true, idempotent: false},
 	"mctl_scale_service":                     {readOnly: false, destructive: false, idempotent: true},
 	"mctl_set_agent_version_lifecycle":       {readOnly: false, destructive: true, idempotent: false},
+	"mctl_stats_dashboard":                   {readOnly: true, destructive: false, idempotent: false},
 	"mctl_sync_repos":                        {readOnly: false, destructive: false, idempotent: true},
 	"mctl_trigger_agents_run":                {readOnly: false, destructive: false, idempotent: false},
 	"mctl_trigger_approve":                   {readOnly: false, destructive: true, idempotent: true},
@@ -232,7 +243,12 @@ func TestEveryToolDeclaresBothHintsInSource(t *testing.T) {
 		if m == nil {
 			t.Fatalf("a NewTool call without a literal name: %.60q", block)
 		}
-		seen++
+		// The Connect registry's collaboration tools (collab.go) are not in
+		// the main registry, so not in the record; their hints are still
+		// checked here.
+		if !strings.Contains(m[1], "_collab_") {
+			seen++
+		}
 		if !strings.Contains(block, "WithReadOnlyHintAnnotation(") {
 			missing = append(missing, m[1]+": no readOnlyHint")
 		}
@@ -259,12 +275,12 @@ func TestEveryToolDeclaresBothHintsInSource(t *testing.T) {
 // spelled out so the allowlist can be copied rather than derived.
 func TestReadOnlyToolsAreTheRecordedSet(t *testing.T) {
 	want := []string{
-		"mctl_deploy_analyze", "mctl_get_repo_binding", "mctl_get_deploy_plan",
+		"mctl_deploy_analyze", "mctl_get_repo_binding", "mctl_get_deploy_plan", "mctl_get_deployment",
 		"mctl_erpact_list_sites", "mctl_erpact_site_status",
-		"mctl_get_agent", "mctl_get_commerce_budget", "mctl_get_commerce_receipt", "mctl_get_support_task", "mctl_get_dev_loop", "mctl_get_epic_status", "mctl_get_incident",
+		"mctl_get_dev_loop_approval", "mctl_get_agent", "mctl_get_commerce_budget", "mctl_get_commerce_receipt", "mctl_get_support_task", "mctl_get_dev_loop", "mctl_get_epic_status", "mctl_get_incident",
 		"mctl_get_lifecycle_ownership", "mctl_get_operation",
 		"mctl_get_ready_work_items", "mctl_get_resource_usage", "mctl_get_service_config", "mctl_get_service_logs", "mctl_get_service_pods", "mctl_list_namespace_events",
-		"mctl_get_review_gate", "mctl_get_service_status", "mctl_get_tenant", "mctl_get_usage_summary", "mctl_get_work_item", "mctl_get_workflow_logs",
+		"mctl_get_review_gate", "mctl_get_sync_windows", "mctl_get_service_status", "mctl_get_tenant", "mctl_get_usage_summary", "mctl_get_work_item", "mctl_get_workflow_logs",
 		"mctl_get_workflow_status", "mctl_incident_summary", "mctl_inspect_lifecycle_conflict",
 		"mctl_list_agent_assets", "mctl_list_agent_executions", "mctl_list_agent_versions", "mctl_list_agents", "mctl_list_commerce_invocations", "mctl_list_domains",
 		"mctl_list_incidents", "mctl_list_operations",
@@ -273,7 +289,7 @@ func TestReadOnlyToolsAreTheRecordedSet(t *testing.T) {
 		"mctl_list_tenants", "mctl_list_work_item_execution_requests", "mctl_list_work_item_executions", "mctl_list_work_item_intents",
 		"mctl_list_work_item_snapshots", "mctl_list_workflows", "mctl_plan_epic_wave",
 		"mctl_read_platform_skill",
-		"mctl_get_agent_preflight", "mctl_resolve_agent", "mctl_whoami",
+		"mctl_get_agent_preflight", "mctl_resolve_agent", "mctl_stats_dashboard", "mctl_whoami",
 	}
 	var got []string
 	for name, h := range recordedHints {

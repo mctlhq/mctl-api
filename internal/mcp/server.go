@@ -17,6 +17,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,7 @@ import (
 	"net/url"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,7 +46,19 @@ type Server struct {
 	publicURL  string // caller-facing base URL shown to users; never loopback
 	apiToken   string
 	httpClient *http.Client
-	mcpServer  *server.MCPServer
+	// connectExtraTools is a test hook: tools the isolated Connect registry
+	// registers besides its production set (none in M1b). Never set in
+	// production.
+	connectExtraTools func() []server.ServerTool
+	// connectTimeout is the deadline of one Connect loopback call.
+	connectTimeout time.Duration
+	// The Connect feature switches. connectBuilt records that a Connect
+	// registry was built, after which they can no longer change.
+	connectMu        sync.Mutex
+	connectBuilt     bool
+	connectSnapshots bool
+	connectInbox     bool
+	mcpServer        *server.MCPServer
 
 	// ownerChecker answers the tools/list filter for owner-only tools. Unset
 	// (stdio) means no filtering; see ownerOnlyToolFilter.
@@ -85,9 +99,10 @@ type Server struct {
 func NewServer(apiURL, apiToken string) *Server {
 	trimmed := strings.TrimRight(apiURL, "/")
 	return &Server{
-		apiURL:    trimmed,
-		publicURL: trimmed,
-		apiToken:  apiToken,
+		apiURL:         trimmed,
+		publicURL:      trimmed,
+		apiToken:       apiToken,
+		connectTimeout: ConnectCallTimeout,
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: tracingTransport{base: http.DefaultTransport},
@@ -157,16 +172,76 @@ func (s *Server) displayURL() string {
 // fully redact a loopback failure.
 var loopbackFragmentPattern = regexp.MustCompile(`(?i)(\[::1\]|127(?:\.\d{1,3}){3}|\blocalhost\b)(:\d+)?`)
 
-// redactUpstream strips the internal upstream base URL (and any loopback
-// address fragment that might otherwise leak through, e.g. from a dial error)
-// from an error message rendered to a caller. The full error is still
-// available to operators via server-side slog logging at the call site.
-func (s *Server) redactUpstream(err error) string {
-	if s.apiURL == "" {
-		return err.Error()
+// urlUserinfoPattern matches the "user:password@" part of a URL authority.
+// Upstream and transport errors quote the full request URL, so credentials
+// embedded in it would otherwise reach the MCP client.
+var urlUserinfoPattern = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@"']+@`)
+
+// internalHostPattern matches cluster-internal DNS names (*.svc,
+// *.cluster.local, *.internal) and RFC 1918 addresses, each with an optional
+// port.
+var internalHostPattern = regexp.MustCompile(
+	`(?i)(\b[a-z0-9-]+(\.[a-z0-9-]+)*\.(svc|cluster\.local|internal)\b|` +
+		`\b(10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})\b)(:\d+)?`)
+
+// redactErrorText strips from an error message rendered to a caller: the
+// internal upstream base URL, loopback address fragments (e.g. from a dial
+// error), credentials embedded in URLs and cluster-internal hosts. The full
+// error is still available to operators via server-side slog logging.
+func (s *Server) redactErrorText(msg string) string {
+	// Userinfo first: "http://user:pw@api-host:9000/x" does not contain the
+	// configured apiURL until the credentials are gone, so stripping them
+	// afterwards would leave the bare API address in the message.
+	msg = urlUserinfoPattern.ReplaceAllString(msg, "${1}")
+	if s.apiURL != "" {
+		msg = strings.ReplaceAll(msg, s.apiURL, "the mctl API")
 	}
-	msg := strings.ReplaceAll(err.Error(), s.apiURL, "the mctl API")
-	return loopbackFragmentPattern.ReplaceAllString(msg, "the mctl API")
+	msg = loopbackFragmentPattern.ReplaceAllString(msg, "the mctl API")
+	return internalHostPattern.ReplaceAllString(msg, "an internal host")
+}
+
+// redactUpstream renders err for a caller with redactErrorText applied.
+func (s *Server) redactUpstream(err error) string {
+	if err == nil {
+		return ""
+	}
+	return s.redactErrorText(err.Error())
+}
+
+// redactToolErrors is the one shared error path: every tool error result
+// (IsError) and every handler error passes through it, so no handler has to
+// remember to redact an upstream error it formats into its message (~85 sites
+// format "Failed to ...: %v" with the raw upstream error). Successful results
+// are untouched. Innermost middleware, so tracing sees the redacted text too.
+func (s *Server) redactToolErrors(next server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		res, err := next(ctx, req)
+		if err != nil {
+			if msg := s.redactErrorText(err.Error()); msg != err.Error() {
+				err = errors.New(msg)
+			}
+		}
+		if res == nil || !res.IsError {
+			return res, err
+		}
+		content := make([]mcplib.Content, len(res.Content))
+		for i, c := range res.Content {
+			switch t := c.(type) {
+			case mcplib.TextContent:
+				t.Text = s.redactErrorText(t.Text)
+				content[i] = t
+			case *mcplib.TextContent:
+				cp := *t
+				cp.Text = s.redactErrorText(cp.Text)
+				content[i] = &cp // keep the pointer type consumers may assert on
+			default:
+				content[i] = c
+			}
+		}
+		out := *res
+		out.Content = content
+		return &out, err
+	}
 }
 
 // NewStreamableHTTPHandler returns an HTTP handler that serves the MCP Streamable HTTP transport.
@@ -241,6 +316,9 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 		// Innermost, so a recovered panic flows back out through the tracing
 		// middleware as an error and the span is marked failed.
 		server.WithToolHandlerMiddleware(recoverToolPanic),
+		// Registered last, so innermost: redacts every tool error result
+		// before anything else sees it.
+		server.WithToolHandlerMiddleware(s.redactToolErrors),
 	)
 	s.mcpServer = srv
 
@@ -253,6 +331,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolListSignupRequests())
 	srv.AddTool(s.toolDecideSignupRequest())
 	srv.AddTool(s.toolSignupCapacity())
+	srv.AddTool(s.toolStatsDashboard())
 
 	// Read tools (safe, always available).
 	srv.AddTool(s.toolListTenants())
@@ -263,7 +342,12 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolDeployAnalyze())
 	srv.AddTool(s.toolGetRepoBinding())
 	srv.AddTool(s.toolDeployPlan())
+	srv.AddTool(s.toolPromoteDeployment())
+	srv.AddTool(s.toolRollbackDeployment())
 	srv.AddTool(s.toolGetDeployPlan())
+	srv.AddTool(s.toolGetDeployment())
+	srv.AddTool(s.toolRequestDeployApproval())
+	srv.AddTool(s.toolDeployApply())
 	srv.AddTool(s.toolListWorkflows())
 	srv.AddTool(s.toolGetWorkflowStatus())
 	srv.AddTool(s.toolGetResourceUsage())
@@ -295,6 +379,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolCancelCustomerDeletion())
 	srv.AddTool(s.toolSyncRepos())
 	srv.AddTool(s.toolRollbackService())
+	srv.AddTool(s.toolRollbackRevision())
 	srv.AddTool(s.toolCreatePreview())
 	srv.AddTool(s.toolDeletePreview())
 	srv.AddTool(s.toolAddCustomDomain())
@@ -325,6 +410,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolApproveDevLoop())
 	srv.AddTool(s.toolAbandonDevLoop())
 	srv.AddTool(s.toolGetDevLoop())
+	srv.AddTool(s.toolGetDevLoopApproval())
 	srv.AddTool(s.toolGetLifecycleOwnership())
 	srv.AddTool(s.toolInspectLifecycleConflict())
 	srv.AddTool(s.toolRequestLifecycleReconcile())
@@ -372,6 +458,9 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolListAgentVersions())
 	srv.AddTool(s.toolResolveAgent())
 	srv.AddTool(s.toolListAgentAssets())
+	srv.AddTool(s.toolGetSyncWindows())
+	srv.AddTool(s.toolProposeReleaseWindow())
+	srv.AddTool(s.toolProposeWindowRemoval())
 	srv.AddTool(s.toolGetAgentPreflight())
 	srv.AddTool(s.toolPromoteAgent())
 	srv.AddTool(s.toolRollbackAgent())
@@ -716,7 +805,10 @@ The service domain is auto-generated as {team_name}-{component_name}.{platform_d
 Custom domains can be added after deployment using mctl_add_custom_domain.
 For background workers, set component_type to 'worker-service' (no ingress).
 If the worker has no HTTP health endpoint, also set skip_health_check=true —
-otherwise the post-deploy check will fail waiting on a path that doesn't exist.
+otherwise the liveness/readiness probes will fail on a path that doesn't exist.
+The post-deploy health gate still runs: it checks that Argo CD is Synced and
+Healthy and that every pod runs the expected image digest, with no HTTP check
+for a service without a public host.
 
 Repository access for building:
 - Use mctl_list_repos(team) to see available repos, and mctl_sync_repos(team) to discover new ones.
@@ -765,7 +857,7 @@ Returns workflow_name. Poll mctl_get_workflow_status(workflow_name) to track pro
 			mcplib.Description("Secret environment variables, newline-separated KEY=value. Each key must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*); values are single-line. Stored in Vault, never echoed back in logs or responses."),
 		),
 		mcplib.WithString("skip_health_check",
-			mcplib.Description("Skip the post-deploy health check: 'true' or 'false' (default: false). Only set 'true' for a worker-service that has no HTTP health endpoint."),
+			mcplib.Description("Remove the liveness/readiness probes: 'true' or 'false' (default: false). Only set 'true' for a worker-service that has no HTTP health endpoint. It does NOT skip the post-deploy health gate, which checks the Argo CD sync and the running image digest for every service."),
 			mcplib.Enum("true", "false"),
 		),
 		mcplib.WithString("health_check_path",
@@ -814,6 +906,10 @@ Returns workflow_name. Poll mctl_get_workflow_status(workflow_name) to track pro
 			} else {
 				params["host"] = "auto"
 			}
+		}
+		// The registry's host pattern is lowercase with no root dot.
+		if h := params["host"]; h != "" {
+			params["host"] = normalizeDomain(h)
 		}
 		// When update-config explicitly passes empty env_vars/secret_env_vars,
 		// use __CLEAR__ sentinel so the workflow clears existing values
@@ -888,9 +984,10 @@ Returns workflow_name. Poll mctl_get_workflow_status(workflow_name) to track pro
 		mcplib.WithString("quota_pods",
 			mcplib.Description("Maximum pods (default: 10)"),
 		),
-		// String, not boolean: extractStringParams drops non-string arguments
-		// and ValidateInput matches against the registry's string enum, so a
-		// boolean here would be silently discarded and the default applied.
+		// String, not boolean: ValidateInput matches against the registry's
+		// string enum, and the advertised contract is "true" or "false".
+		// extractStringParams coerces a JSON boolean to the same text, so a
+		// client that sends one still gets the value it asked for.
 		mcplib.WithString("allow_internet_egress",
 			mcplib.Enum("true", "false"),
 			mcplib.Description(`Allow outbound internet egress from this workspace's pods: "true" or "false" (default: "true")`),
@@ -1686,6 +1783,7 @@ func (s *Server) toolRemoveCustomDomain() (mcplib.Tool, server.ToolHandlerFunc) 
 		}
 		team, _ := args["team"].(string)
 		service, _ := args["service"].(string)
+		team, service = normalizeIdentifier(team), normalizeIdentifier(service)
 		domain, _ := args["domain"].(string)
 
 		// Prefer deleting the registered row: DELETE /api/v1/domains/{id}
@@ -1749,7 +1847,7 @@ func (s *Server) toolRemoveCustomDomain() (mcplib.Tool, server.ToolHandlerFunc) 
 			return mcplib.NewToolResultError(fmt.Sprintf("Failed to remove domain: %v", err)), nil
 		}
 		if listWarn != nil {
-			return mcplib.NewToolResultText(fmt.Sprintf("%s\n\nNote: could not consult the domains registry to check for a row to clean up (%v) — this triggered the removal workflow directly without confirming whether a registry row exists for this hostname.", string(body), listWarn)), nil
+			return mcplib.NewToolResultText(fmt.Sprintf("%s\n\nNote: could not consult the domains registry to check for a row to clean up (%v) — this triggered the removal workflow directly without confirming whether a registry row exists for this hostname.", string(body), s.redactUpstream(listWarn))), nil
 		}
 		return mcplib.NewToolResultText(string(body)), nil
 	}
@@ -1757,10 +1855,17 @@ func (s *Server) toolRemoveCustomDomain() (mcplib.Tool, server.ToolHandlerFunc) 
 	return tool, handler
 }
 
+// normalizeIdentifier mirrors normalizeIdentifier in internal/api: trim and
+// lowercase a team or service name.
+func normalizeIdentifier(s string) string {
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 // normalizeDomain mirrors normalizeHostname in internal/api: lowercase,
 // trim surrounding whitespace, strip a root dot. Every hostname this
-// package submits to a domain workflow goes through it, because the
-// registry patterns on those parameters accept only that form.
+// package submits to a workflow (domain workflows and the deploy-service
+// host) goes through it, because the registry patterns on those parameters
+// accept only that form.
 func normalizeDomain(domain string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 }
@@ -1790,6 +1895,7 @@ func (s *Server) toolVerifyDomain() (mcplib.Tool, server.ToolHandlerFunc) {
 		args := req.GetArguments()
 		team, _ := args["team"].(string)
 		service, _ := args["service"].(string)
+		team, service = normalizeIdentifier(team), normalizeIdentifier(service)
 		// List domains to find IDs, then verify each
 		path := "/api/v1/domains?team=" + url.QueryEscape(team) + "&service=" + url.QueryEscape(service)
 		body, err := s.apiGet(ctx, path)
@@ -1981,6 +2087,56 @@ Returns workflow_name. Poll mctl_get_workflow_status(workflow_name) to track pro
 		body, err := s.apiPost(ctx, "/api/v1/operations/rollback-service/execute", params)
 		if err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("Failed to rollback service: %v", err)), nil
+		}
+		return mcplib.NewToolResultText(string(body)), nil
+	}
+
+	return tool, handler
+}
+
+func (s *Server) toolRollbackRevision() (mcplib.Tool, server.ToolHandlerFunc) {
+	tool := mcplib.NewTool("mctl_rollback_revision",
+		mcplib.WithTitleAnnotation("Rollback To Deployment"),
+		mcplib.WithReadOnlyHintAnnotation(false),
+		mcplib.WithDestructiveHintAnnotation(true),
+		mcplib.WithIdempotentHintAnnotation(false),
+		mcplib.WithDescription(`Roll a service back to the state of an earlier deployment.
+
+Restores the whole values.yaml, image digest included, as it was at that
+deployment's gitops commit, then runs the health gate. Unlike mctl_rollback_service
+it does not just change image.tag.
+
+The deployment (mctl_get_deployment) must belong to the same team and service,
+have succeeded, been observed healthy, and carry its commit and digest;
+otherwise nothing is changed. Returns workflow_name. Poll
+mctl_get_workflow_status(workflow_name) to track progress.`),
+		mcplib.WithString("team_name",
+			mcplib.Required(),
+			mcplib.Description("Team name that owns the service"),
+		),
+		mcplib.WithString("component_name",
+			mcplib.Required(),
+			mcplib.Description("Service name to roll back"),
+		),
+		mcplib.WithString("deployment_id",
+			mcplib.Required(),
+			mcplib.Description("Deployment id (dep_...) to restore, from mctl_get_deployment"),
+		),
+		mcplib.WithString("confirm",
+			mcplib.Description("Type \"yes\" to confirm — only after showing the user what will happen and receiving explicit agreement."),
+		),
+	)
+
+	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		args := req.GetArguments()
+		if r := requireConfirm(args, fmt.Sprintf("roll back service %q in team %q to deployment %q", args["component_name"], args["team_name"], args["deployment_id"])); r != nil {
+			return r, nil
+		}
+		params := extractStringParams(args)
+		delete(params, "confirm")
+		body, err := s.apiPost(ctx, "/api/v1/operations/rollback-revision/execute", params)
+		if err != nil {
+			return mcplib.NewToolResultError(fmt.Sprintf("Failed to roll back to the deployment: %v", err)), nil
 		}
 		return mcplib.NewToolResultText(string(body)), nil
 	}
@@ -2608,7 +2764,7 @@ func (s *Server) promptPlatformSkill() (mcplib.Prompt, server.PromptHandlerFunc)
 		}
 		body, err := s.apiGet(ctx, "/api/v1/platform-skills/"+url.PathEscape(name))
 		if err != nil {
-			return nil, fmt.Errorf("failed to read platform skill %q: %w", name, err)
+			return nil, fmt.Errorf("failed to read platform skill %q: %s", name, s.redactUpstream(err))
 		}
 		var skill struct {
 			Metadata struct {
@@ -2618,7 +2774,7 @@ func (s *Server) promptPlatformSkill() (mcplib.Prompt, server.PromptHandlerFunc)
 			Content string `json:"content"`
 		}
 		if err := json.Unmarshal(body, &skill); err != nil {
-			return nil, fmt.Errorf("failed to parse platform skill %q: %w", name, err)
+			return nil, fmt.Errorf("failed to parse platform skill %q: %s", name, s.redactUpstream(err))
 		}
 		description := skill.Metadata.Description
 		if description == "" {
@@ -2722,9 +2878,24 @@ func (s *Server) doRequest(req *http.Request, token string) ([]byte, error) {
 
 	if resp.StatusCode >= 400 {
 		var apiErr struct {
-			Error string `json:"error"`
+			Error   string `json:"error"`
+			Code    string `json:"code"`
+			Details struct {
+				DecideURL string `json:"decide_url"`
+			} `json:"details"`
 		}
 		if json.Unmarshal(body, &apiErr) == nil && apiErr.Error != "" {
+			// A decide_page_required refusal (a DevLoop approval or a
+			// proposal approve from a bearer token) is only useful with its
+			// code and the decide page link the person must open, so both
+			// are kept rather than reduced to the message.
+			if apiErr.Code == "decide_page_required" {
+				msg := apiErr.Code + ": " + apiErr.Error
+				if apiErr.Details.DecideURL != "" {
+					msg += " decide_url: " + apiErr.Details.DecideURL
+				}
+				return nil, fmt.Errorf("%s", msg)
+			}
 			return nil, fmt.Errorf("%s", apiErr.Error)
 		}
 		return nil, fmt.Errorf("API returned %d: %s", resp.StatusCode, string(body))
@@ -2733,11 +2904,32 @@ func (s *Server) doRequest(req *http.Request, token string) ([]byte, error) {
 	return body, nil
 }
 
+// extractStringParams flattens tool arguments into the string map the REST
+// layer takes. Every numeric and boolean parameter on this surface is
+// advertised as a string, but clients that honour the intent of the
+// parameter (limit, dry_run, ttl_hours) send a JSON number or boolean.
+// Dropping those silently turned `dry_run: true` into "flag absent" and
+// `limit: 5` into "no limit", so scalars are coerced to the text a string
+// client would have sent. Values that are not scalars (objects, arrays,
+// null) are still dropped: they have no faithful single-string form.
 func extractStringParams(args map[string]any) map[string]string {
 	result := make(map[string]string, len(args))
 	for k, v := range args {
-		if s, ok := v.(string); ok {
-			result[k] = s
+		switch t := v.(type) {
+		case string:
+			result[k] = t
+		case bool:
+			result[k] = strconv.FormatBool(t)
+		case float64:
+			result[k] = strconv.FormatFloat(t, 'f', -1, 64)
+		case float32:
+			result[k] = strconv.FormatFloat(float64(t), 'f', -1, 32)
+		case int:
+			result[k] = strconv.Itoa(t)
+		case int64:
+			result[k] = strconv.FormatInt(t, 10)
+		case json.Number:
+			result[k] = t.String()
 		}
 	}
 	return result
@@ -2844,7 +3036,7 @@ Admin-only. Returns workflow_name.`),
 		mcplib.WithString("service",
 			mcplib.Required(),
 			mcplib.Description("Which service-agent to run"),
-			mcplib.Enum("mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents"),
+			mcplib.Enum(operations.MctlAgentsSingleServiceServices()...),
 		),
 	)
 	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
@@ -2901,7 +3093,7 @@ Optional service/slug filters narrow the run scope. There is no force or unbound
 Admin-only. Returns workflow_name; poll mctl_get_workflow_status or mctl_list_recent_agent_runs for progress.`),
 		mcplib.WithString("service",
 			mcplib.Description("Optional. Filter to one service. Leave empty to consider all services."),
-			mcplib.Enum("", "mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"),
+			mcplib.Enum(operations.MctlAgentsServiceEnum()...),
 		),
 		mcplib.WithString("slug",
 			mcplib.Description("Optional. Filter to one proposal slug (across services unless service is also set)."),
@@ -2942,7 +3134,7 @@ Admin-only. Returns workflow_name; poll mctl_get_workflow_status or mctl_list_re
 			// shepherd PRs); the shepherd must drive those to merge too.
 			// Keep aligned with internal/operations/registry.go entry for
 			// `mctl-agents-shepherd` and with the implementer's enum.
-			mcplib.Enum("", "mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"),
+			mcplib.Enum(operations.MctlAgentsServiceEnum()...),
 		),
 		mcplib.WithString("slug",
 			mcplib.Description("Optional. Filter to one proposal slug (across services unless service is also set)."),
@@ -2987,7 +3179,7 @@ Optional service filter narrows the sweep; dry_run=true prints every decision an
 Admin-only.`),
 		mcplib.WithString("service",
 			mcplib.Description("Optional. Reconcile only this service. Leave empty to sweep every service."),
-			mcplib.Enum("", "mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"),
+			mcplib.Enum(operations.MctlAgentsServiceEnum()...),
 		),
 		mcplib.WithString("dry_run",
 			mcplib.Description("Set to 'true' to print every would-be flip without writing .status.yaml or opening any PR. Default 'false'."),
@@ -3063,18 +3255,20 @@ Admin-only. Returns a link to the workflow's run list — the dispatch API retur
 
 func (s *Server) toolTriggerApprove() (mcplib.Tool, server.ToolHandlerFunc) {
 	tool := mcplib.NewTool("mctl_trigger_approve",
-		mcplib.WithTitleAnnotation("Approve mctl-agents proposal"),
+		mcplib.WithTitleAnnotation("Approve mctl-agents proposal (break-glass only)"),
 		// Destructive: authorizes the Tier 2 implementer to spend a model
 		// attempt and open a PR for the approved proposal, same class as
 		// toolTriggerImplementer and toolTriggerShepherd.
 		mcplib.WithReadOnlyHintAnnotation(false),
 		mcplib.WithDestructiveHintAnnotation(true),
 		mcplib.WithIdempotentHintAnnotation(true),
-		mcplib.WithDescription(`Approve one proposal: flip platform-gitops/agents-state/<service>/proposals/<slug>/.status.yaml from proposed to accepted via a gitops commit, recording the approver identity.
+		mcplib.WithDescription(`Break-glass only: flip platform-gitops/agents-state/<service>/proposals/<slug>/.status.yaml from proposed to accepted via a gitops commit, recording the approver identity. This tool does not approve a proposal on a normal server.
 
-This is the automated form of the old manual .status.yaml edit; the Tier 2 implementer only picks up accepted proposals. Idempotent on already-accepted proposals; any other status fails.
+A proposal is approved on the DevLoop decide page only (owner decision 2026-11-18): a bearer token cannot prove a person decided, because AI clients hold it too. So this call is refused with 403 decide_page_required unless the server's break-glass DEVLOOP_BEARER_APPROVE_ENABLED is on, and even then only for a human admin acting directly. The refusal names the proposal's DevLoop workflow_id and, when its grant is pending and the page is enabled, the decide_url.
 
-This is distinct from mctl_approve_dev_loop, which signals a running Temporal DevLoopWorkflow (POST /api/v1/agents/dev-loop/{workflow_id}/approve) instead of touching .status.yaml directly. If the proposal was started via use_temporal on mctl_trigger_issue (i.e. it has a live DevLoopWorkflow), use mctl_approve_dev_loop instead — calling this operation directly would race the DevLoop's own eventual approve call, though it is safely idempotent if it lands on an already-accepted proposal.
+To get a proposal approved: call mctl_get_dev_loop_approval for its DevLoop, give the person its decide_url and ask them to open it. The page has them sign in fresh to ZITADEL with a second factor and approve or reject there; the DevLoop then flips the proposal itself. Do not open the link for them, never call this tool on your own initiative, and never to relay a "yes", "approve" or "go ahead" typed in chat.
+
+Under the break-glass this is the automated form of the old manual .status.yaml edit; the Tier 2 implementer only picks up accepted proposals. Idempotent on already-accepted proposals; any other status fails. It is distinct from mctl_approve_dev_loop, which signals a running Temporal DevLoopWorkflow; for a proposal with a live DevLoopWorkflow, calling this operation would race the DevLoop's own approve, though it is idempotent if it lands on an already-accepted proposal.
 
 The approver parameter is optional: if omitted, the server defaults it to the authenticated caller's identity.
 
@@ -3082,13 +3276,13 @@ expected_content_digest is required: the digest of the proposal content you revi
 
 Cost: none (no model).
 Duration: <1 minute.
-Result: .status.yaml for the one named proposal flips to accepted in mctl-gitops main.
+Result: under the break-glass, .status.yaml for the one named proposal flips to accepted in mctl-gitops main.
 
-Admin-only.`),
+Human admins only, acting directly, and only under the break-glass; a service or agent credential is refused either way.`),
 		mcplib.WithString("service",
 			mcplib.Required(),
 			mcplib.Description("Service owning the proposal."),
-			mcplib.Enum("mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"),
+			mcplib.Enum(operations.MctlAgentsServices()...),
 		),
 		mcplib.WithString("slug",
 			mcplib.Required(),
@@ -3127,7 +3321,9 @@ func (s *Server) toolTriggerIssue() (mcplib.Tool, server.ToolHandlerFunc) {
 
 Given a GitHub issue URL under the mctlhq org, the investigator reads the issue, clones the target repo read-only to ground the design in real code, and writes requirements.md / design.md / tasks.md plus a .status.yaml (status=proposed) under platform-gitops/agents-state/<service>/proposals/<slug>/. It then comments the proposal link back on the issue.
 
-The proposal stops at status=proposed and awaits human approval — review the spec, then approve it (the dev-loop approve signal, or the mctl-agents-approve operation, flips .status.yaml to 'accepted') before the Tier 2 implementer (mctl_trigger_implementer) picks it up. No PR is opened by this step.
+The proposal stops at status=proposed and awaits human approval — a person approves it on the DevLoop decide page (hand them the decide_url from mctl_get_dev_loop_approval; the DevLoop then flips .status.yaml to 'accepted') before the Tier 2 implementer (mctl_trigger_implementer) picks it up. No PR is opened by this step.
+
+Only when the server runs with MCTL_SUBMIT_CREATES_EXECUTION=on (off by default): the server first records the run as an execution of the issue's work item (opening the item if the issue has none) and passes its ids to the workflow; if that cannot be done nothing is submitted, and a second trigger while the issue's previous run is still open is refused (409 execution_active). With the switch off, the run is submitted without a server-created execution.
 
 Cost: ~$3 (subscription quota).
 Duration: ~5-10 minutes.
@@ -3174,15 +3370,21 @@ func (s *Server) toolApproveDevLoop() (mcplib.Tool, server.ToolHandlerFunc) {
 		mcplib.WithReadOnlyHintAnnotation(false),
 		mcplib.WithDestructiveHintAnnotation(false),
 		mcplib.WithIdempotentHintAnnotation(false),
-		mcplib.WithDescription(`Send the durable Temporal "approve" signal to an EXISTING DevLoopWorkflow execution.
+		mcplib.WithDescription(`Re-send the durable Temporal "approve" signal for a DevLoopWorkflow grant a person ALREADY approved on the DevLoop decide page. This tool does not decide a DevLoop approval.
+
+A DevLoop approval is decided on the DevLoop decide page only (owner decision 2026-11-18): a bearer token cannot prove a person decided, because AI clients hold it too. So this call is refused with 403 decide_page_required when it would decide -- approve a pending grant, or record an approval for a loop with no grant -- unless the server's break-glass DEVLOOP_BEARER_APPROVE_ENABLED is on. The refusal carries details.decide_url when the grant is pending and the page is enabled.
+
+To get a proposal decided: call mctl_get_dev_loop_approval, give the person its decide_url and ask them to open it. The page has them sign in fresh to ZITADEL with a second factor and approve or reject there. Do not open the link for them, and never relay a "yes", "approve" or "go ahead" typed in chat: a chat message is not a signed-in decision. Without a decide_url the grant is not pending or the page is not enabled on this server; say so instead of trying to approve.
+
+The one remaining use: the grant is already in state "approved" (decided on the page) but the run did not get the signal, for example because the signal failed after the decision was recorded. Then this call re-sends the grant's approval_ref and decides nothing; bind it with approval.decided_context_digest as binding_context_digest.
 
 This calls the same handler/path as the REST endpoint (POST /api/v1/agents/dev-loop/{workflow_id}/approve) and the Temporal CLI signal — it does NOT start a new workflow, and it does NOT edit a proposal's .status.yaml directly.
 
-This is distinct from the standalone mctl-agents-approve REST operation, which directly mutates a proposal's .status.yaml outside DevLoop's ownership (the gitops-file path used when a proposal was not started via use_temporal on mctl_trigger_issue). Use this tool only for workflow_ids returned by mctl_trigger_issue with use_temporal=true or by mctl_get_workflow_status for a dev-loop-* workflow.
+This is distinct from the standalone mctl-agents-approve REST operation (mctl_trigger_approve), which directly mutates a proposal's .status.yaml outside DevLoop's ownership and, like a bearer decision here, is refused with 403 decide_page_required unless the break-glass is on. Use this tool only for workflow_ids returned by mctl_trigger_issue with use_temporal=true or by mctl_get_workflow_status for a dev-loop-* workflow.
 
 To approve with amendments, edit the proposal's requirements.md, design.md or tasks.md on mctl-gitops main through a PR before approving. The edit supersedes the pending grant, and the loop asks for a decision on the new one; approve that, and the implementer works from the amended files. The reason argument does not carry amendments, and neither does an @MCTL reinvestigate comment (mctlhq/mctl-agents#729).
 
-Human admins only, acting directly: a service or agent credential is refused 403 (mctl-api#571). Requires the server's Temporal client to be configured — returns 503 otherwise.`),
+Human admins only, acting directly: a service or agent credential is refused 403 (mctl-api#571), break-glass or not. Requires the server's Temporal client to be configured — returns 503 otherwise.`),
 		mcplib.WithString("workflow_id",
 			mcplib.Required(),
 			mcplib.Description("The DevLoopWorkflow's Temporal workflow ID, e.g. dev-loop-mctlhq-mctl-telegram-296."),
@@ -3195,13 +3397,13 @@ Human admins only, acting directly: a service or agent credential is refused 403
 		),
 		// The optional binding (mctl-api#869): all three or none.
 		mcplib.WithString("binding_approval_ref",
-			mcplib.Description("Optional binding. The aar_ id of the grant you were shown. Send all three binding_* arguments or none; only that grant is decided, never the newest."),
+			mcplib.Description("Optional binding. The aar_ id of the grant you were shown (approval.id from mctl_get_dev_loop_approval). Send all three binding_* arguments or none; only that grant is decided, never the newest."),
 		),
 		mcplib.WithString("binding_context_digest",
-			mcplib.Description("Optional binding. decision_context.context_digest of that grant at render time."),
+			mcplib.Description("Optional binding. decision_context.context_digest of that grant at render time, as mctl_get_dev_loop_approval returns it."),
 		),
 		mcplib.WithString("binding_content_digest",
-			mcplib.Description("Optional binding. The grant's artifact_hash (proposal content digest) at render time."),
+			mcplib.Description("Optional binding. The grant's artifact_hash (proposal content digest) at render time: approval.artifact_hash from mctl_get_dev_loop_approval."),
 		),
 	)
 	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
@@ -3320,12 +3522,79 @@ Admin-only. Requires the server's Temporal client to be configured — returns 5
 	return tool, handler
 }
 
+func (s *Server) toolGetDevLoopApproval() (mcplib.Tool, server.ToolHandlerFunc) {
+	tool := mcplib.NewTool("mctl_get_dev_loop_approval",
+		mcplib.WithTitleAnnotation("Read a DevLoopWorkflow's approval grant"),
+		mcplib.WithReadOnlyHintAnnotation(true),
+		mcplib.WithDestructiveHintAnnotation(false),
+		mcplib.WithDescription(`Read-only: the approval grant a bound mctl_approve_dev_loop of this DevLoopWorkflow would decide, so a reviewer can verify what they are about to bind to. Wraps GET /api/v1/agents/dev-loop/{workflow_id}/approval (mctl-api#936). It decides nothing and sends no signal.
+
+Returns: workflow_id, approval (id, state, artifact_hash, expires_at and the rest of the grant), decision_context (context_digest, context_complete, missing_fields) and, while the grant is pending and the DevLoop decide page is enabled, decide_url. This is the newest grant of the run's one open execution, in any state; superseded grants are not returned because they cannot be decided.
+
+The binding_* arguments of mctl_approve_dev_loop come from here: binding_approval_ref = approval.id, binding_context_digest = decision_context.context_digest, binding_content_digest = approval.artifact_hash. A parked loop can supersede its grant at any time, so read it right before deciding; only a grant in state "pending" with context_complete true can be newly approved. For a grant already in state "approved" (re-sending after a lost signal), the approve compares against the digest recorded at the decision, so use approval.decided_context_digest as binding_context_digest there.
+
+An error that says the grant state is UNKNOWN means the read failed, not that no grant is pending. Only the error that says no approval grant exists is proven absence.
+
+decide_url is how a person decides this grant: give it to them and ask them to open it. The page has them sign in to ZITADEL fresh, with a second factor, and approve or reject exactly this grant. You do not decide: mctl_approve_dev_loop refuses to decide a pending grant (403 decide_page_required) unless the server's break-glass is on, and even then do not call it on your own initiative or to relay a "yes" from chat. No decide_url means the grant is not pending or the page is not enabled on this server.
+
+A human admin reads every grant and the requesting service its own; everyone else is refused 403.`),
+		mcplib.WithString("workflow_id",
+			mcplib.Description("The DevLoopWorkflow's Temporal workflow ID, e.g. dev-loop-mctlhq-mctl-telegram-296. Provide this or issue_url, not both."),
+		),
+		mcplib.WithString("issue_url",
+			mcplib.Description("Full GitHub issue URL under the mctlhq org, e.g. https://github.com/mctlhq/mctl-telegram/issues/123. The workflow_id is derived from it. Provide this or workflow_id, not both."),
+		),
+	)
+	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		workflowID := strings.TrimSpace(stringArg(req, "workflow_id"))
+		issueURL := strings.TrimSpace(stringArg(req, "issue_url"))
+		switch {
+		case workflowID != "" && issueURL != "":
+			return mcplib.NewToolResultError("provide workflow_id or issue_url, not both"), nil
+		case workflowID == "" && issueURL == "":
+			return mcplib.NewToolResultError("missing required argument: workflow_id or issue_url"), nil
+		case issueURL != "":
+			derived, err := temporalclient.WorkflowIDForIssueURL(issueURL)
+			if err != nil {
+				return mcplib.NewToolResultError(fmt.Sprintf("invalid issue_url: %v", err)), nil
+			}
+			workflowID = derived
+		}
+		body, status, err := s.apiGetStatus(ctx, "/api/v1/agents/dev-loop/"+url.PathEscape(workflowID)+"/approval")
+		if err != nil {
+			return mcplib.NewToolResultError(fmt.Sprintf("Grant state is UNKNOWN, the read failed: %v", err)), nil
+		}
+		var parsed struct {
+			Code     string `json:"code"`
+			Error    string `json:"error"`
+			Approval struct {
+				ID string `json:"id"`
+			} `json:"approval"`
+		}
+		decodeErr := json.Unmarshal(body, &parsed)
+		switch {
+		// Only the API's typed code is proven absence: a bare 404 can be a
+		// server that does not have this route yet.
+		case status == http.StatusNotFound && decodeErr == nil && parsed.Code == "approval_grant_missing":
+			return mcplib.NewToolResultError("No approval grant exists to decide: " + parsed.Error), nil
+		case status == http.StatusOK && decodeErr == nil && parsed.Approval.ID != "":
+			return mcplib.NewToolResultText(string(body)), nil
+		case status == http.StatusOK:
+			return mcplib.NewToolResultError("Grant state is UNKNOWN: the API answered 200 without a readable grant."), nil
+		case decodeErr == nil && parsed.Error != "":
+			return mcplib.NewToolResultError(fmt.Sprintf("Grant state is UNKNOWN (HTTP %d): %s", status, parsed.Error)), nil
+		}
+		return mcplib.NewToolResultError(fmt.Sprintf("Grant state is UNKNOWN (HTTP %d).", status)), nil
+	}
+	return tool, handler
+}
+
 func (s *Server) toolListRecentAgentRuns() (mcplib.Tool, server.ToolHandlerFunc) {
 	tool := mcplib.NewTool("mctl_list_recent_agent_runs",
 		mcplib.WithTitleAnnotation("Recent mctl-agents runs"),
 		mcplib.WithReadOnlyHintAnnotation(true),
 		mcplib.WithDestructiveHintAnnotation(false),
-		mcplib.WithDescription(`List the most recent mctl-agents triggers (up to 10): scheduled cron runs and operator-initiated submissions, merged and sorted newest-first. Each item includes operation, mode, service (for single-service runs), status, who triggered it (user id or "cron"), timestamp, and a "source" field of "cron" or "operator" so the caller can distinguish autonomous schedule firings from manual triggers. Admin-only.`),
+		mcplib.WithDescription(`List the most recent mctl-agents triggers (up to 10): scheduled cron runs and operator-initiated submissions, merged and sorted newest-first. Each item includes operation, mode, service (for single-service runs), status, who triggered it (user id or "cron"), timestamp, and a "source" field of "cron" or "operator" so the caller can distinguish autonomous schedule firings from manual triggers. If one of the two histories could not be read, the answer holds the other and names the missing one in "operatorHistoryError" or "cronHistoryError": the list is then not complete. Admin-only.`),
 	)
 	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		body, err := s.apiGet(ctx, "/api/v1/agent-runs")
@@ -3461,6 +3730,34 @@ func (s *Server) toolListAgentAssets() (mcplib.Tool, server.ToolHandlerFunc) {
 		body, err := s.apiGet(ctx, "/api/v1/agent-assets")
 		if err != nil {
 			return mcplib.NewToolResultError(fmt.Sprintf("Failed to list agent assets: %v", err)), nil
+		}
+		return mcplib.NewToolResultText(string(body)), nil
+	}
+	return tool, handler
+}
+
+func (s *Server) toolGetSyncWindows() (mcplib.Tool, server.ToolHandlerFunc) {
+	tool := mcplib.NewTool("mctl_get_sync_windows",
+		mcplib.WithTitleAnnotation("Get Sync Windows"),
+		mcplib.WithReadOnlyHintAnnotation(true),
+		mcplib.WithDestructiveHintAnnotation(false),
+		mcplib.WithDescription(`Read-only Argo CD sync windows CONFIGURED in one AppProject, its spec.syncWindows, whether open or closed right now (kind allow or deny, schedule, duration, time zone, applications, namespaces, clusters, manualSync) and, when application is given, whether that application may sync right now (canSync) with its active and assigned windows. A project whose spec has no syncWindows returns an empty list; a read Argo CD refused or could not answer is an error, never an empty list. Admin-only. Windows are changed only by a gitops pull request on the AppProject (spec.syncWindows); this tool cannot change them.`),
+		mcplib.WithString("project",
+			mcplib.Required(),
+			mcplib.Description("Argo CD AppProject name, e.g. default, admins, labs"),
+		),
+		mcplib.WithString("application",
+			mcplib.Description("Optional Argo CD Application name in that project, e.g. admins-mctl-api, to also get its canSync state"),
+		),
+	)
+	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
+		query := url.Values{"project": {stringArg(req, "project")}}
+		if app := stringArg(req, "application"); app != "" {
+			query.Set("application", app)
+		}
+		body, err := s.apiGet(ctx, "/api/v1/sync-windows?"+query.Encode())
+		if err != nil {
+			return mcplib.NewToolResultError(fmt.Sprintf("Failed to get sync windows: %v", err)), nil
 		}
 		return mcplib.NewToolResultText(string(body)), nil
 	}

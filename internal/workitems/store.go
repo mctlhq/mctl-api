@@ -148,6 +148,40 @@ ALTER TABLE work_item_intents ADD COLUMN IF NOT EXISTS actor_client_id TEXT NOT 
 ALTER TABLE work_items ADD COLUMN IF NOT EXISTS origin_client_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE work_item_events ADD COLUMN IF NOT EXISTS actor_client_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS work_item_create_requests_item ON work_item_create_requests (work_item_id);
+
+-- Authoritative attempt and lineage of an execution (mctl-api#896,
+-- execution_attempt_v1). Written by insertExecution in the execution's own
+-- transaction, never updated.
+CREATE TABLE IF NOT EXISTS execution_provenance (
+    execution_id          TEXT PRIMARY KEY REFERENCES work_item_executions (id) ON DELETE CASCADE,
+    contract_version      TEXT NOT NULL,
+    attempt_id            TEXT NOT NULL,
+    lineage_root          TEXT NOT NULL,
+    engine                TEXT NOT NULL,
+    engine_run            TEXT NOT NULL,
+    parent_execution_id   TEXT NOT NULL DEFAULT '',
+    root_execution_id     TEXT NOT NULL,
+    attached_by           TEXT NOT NULL,
+    attached_by_principal TEXT NOT NULL DEFAULT '',
+    recorded_at           TIMESTAMPTZ NOT NULL
+);
+ALTER TABLE execution_provenance ADD COLUMN IF NOT EXISTS attach_path TEXT NOT NULL DEFAULT '';
+ALTER TABLE execution_provenance ADD COLUMN IF NOT EXISTS attached_direct_service BOOLEAN NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS execution_provenance_lineage ON execution_provenance (lineage_root, attempt_id);
+CREATE OR REPLACE FUNCTION execution_provenance_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'execution_provenance rows are immutable';
+END;
+$$ LANGUAGE plpgsql;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'execution_provenance_no_update') THEN
+        CREATE TRIGGER execution_provenance_no_update
+            BEFORE UPDATE ON execution_provenance
+            FOR EACH ROW EXECUTE FUNCTION execution_provenance_immutable();
+    END IF;
+END;
+$$;
 `
 
 const itemColumns = `id, tenant, owner_principal, visibility, origin_surface, title, external_key,
@@ -175,6 +209,12 @@ type Store struct {
 	// another holder's reference.
 	releaseOnce sync.Once
 	now         func() time.Time
+	// queueWhileActive: see queue_switch.go.
+	queueWhileActive bool
+	// glovoOrders is the #988 collaborator CreateGlovoApprovalTx binds the
+	// order's approval_ref through. Nil makes every Glovo approval write
+	// answer not_ready.
+	glovoOrders GlovoOrders
 }
 
 // StoreOption configures a Store.
@@ -196,25 +236,24 @@ func NewStore(ctx context.Context, connStr string, opts ...StoreOption) (*Store,
 	if err != nil {
 		return nil, fmt.Errorf("workitems: connect: %w", err)
 	}
-	if _, err := pool.Exec(ctx, schema); err != nil {
+	owns, err := ownsTables(ctx, pool)
+	if err != nil {
 		pgshared.Release(pool)
-		return nil, fmt.Errorf("workitems: create schema: %w", err)
+		return nil, fmt.Errorf("workitems: probe table ownership: %w", err)
 	}
-	if _, err := pool.Exec(ctx, snapshotSchema); err != nil {
+	if owns {
+		// Owner mode (every deployment before mctl-api#989, and a database
+		// no migration role has set up): this store creates its schema.
+		for _, b := range genericSchemaBlocks {
+			if _, err := pool.Exec(ctx, b.sql); err != nil {
+				pgshared.Release(pool)
+				return nil, fmt.Errorf("workitems: create %s: %w", b.name, err)
+			}
+		}
+	} else if err := verifySchemaVersion(ctx, pool); err != nil {
+		// The tables belong to a migration role (ApplySchema): send no DDL.
 		pgshared.Release(pool)
-		return nil, fmt.Errorf("workitems: create snapshot schema: %w", err)
-	}
-	if _, err := pool.Exec(ctx, actionApprovalSchema); err != nil {
-		pgshared.Release(pool)
-		return nil, fmt.Errorf("workitems: create action approval schema: %w", err)
-	}
-	if _, err := pool.Exec(ctx, executionRequestSchema); err != nil {
-		pgshared.Release(pool)
-		return nil, fmt.Errorf("workitems: create execution request schema: %w", err)
-	}
-	if _, err := pool.Exec(ctx, agentRunTokenSchema); err != nil {
-		pgshared.Release(pool)
-		return nil, fmt.Errorf("workitems: create agent run token schema: %w", err)
+		return nil, err
 	}
 	slog.Info("work-items store initialized")
 	st := &Store{pool: pool, now: func() time.Time { return time.Now().UTC() }}
@@ -539,7 +578,7 @@ func (s *Store) Resume(ctx context.Context, in ResumeInput) (*WorkItem, *Executi
 			return err
 		}
 		now := s.now()
-		if item, exec, err = resumeTx(ctx, tx, cur, in, now); err != nil {
+		if item, exec, err = resumeTx(ctx, tx, cur, in, AttachPathResume, now); err != nil {
 			return err
 		}
 		if err := remember(ctx, tx, cur.ID, opResume, exec.ID, in.Mutation, now); err != nil {
@@ -557,7 +596,7 @@ func (s *Store) Resume(ctx context.Context, in ResumeInput) (*WorkItem, *Executi
 // resumeTx is Resume's decision and write, for a caller that holds the
 // item's lock and has already handled idempotency: Resume itself, and the
 // fulfilment of a resume execution request.
-func resumeTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ResumeInput, now time.Time) (*WorkItem, *Execution, error) {
+func resumeTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ResumeInput, attachPath string, now time.Time) (*WorkItem, *Execution, error) {
 	if cur.StateVersion != in.ExpectedStateVersion {
 		return nil, nil, &ConflictError{Err: ErrVersionConflict, Current: cur}
 	}
@@ -592,7 +631,7 @@ func resumeTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ResumeInput, now
 				in.Engine, in.EngineRef, execs[i].ID, cur.ID)
 		}
 	}
-	exec, err := insertExecution(ctx, tx, cur.ID, in.Engine, in.EngineRef, PhasePending, from, len(execs)+1, now)
+	exec, err := insertExecution(ctx, tx, in.Mutation, cur.ID, in.Engine, in.EngineRef, PhasePending, from, len(execs)+1, attachPath, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -630,7 +669,7 @@ func containsExecution(execs []Execution, id string) bool {
 	return false
 }
 
-func insertExecution(ctx context.Context, tx pgx.Tx, itemID, engine, ref, phase, from string, attempt int, now time.Time) (*Execution, error) {
+func insertExecution(ctx context.Context, tx pgx.Tx, m Mutation, itemID, engine, ref, phase, from string, attempt int, attachPath string, now time.Time) (*Execution, error) {
 	var ended *time.Time
 	if IsTerminalPhase(phase) {
 		ended = &now
@@ -640,6 +679,10 @@ func insertExecution(ctx context.Context, tx pgx.Tx, itemID, engine, ref, phase,
 		ExecutionIDPrefix+uuid.NewString(), itemID, engine, ref, attempt, from, phase, now, ended))
 	if err != nil {
 		return nil, fmt.Errorf("workitems: insert execution: %w", err)
+	}
+	// Same transaction: a failure here rolls the execution back too.
+	if err := insertProvenance(ctx, tx, e, from, m, attachPath, now); err != nil {
+		return nil, err
 	}
 	return e, nil
 }
@@ -823,7 +866,7 @@ func (s *Store) AttachExecution(ctx context.Context, in ExecutionInput) (*Execut
 			}
 			out = existing
 		case errors.Is(err, pgx.ErrNoRows):
-			if out, err = attachNewTx(ctx, tx, cur, in, now); err != nil {
+			if out, err = attachNewTx(ctx, tx, cur, in, AttachPathAttach, now); err != nil {
 				return err
 			}
 			created = true
@@ -841,7 +884,7 @@ func (s *Store) AttachExecution(ctx context.Context, in ExecutionInput) (*Execut
 // attachNewTx attaches an engine run not yet correlated with cur, for a
 // caller that holds the item's lock: AttachExecution, and the fulfilment of
 // a start execution request.
-func attachNewTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ExecutionInput, now time.Time) (*Execution, error) {
+func attachNewTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ExecutionInput, attachPath string, now time.Time) (*Execution, error) {
 	if IsTerminal(cur.State) {
 		return nil, &ConflictError{Err: fmt.Errorf("%w: attach to %s", ErrInvalidTransition, cur.State), Current: cur}
 	}
@@ -856,7 +899,7 @@ func attachNewTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ExecutionInpu
 			}
 		}
 	}
-	out, err := insertExecution(ctx, tx, cur.ID, in.Engine, in.EngineRef, in.Phase, "", len(execs)+1, now)
+	out, err := insertExecution(ctx, tx, in.Mutation, cur.ID, in.Engine, in.EngineRef, in.Phase, "", len(execs)+1, attachPath, now)
 	if err != nil {
 		return nil, err
 	}

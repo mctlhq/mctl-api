@@ -40,9 +40,38 @@ import (
 // snapshot of its own execution.
 const AgentScopeInvestigate = "investigate"
 
+// AgentScopeImplement is the scope of an implementer run: the same reads as
+// investigate, and the four action-approval routes it uses. The approval
+// routes carry no execution in their path; the handlers hold an agent run to
+// its own execution's approvals (mctlhq/mctl-agents#717 S4), so this scope is
+// only as strong as that handler binding. It is the only scope that lists
+// execute.
+const AgentScopeImplement = "implement"
+
+// AgentScopeImplementGrant is the scope of an implementer run that has no
+// execution (the sweep, a manual trigger; mctlhq/mctl-gitops#1980): the same
+// reads as implement, and only the read and the execute of the one DevLoop
+// grant its token is pinned to at the exchange. It can neither request nor
+// spend an approval, and it binds no work item. The pin lives in the handlers
+// (isPinnedAgentGrant), so this scope is only as strong as that binding.
+const AgentScopeImplementGrant = "implement-grant"
+
 // AgentScopeSupport is the scope of a tenant support run: reads of exactly
 // one tenant, the one the token was minted for, and nothing else.
 const AgentScopeSupport = "support"
+
+// AgentScopeReview is the scope of an autonomous reviewer run (mctl-api#917):
+// it reaches whoami and the worker review-receipt route, nothing else. It must
+// be bound to an execution; the reviewer's identity is derived from that
+// binding, never from a request body.
+const AgentScopeReview = "review"
+
+// AgentScopeShepherd is the scope of a shepherd run (mctlhq/mctl-gitops#1980):
+// one read, the dev-loop liveness check its sweep makes per proposal, so the
+// shepherd container can stop holding a static service token. It has no
+// execution and no work item, no MCP endpoint and no tool, and it writes
+// nothing.
+const AgentScopeShepherd = "shepherd"
 
 // AgentScope is one server-defined run scope.
 type AgentScope struct {
@@ -51,10 +80,17 @@ type AgentScope struct {
 	// minted for.
 	Agents []string
 	// ReadAllTenants lets HasTenantAccess admit every tenant. It is safe
-	// only because Routes admits nothing but reads and writes bound to the
-	// run's own work item and execution: the tenant check is not where a
-	// scoped run's writes are stopped, the route list is.
+	// only because every write a scope admits is bound to the run's own
+	// work item and execution: the tenant check is not where a scoped run's
+	// writes are stopped. The binding lives either in the route list
+	// (BindWorkItem / BindExecution) or, for the action-approval writes of
+	// the implement scopes, in the handlers (boundAgentExecution,
+	// isAgentOwnApproval, isPinnedAgentGrant). A route list alone is not the
+	// whole binding.
 	ReadAllTenants bool
+	// PinnedGrant means a token with this scope is minted for exactly one
+	// DevLoop grant, which only the exchange can name.
+	PinnedGrant bool
 	// BoundTenant means a token with this scope is minted for exactly one
 	// tenant and every check compares against it. Mutually exclusive with
 	// ReadAllTenants.
@@ -197,6 +233,44 @@ var mcpRoutes = []AgentScopeRoute{
 	{Method: http.MethodDelete, Pattern: regexp.MustCompile(`^/mcp$`)},
 }
 
+// agentPlatformReads are the platform reads the investigate and implement
+// scopes share: the REST routes behind the read-only MCP tools. Each is a
+// GET, so sharing the list widens no write.
+func agentPlatformReads() []AgentScopeRoute {
+	return []AgentScopeRoute{
+		getRoute(`^/api/v1/whoami$`),
+		getRoute(`^/api/v1/identity/self$`),
+		getRoute(`^/api/v1/tenants(/[^/]+)?$`),
+		getRoute(`^/api/v1/services(/[^/]+/[^/]+)?$`),
+		getRoute(`^/api/v1/status/[^/]+/[^/]+$`),
+		getRoute(`^/api/v1/workflows(/[^/]+(/logs)?)?$`),
+		getRoute(`^/api/v1/previews$`),
+		getRoute(`^/api/v1/resources/[^/]+$`),
+		getRoute(`^/api/v1/logs/[^/]+/[^/]+$`),
+		getRoute(`^/api/v1/pods/[^/]+/[^/]+$`),
+		getRoute(`^/api/v1/events/[^/]+$`),
+		getRoute(`^/api/v1/agent-runs$`),
+		getRoute(`^/api/v1/platform-skills(/[^/]+)?$`),
+		getRoute(`^/api/v1/repos$`),
+		getRoute(`^/api/v1/domains$`),
+		getRoute(`^/api/v1/incidents(/summary|/[^/]+)?$`),
+		getRoute(`^/api/v1/roadmap/(epics|epic-status|ready)$`),
+		getRoute(`^/api/v1/lifecycle/ownership(/record|/batch|/conflict)?$`),
+		getRoute(`^/api/v1/lifecycle/events$`),
+		getRoute(`^/api/v1/operations(/[^/]+)?$`),
+	}
+}
+
+// agentApprovalRoutes are the action-approval routes an implementer run
+// uses: request, read, spend and mark executed. Not decision (a human's) and
+// not the list. Their execution binding is in the handlers, not here.
+var agentApprovalRoutes = []AgentScopeRoute{
+	{Method: http.MethodPost, Pattern: regexp.MustCompile(`^/api/v1/action-approvals$`)},
+	getRoute(`^/api/v1/action-approvals/[^/]+$`),
+	{Method: http.MethodPost, Pattern: regexp.MustCompile(`^/api/v1/action-approvals/[^/]+/consume$`)},
+	{Method: http.MethodPost, Pattern: regexp.MustCompile(`^/api/v1/action-approvals/[^/]+/execute$`)},
+}
+
 var agentScopes = map[string]*AgentScope{
 	AgentScopeInvestigate: {
 		Name:           AgentScopeInvestigate,
@@ -204,27 +278,7 @@ var agentScopes = map[string]*AgentScope{
 		ReadAllTenants: true,
 		Tool:           IsReadTool,
 		Deny:           agentDeniedRoutes,
-		Routes: append(append([]AgentScopeRoute(nil), mcpRoutes...),
-			getRoute(`^/api/v1/whoami$`),
-			getRoute(`^/api/v1/identity/self$`),
-			getRoute(`^/api/v1/tenants(/[^/]+)?$`),
-			getRoute(`^/api/v1/services(/[^/]+/[^/]+)?$`),
-			getRoute(`^/api/v1/status/[^/]+/[^/]+$`),
-			getRoute(`^/api/v1/workflows(/[^/]+(/logs)?)?$`),
-			getRoute(`^/api/v1/previews$`),
-			getRoute(`^/api/v1/resources/[^/]+$`),
-			getRoute(`^/api/v1/logs/[^/]+/[^/]+$`),
-			getRoute(`^/api/v1/pods/[^/]+/[^/]+$`),
-			getRoute(`^/api/v1/events/[^/]+$`),
-			getRoute(`^/api/v1/agent-runs$`),
-			getRoute(`^/api/v1/platform-skills(/[^/]+)?$`),
-			getRoute(`^/api/v1/repos$`),
-			getRoute(`^/api/v1/domains$`),
-			getRoute(`^/api/v1/incidents(/summary|/[^/]+)?$`),
-			getRoute(`^/api/v1/roadmap/(epics|epic-status|ready)$`),
-			getRoute(`^/api/v1/lifecycle/ownership(/record|/batch|/conflict)?$`),
-			getRoute(`^/api/v1/lifecycle/events$`),
-			getRoute(`^/api/v1/operations(/[^/]+)?$`),
+		Routes: append(append(append([]AgentScopeRoute(nil), mcpRoutes...), agentPlatformReads()...),
 			// The run's own work item and everything under it.
 			AgentScopeRoute{
 				Method: http.MethodGet, BindWorkItem: true,
@@ -237,6 +291,55 @@ var agentScopes = map[string]*AgentScope{
 				Pattern: regexp.MustCompile(`^/api/v1/work-items/([^/]+)/executions/([^/]+)/snapshot$`),
 			},
 		),
+	},
+	AgentScopeImplement: {
+		Name:           AgentScopeImplement,
+		Agents:         []string{"implementer"},
+		ReadAllTenants: true,
+		Tool:           IsReadTool,
+		Deny:           agentDeniedRoutes,
+		Routes: append(append(append(append([]AgentScopeRoute(nil), mcpRoutes...), agentPlatformReads()...),
+			// The run's own work item and everything under it, read only.
+			AgentScopeRoute{
+				Method: http.MethodGet, BindWorkItem: true,
+				Pattern: regexp.MustCompile(`^/api/v1/work-items/([^/]+)(/.*)?$`),
+			}),
+			agentApprovalRoutes...),
+	},
+	AgentScopeImplementGrant: {
+		Name:           AgentScopeImplementGrant,
+		Agents:         []string{"implementer"},
+		ReadAllTenants: true,
+		PinnedGrant:    true,
+		Tool:           IsReadTool,
+		Deny:           agentDeniedRoutes,
+		Routes: append(append(append([]AgentScopeRoute(nil), mcpRoutes...), agentPlatformReads()...),
+			getRoute(`^/api/v1/action-approvals/[^/]+$`),
+			AgentScopeRoute{Method: http.MethodPost, Pattern: regexp.MustCompile(`^/api/v1/action-approvals/[^/]+/execute$`)},
+		),
+	},
+	AgentScopeReview: {
+		Name: AgentScopeReview,
+		// review-worker is the canonical reviewer agent name, decided in
+		// mctlhq/mctl-agents#905.
+		Agents:        []string{"review-worker"},
+		AuditRequests: true,
+		Deny:          agentDeniedRoutes,
+		Tool:          func(string) bool { return false },
+		Routes: []AgentScopeRoute{
+			getRoute(`^/api/v1/whoami$`),
+			{Method: http.MethodPost, Pattern: regexp.MustCompile(`^/api/v1/review-receipts$`)},
+		},
+	},
+	AgentScopeShepherd: {
+		Name:   AgentScopeShepherd,
+		Agents: []string{"shepherd"},
+		Deny:   agentDeniedRoutes,
+		Tool:   func(string) bool { return false },
+		Routes: []AgentScopeRoute{
+			getRoute(`^/api/v1/whoami$`),
+			getRoute(`^/api/v1/agents/dev-loop/[^/]+$`),
+		},
 	},
 	AgentScopeSupport: {
 		Name: AgentScopeSupport, Agents: []string{"mctl-support"},

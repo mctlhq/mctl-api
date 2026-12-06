@@ -1,0 +1,6 @@
+status: 401
+WWW-Authenticate: Bearer realm="https://api.example", resource_metadata="https://api.example/.well-known/oauth-protected-resource"
+Content-Type: application/json
+Cache-Control: 
+
+{"error":"authentication required — set Authorization: Bearer \u003ctoken\u003e"}

@@ -79,6 +79,10 @@ type User struct {
 	// reason as service: it is how the caller authenticated, not a claim.
 	securityProvider string
 
+	// bridgeProvider is the configured ref of a bridge-provider principal
+	// (mctl-api#962). Unexported for the same reason as service.
+	bridgeProvider string
+
 	// registryPublisher is set only on the registry-publisher principal,
 	// authenticated by MCTL_REGISTRY_PUBLISHER_TOKEN (mctlhq/mctl-agents#470).
 	// Unexported for the same reason as service.
@@ -88,6 +92,11 @@ type User struct {
 	// principal, authenticated by MCTL_SUPPORT_INCIDENT_PRODUCER_TOKEN
 	// (mctl-api#830). Unexported for the same reason as service.
 	supportIncidentProducer bool
+
+	// orchestratorDevLoop is set only on the orchestrator DevLoop principal,
+	// a configured federated machine identity (mctl-api#963). Unexported for
+	// the same reason as service.
+	orchestratorDevLoop bool
 
 	// ci is set only on a GitHub Actions OIDC principal (mctl-api#530):
 	// one CI job of ciRepository, whose immutable repository id is
@@ -136,8 +145,8 @@ type User struct {
 	oidcIssuer       string
 	oidcSubject      string
 	oidcKind         string
-	// oidcCustomer is the GitHub identity a customers-organization token
-	// proved (customer.go); nil for every other caller.
+	// oidcCustomer is the GitHub or Google identity a customers-organization
+	// token proved (customer.go); nil for every other caller.
 	oidcCustomer *CustomerProof
 
 	// principalID is the canonical principal (prn_...): resolved from that
@@ -169,6 +178,27 @@ type User struct {
 	// routes mctl-support relays (mctl-api#849).
 	tokenAudience   []string
 	supportAudience bool
+	// glovoAudience records that it is exactly the Glovo resource.
+	glovoAudience bool
+	// connectAudience records that it is exactly the Connect resource.
+	connectAudience bool
+	// teamGrantID and selectedTenant are the signed tgr and stn claims of a
+	// Glovo-audience token; empty for every other credential.
+	teamGrantID    string
+	selectedTenant string
+	// personalGrant is the signed tgk claim: teamGrantID names a personal
+	// grant, which has no selectedTenant.
+	personalGrant bool
+	// glovoControlWorker is set only on the Glovo control-worker principal
+	// (mctl-api#985). Unexported for the same reason as service.
+	glovoControlWorker bool
+
+	// glovoWorker is set only on the Glovo worker principal, built by
+	// NewGlovoWorkerUser from the test-only worker credential.
+	glovoWorker bool
+	// glovoFacade is set only on the Glovo join facade principal, built by
+	// NewGlovoFacadeUser from a matched MCTL_GLOVO_FACADE_TOKEN.
+	glovoFacade bool
 
 	// oauthClientID is the verified client_id claim of a local OAuth access
 	// token. Provenance only: never read for authorization.
@@ -208,6 +238,8 @@ type User struct {
 	// limited to and the principal that minted the token.
 	boundTenant    string
 	runRequestedBy string
+	// pinnedGrantID is the DevLoop grant a PinnedGrant scope is pinned to.
+	pinnedGrantID string
 }
 
 // NewGitHubUser builds a principal whose ID is a GitHub-verified login.
@@ -275,6 +307,40 @@ func (u *User) HasTenantAccess(tenant string) bool {
 		}
 	}
 	return false
+}
+
+// TenantScope returns the tenants HasTenantAccess admits, for a query that
+// must filter before it limits. all is true when every tenant is admitted;
+// otherwise tenants is the complete set, and an empty set admits nothing.
+// It mirrors HasTenantAccess branch for branch: a change to one is a change
+// to both (TestTenantScopeMatchesHasTenantAccess).
+func (u *User) TenantScope() (tenants []string, all bool) {
+	if u == nil {
+		return []string{}, false
+	}
+	if u.IsAdmin() {
+		return nil, true
+	}
+	if s, ok := u.AgentScope(); ok {
+		if s.BoundTenant {
+			if u.boundTenant == "" {
+				return []string{}, false
+			}
+			return []string{u.boundTenant}, false
+		}
+		if s.ReadAllTenants {
+			return nil, true
+		}
+	}
+	seen := make(map[string]bool, len(u.Groups))
+	tenants = make([]string, 0, len(u.Groups))
+	for _, g := range u.Groups {
+		if !seen[g] {
+			seen[g] = true
+			tenants = append(tenants, g)
+		}
+	}
+	return tenants, false
 }
 
 // UserFromContext returns the authenticated user from request context.
@@ -621,6 +687,12 @@ func (u *User) HasPermission(permission string) bool {
 		return u.evidenceWriter || u.IsAdmin()
 	case PermissionSecurityIngest:
 		return u.securityProvider != "" || u.IsAdmin()
+	case PermissionBridgeProvider:
+		// Only the bridge provider itself: not an admin, not a service.
+		return u.bridgeProvider != ""
+	case PermissionGlovoControlDispatch:
+		// Only the control worker itself: not an admin, not a service.
+		return u.glovoControlWorker
 	case PermissionSecurityRemediate:
 		// Held by the direct service principal and, through the agent
 		// branch above, by an agent run minted with it. Not by a
@@ -1034,6 +1106,8 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 	registryPublisher := registryPublisherToken()
 	supportProducer := supportIncidentProducerToken()
 	securityProviders := securityProviderTokens()
+	glovoWorker := glovoWorkerToken()
+	glovoFacade := glovoFacadeToken()
 	var cfg middlewareConfig
 	for _, o := range opts {
 		o(&cfg)
@@ -1042,7 +1116,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 	federationDisabled := federationKillSwitchOn(os.Getenv("MCTL_FEDERATION_DISABLED"))
 	registry := cfg.federationRegistry
 	if !federationDisabled && registry == nil {
-		registry = defaultFederationRegistry(validator, resolver, dex, oauth, surfaces, usageWriter, evidenceWriter, registryPublisher, supportProducer, securityProviders)
+		registry = defaultFederationRegistry(validator, resolver, dex, oauth, surfaces, usageWriter, evidenceWriter, registryPublisher, supportProducer, securityProviders, glovoWorker, glovoFacade)
 	}
 
 	return func(next http.Handler) http.Handler {
@@ -1056,7 +1130,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 			// writeErr writes a 401 with WWW-Authenticate header when OAuth is configured.
 			writeErr := func(msg string) {
 				if oauth != nil {
-					writeUnauthorizedOAuth(w, msg, oauth.BaseURL, r.URL.Path)
+					writeUnauthorizedOAuth(w, msg, oauth.BaseURL, r.URL.Path, resourceMetadataURLFromContext(r.Context()))
 				} else {
 					writeUnauthorized(w, msg)
 				}
@@ -1127,6 +1201,10 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 					user = sip
 				} else if sp := securityProviderUserFor(securityProviders, token); sp != nil {
 					user = sp
+				} else if gw := glovoWorkerUserFor(glovoWorker, token); gw != nil {
+					user = gw
+				} else if gf := glovoFacadeUserFor(glovoFacade, token); gf != nil {
+					user = gf
 				} else if isJWT(token) {
 					// Peek at the JWT issuer to route to the correct verifier.
 					if oauth != nil && jwtIssuer(token) == oauth.BaseURL {
@@ -1257,7 +1335,8 @@ func federationKillSwitchOn(v string) bool {
 // federation_config.go, with audience enforcement); this default is what
 // every existing caller of Middleware -- including every test in this
 // package -- exercises unchanged.
-func defaultFederationRegistry(validator *GitHubValidator, resolver TenantResolver, dex *DexVerifier, oauth *OAuthServer, surfaces map[string]string, usageWriter, evidenceWriter, registryPublisher, supportProducer string, securityProviders map[string]string) *Registry {
+func defaultFederationRegistry(validator *GitHubValidator, resolver TenantResolver, dex *DexVerifier, oauth *OAuthServer, surfaces map[string]string, usageWriter, evidenceWriter, registryPublisher, supportProducer string, securityProviders map[string]string, glovoWorker, glovoFacade string) *Registry {
+	bridgeProviders := bridgeProviderTokens()
 	static := []Provider{
 		newServiceTokenProvider(func() string { return strings.TrimSpace(os.Getenv("MCTL_AGENT_SERVICE_TOKEN")) }),
 		newSurfaceProvider(func() map[string]string { return surfaces }),
@@ -1266,6 +1345,9 @@ func defaultFederationRegistry(validator *GitHubValidator, resolver TenantResolv
 		newRegistryPublisherProvider(func() string { return registryPublisher }),
 		newSupportIncidentProducerProvider(func() string { return supportProducer }),
 		newSecurityProviderProvider(func() map[string]string { return securityProviders }),
+		newBridgeProviderProvider(func() map[string]string { return bridgeProviders }),
+		newGlovoWorkerProvider(func() string { return glovoWorker }),
+		newGlovoFacadeProvider(func() string { return glovoFacade }),
 	}
 	var jwtProviders []Provider
 	if oauth != nil && oauth.BaseURL != "" {
@@ -1337,12 +1419,18 @@ func userFromVerified(v *Verified) *User {
 		return NewUsageWriterUser()
 	case v.Identity.Provider == ProviderService && v.Identity.Subject == EvidenceWriterUserID:
 		return NewEvidenceWriterUser()
+	case v.Identity.Provider == ProviderService && v.Identity.Subject == GlovoWorkerUserID:
+		return NewGlovoWorkerUser()
+	case v.Identity.Provider == ProviderService && v.Identity.Subject == GlovoFacadeUserID:
+		return NewGlovoFacadeUser()
 	case v.Identity.Provider == ProviderService && v.Identity.Subject == RegistryPublisherUserID:
 		return NewRegistryPublisherUser()
 	case v.Identity.Provider == ProviderService && v.Identity.Subject == SupportIncidentProducerUserID:
 		return NewSupportIncidentProducerUser()
 	case v.Identity.Provider == ProviderService && strings.HasPrefix(v.Identity.Subject, SecurityProviderUserPrefix):
 		return NewSecurityProviderUser(strings.TrimPrefix(v.Identity.Subject, SecurityProviderUserPrefix))
+	case v.Identity.Provider == ProviderService && strings.HasPrefix(v.Identity.Subject, BridgeProviderUserPrefix):
+		return NewBridgeProviderUser(strings.TrimPrefix(v.Identity.Subject, BridgeProviderUserPrefix))
 	case v.Identity.Provider == ProviderGitHub:
 		u := NewGitHubUser(v.Identity.Display, v.Claims.Groups)
 		if v.Identity.Subject != "" {
@@ -1355,14 +1443,25 @@ func userFromVerified(v *Verified) *User {
 		}
 		u.tokenPID = v.Claims.TokenPID
 		u.tokenAudience, u.supportAudience = v.Claims.TokenAudience, v.Claims.SupportAudience
+		u.glovoAudience = v.Claims.GlovoAudience
+		u.connectAudience = v.Claims.ConnectAudience
+		if u.glovoAudience {
+			u.teamGrantID, u.selectedTenant = v.Claims.TeamGrant, v.Claims.SelectedTenant
+			u.personalGrant = v.Claims.PersonalGrant
+		}
 		u.oauthClientID = v.Claims.OAuthClientID
 		return u
 	case v.Identity.Provider == ProviderPrincipal:
 		// Reserved: only the local-OAuth provider yields it, for a token
 		// minted for this principal. No groups: principal mode decides them.
-		return &User{ID: v.Identity.Display, principalID: v.Identity.Subject, tokenPrincipal: true,
+		u := &User{ID: v.Identity.Display, principalID: v.Identity.Subject, tokenPrincipal: true,
 			tokenAudience: v.Claims.TokenAudience, supportAudience: v.Claims.SupportAudience,
-			oauthClientID: v.Claims.OAuthClientID}
+			glovoAudience: v.Claims.GlovoAudience, connectAudience: v.Claims.ConnectAudience, oauthClientID: v.Claims.OAuthClientID}
+		if v.Claims.GlovoAudience {
+			u.teamGrantID, u.selectedTenant = v.Claims.TeamGrant, v.Claims.SelectedTenant
+			u.personalGrant = v.Claims.PersonalGrant
+		}
+		return u
 	case v.Identity.Provider == ProviderGitHubActions:
 		// No groups, whatever the token held: a CI job is not a tenant
 		// member. Marked ci even if a claim were somehow empty, so the
@@ -1373,6 +1472,10 @@ func userFromVerified(v *Verified) *User {
 		return u
 	case v.Identity.Provider == ProviderDex:
 		return &User{ID: v.Identity.Display, Groups: v.Claims.Groups, dexIssuer: v.Identity.Issuer, dexSubject: v.Identity.Subject}
+	case IsOrchestratorDevLoopIdentity(v.Identity):
+		// Ahead of the generic OIDC user, and with none of its claims: the
+		// machine user's groups never reach this principal (mctl-api#963).
+		return NewOrchestratorDevLoopUser(v.Identity)
 	default:
 		return &User{
 			ID: v.Identity.Display, Groups: v.Claims.Groups,
@@ -1466,12 +1569,17 @@ func writeUnauthorized(w http.ResponseWriter, msg string) {
 // — the /mcp-suffixed form for the MCP endpoint itself, the root form for
 // every other protected API route, matching how both are registered in
 // router.go.
-func writeUnauthorizedOAuth(w http.ResponseWriter, msg, baseURL, path string) {
+func writeUnauthorizedOAuth(w http.ResponseWriter, msg, baseURL, path, override string) {
 	metadataURL := baseURL + "/.well-known/oauth-protected-resource"
 	if path == "/mcp" {
 		metadataURL = baseURL + "/.well-known/oauth-protected-resource/mcp"
 	}
-	w.Header().Set("WWW-Authenticate", `Bearer realm="`+baseURL+`", resource_metadata="`+metadataURL+`"`)
+	if override != "" {
+		// A resource served on another host (Connect) names its own document.
+		w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+override+`"`)
+	} else {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="`+baseURL+`", resource_metadata="`+metadataURL+`"`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
@@ -1500,3 +1608,39 @@ func (u *User) OAuthClientID() string {
 // for the support resource, which may reach only the routes mctl-support
 // relays.
 func (u *User) IsSupportAudience() bool { return u != nil && u.supportAudience }
+
+// IsGlovoAudience reports whether the caller holds an access token whose aud
+// is exactly the Glovo resource.
+func (u *User) IsGlovoAudience() bool { return u != nil && u.glovoAudience }
+
+// IsConnectAudience reports whether the caller holds an access token whose aud
+// is exactly the Connect resource. Read-only; no other caller kind reports
+// true.
+func (u *User) IsConnectAudience() bool { return u != nil && u.connectAudience }
+
+// TeamGrant returns the team grant id and selected tenant a Glovo-audience
+// token was minted under. ok is false for every other caller and for a Glovo
+// token without both claims. The claims are only a pointer to the server-held
+// grant: the resolver loads and checks it, and trusts nothing else.
+func (u *User) TeamGrant() (grantID, tenant string, ok bool) {
+	if u == nil || !u.glovoAudience || u.teamGrantID == "" || u.selectedTenant == "" {
+		return "", "", false
+	}
+	return u.teamGrantID, u.selectedTenant, true
+}
+
+// PersonalGrant returns the personal grant id a Glovo-audience token was
+// minted under: a grant scoped to the principal alone, with no team. ok is
+// false for every other caller, for a team token, and for a token that names
+// a team as well. Like TeamGrant it is only a pointer: the resolver loads the
+// server-held grant, checks its kind and the live consent, and trusts nothing
+// else.
+func (u *User) PersonalGrant() (grantID string, ok bool) {
+	if u == nil || !u.glovoAudience || !u.personalGrant || u.teamGrantID == "" || u.selectedTenant != "" {
+		return "", false
+	}
+	return u.teamGrantID, true
+}
+
+// IsGlovoWorker reports whether the caller is the Glovo worker (glovo_worker.go).
+func (u *User) IsGlovoWorker() bool { return u != nil && u.glovoWorker }

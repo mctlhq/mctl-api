@@ -21,6 +21,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/argoarchive"
 	"github.com/mctlhq/mctl-api/internal/argocd"
 	"github.com/mctlhq/mctl-api/internal/audit"
+	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/deployplan"
 	"github.com/mctlhq/mctl-api/internal/erpactsites"
 	"github.com/mctlhq/mctl-api/internal/gitops"
@@ -63,6 +64,11 @@ type GitReader interface {
 	// login. Empty with a nil error is "read, and not a member"; anything it
 	// could not read is an error (mctl-api#478).
 	MemberRoles(namespace, login string) ([][]string, error)
+	// NamespaceProfile returns tenant.profile of the tenant covering
+	// namespace: its own name or one of its {tenant}-{team} namespaces. owned=false with a nil
+	// error is "read, and no tenant owns it"; anything it could not read,
+	// or a profile it does not know, is an error (mctl-api#1031).
+	NamespaceProfile(namespace string) (profile string, owned bool, err error)
 	ListServices(teamFilter string) ([]gitops.Service, error)
 	GetService(team, app string) (*gitops.Service, error)
 	ListPlatformSkills() ([]gitops.PlatformSkill, error)
@@ -81,8 +87,18 @@ type GitReader interface {
 // ArgoStatusClient is the subset of argocd.Client used by API handlers.
 type ArgoStatusClient interface {
 	GetAppStatus(name string) (*argocd.AppStatus, error)
+	GetProjectAppStatus(project, name string) (*argocd.AppStatus, error)
 	ListApps(project string) ([]argocd.AppStatus, error)
 	ListWorkloads() ([]argocd.Workload, error)
+}
+
+// ArgoSyncWindowsReader reads Argo CD sync windows. It is asserted on
+// Options.ArgoCD rather than added to ArgoStatusClient, so the many test
+// doubles of that interface keep compiling and a client without it answers
+// 503 instead of a silent empty list.
+type ArgoSyncWindowsReader interface {
+	GetProjectSyncWindows(project string) (*argocd.ProjectSyncWindows, error)
+	GetAppSyncWindows(project, app string) (*argocd.AppSyncWindows, error)
 }
 
 // ErpactDeployer is the subset of erpactsites.Client the erpact site
@@ -127,6 +143,9 @@ type DevLoopClient interface {
 	// already-closed DevLoop instead of stamping a fresh "started" message
 	// on it (issue #287).
 	DescribeDevLoopExecution(ctx context.Context, workflowID string) (*temporalclient.DevLoopExecution, error)
+	// DescribeDevLoopRun describes one run (runID "" = latest); a missing run
+	// is temporalclient.ErrRunNotFound.
+	DescribeDevLoopRun(ctx context.Context, workflowID, runID string) (*temporalclient.DevLoopExecution, error)
 	QueryShepherdInLoop(ctx context.Context, workflowID string) (bool, error)
 	QueryHumanInputState(ctx context.Context, workflowID, runID string) (*temporalclient.HumanInputState, error)
 	SignalHumanInputResponse(ctx context.Context, workflowID, runID string, response map[string]any) error
@@ -172,9 +191,45 @@ type DeployPlanStore interface {
 	Get(ctx context.Context, id string) (*deployplan.Plan, error)
 }
 
+// DeployRecordStore keeps deployment records (internal/deployplan). Only
+// the server writes them: the planned and granted fields never change, the
+// status moves once out of submitting, and observed fields are written once.
+type DeployRecordStore interface {
+	InsertRecord(ctx context.Context, r *deployplan.Record) (*deployplan.Record, error)
+	SetRecordSubmission(ctx context.Context, id, status, workflow string) (*deployplan.Record, error)
+	GetRecord(ctx context.Context, id string) (*deployplan.Record, error)
+	RecordForPlan(ctx context.Context, planID string) (*deployplan.Record, error)
+}
+
 // DeployPlanGitops reads a service's values, source-repo annotation and the
 // checkout revision as one consistent read (gitops.Reader.ServiceValuesAt).
 // It fails closed: only a documented absence is exists=false.
 type DeployPlanGitops interface {
 	ServiceValuesAt(team, component string) (data []byte, sourceRepo string, exists bool, rev string, err error)
+	// BaseServiceChartValuesAt reads the chart defaults at rev, the
+	// revision ServiceValuesAt reported; any other revision is an error.
+	BaseServiceChartValuesAt(rev string) ([]byte, error)
 }
+
+// CollabStore is the part of the M1a collaboration store the REST handlers
+// call (mctl-api#1237). ConfirmInvitation, AcceptInvitation and ConfirmGrant
+// belong to the decide pages and are deliberately absent: no REST route can
+// confirm or accept.
+type CollabStore interface {
+	CreateProject(ctx context.Context, owner, tenant, title string) (collab.Project, error)
+	RenameProject(ctx context.Context, id, actor, title string) (collab.Project, error)
+	ArchiveProject(ctx context.Context, id, actor string) (collab.Project, error)
+	ListProjectsFor(ctx context.Context, principal string) ([]collab.Project, error)
+	GetProjectFor(ctx context.Context, id, principal string) (collab.Project, error)
+	RequestInvitation(ctx context.Context, projectID, inviter, recipient string, expiresAt time.Time, key string) (collab.Invitation, error)
+	DeclineInvitation(ctx context.Context, id, signer string) (collab.Invitation, error)
+	RevokeInvitation(ctx context.Context, id, actor string) (collab.Invitation, int64, error)
+	ListInvitationsFor(ctx context.Context, principal string) ([]collab.Invitation, error)
+	RemoveMember(ctx context.Context, projectID, member, actor string) (int64, error)
+	RequestGrant(ctx context.Context, projectID, actor, grantee, operation string, expiresAt time.Time, key string) (collab.Grant, error)
+	RevokeGrant(ctx context.Context, id, actor string, adminBreakGlass bool) (collab.Grant, int64, error)
+	ListGrantsFor(ctx context.Context, principal string) ([]collab.Grant, error)
+	Access(ctx context.Context, projectID, callerPrincipal, operation string, now time.Time) (collab.Decision, error)
+}
+
+var _ CollabStore = (*collab.Store)(nil)

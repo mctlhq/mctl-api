@@ -47,6 +47,35 @@ const gitCommandTimeout = 2 * time.Minute
 // pipe open, and without WaitDelay, Wait would block on it past the deadline.
 const gitWaitDelay = 5 * time.Second
 
+// gitCleanupTimeout bounds the deferred head lookup and credential scrub, which
+// run detached from the refresh context so they still happen after cancellation.
+const gitCleanupTimeout = 10 * time.Second
+
+// gitTokenEnv names the child-process environment variable the credential
+// helper reads. It is a variable name, not a credential.
+const gitTokenEnv = "MCTL_GITOPS_TOKEN" //nolint:gosec // G101: name, not a secret
+
+// gitCredentialArgs returns the -c arguments that make git obtain HTTPS
+// credentials from the environment variable gitTokenEnv, and the env entries to
+// put on the child process. The token itself never appears in the returned args.
+func gitCredentialArgs(repoURL, token string) (args []string, env []string, err error) {
+	u, err := url.Parse(repoURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing gitops repo URL: %w", err)
+	}
+	if u.Scheme == "" {
+		return nil, nil, fmt.Errorf("gitops repo URL %q has no scheme", repoURL)
+	}
+	helper := `!f() { test "$1" = get || exit 0; echo username=x-access-token; echo "password=$` + gitTokenEnv + `"; }; f`
+	args = []string{
+		"-c", "credential.helper=",
+		"-c", "credential." + u.Scheme + "://" + u.Host + ".helper=" + helper,
+		"-c", "credential.useHttpPath=false",
+	}
+	env = []string{gitTokenEnv + "=" + token, "GIT_TERMINAL_PROMPT=0"}
+	return args, env, nil
+}
+
 // Reader provides read access to the GitOps mono-repo state.
 // It clones the repo locally and refreshes periodically.
 type Reader struct {
@@ -58,6 +87,9 @@ type Reader struct {
 	sshKeyPath     string         // Path to SSH private key (optional, takes precedence over token)
 	knownHostsPath string         // Path to a known_hosts file for SSH host-key pinning (optional; empty means "use the shipped embedded default, materialized lazily")
 	mu             sync.RWMutex
+	// skippedDirsWarned is the last set of skipped tenant directory names a
+	// scan logged, so a stray directory warns once rather than per scan.
+	skippedDirsWarned atomic.Value // string
 	// lastSync is the Unix-nanosecond time of the last successful refresh (0
 	// = never). It is atomic rather than guarded by mu because refresh()
 	// holds the write lock across git subprocesses: a caller that only wants
@@ -94,6 +126,10 @@ type Tenant struct {
 	Networking   map[string]bool   `json:"networking,omitempty"`
 	Members      []TenantMember    `json:"members,omitempty"`
 	Teams        []Team            `json:"teams,omitempty"` // optional: multi-team support
+	// Profile is tenant.profile as written: "" for an ordinary tenant, or
+	// AgentDeployProfile (mctl-api#1031). Any other value is refused by
+	// NamespaceProfile rather than read as ordinary.
+	Profile string `json:"profile,omitempty"`
 
 	// principalErr is why this tenant's principal-keyed membership cannot
 	// be read (mctl-api#377): a malformed or duplicate principalId, or a
@@ -314,8 +350,14 @@ func NewReader(repoURL, branch, localPath string, token ghtoken.Source, sshKeyPa
 
 // RefreshLoop periodically refreshes the local repo clone.
 func (r *Reader) RefreshLoop(ctx context.Context, interval time.Duration) {
+	if ctx.Err() != nil {
+		return
+	}
 	// Initial sync.
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(ctx); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		slog.Error("initial gitops sync failed", "error", err)
 	} else {
 		r.afterRefresh()
@@ -329,7 +371,13 @@ func (r *Reader) RefreshLoop(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := r.refresh(); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := r.refresh(ctx); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				slog.Error("gitops refresh failed", "error", err)
 			} else {
 				r.afterRefresh()
@@ -352,7 +400,7 @@ func (r *Reader) afterRefresh() {
 	}
 }
 
-func (r *Reader) refresh() error {
+func (r *Reader) refresh(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Whatever happens below, head ends up naming what is on disk: a failed
@@ -365,13 +413,15 @@ func (r *Reader) refresh() error {
 		if _, err := os.Stat(filepath.Join(r.localPath, ".git")); err != nil {
 			return
 		}
-		if out, err := r.gitOutput(nil, "rev-parse", "HEAD"); err == nil {
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitCleanupTimeout)
+		defer cancel()
+		if out, err := r.gitOutput(cctx, nil, "rev-parse", "HEAD"); err == nil {
 			r.head = strings.TrimSpace(string(out))
 		}
 	}()
 
 	// Resolve the credential once, here, and store it for the duration of this
-	// refresh. Everything downstream — the clone URL below and redactTokenLocked,
+	// refresh. Everything downstream — the credential env below and redactTokenLocked,
 	// which strips the token out of git's own output — then reads the same
 	// r.token. Threading a source through both instead would let them
 	// disagree across a rotation, and the way that failure shows up is a live
@@ -388,29 +438,28 @@ func (r *Reader) refresh() error {
 		r.token = token
 	}
 
-	var cloneURL string
+	cloneURL := r.repoURL
 	var sshEnv []string
+	var credArgs, credEnv []string
 
 	switch {
 	case r.sshKeyPath != "":
 		// SSH auth: use key file, verify the host key against a pinned
 		// known_hosts file (fail closed — no trust-on-first-use).
-		cloneURL = r.repoURL
 		knownHostsPath, err := r.resolveKnownHostsPathLocked()
 		if err != nil {
 			return fmt.Errorf("resolving known_hosts path: %w", err)
 		}
 		sshEnv = []string{"GIT_SSH_COMMAND=" + buildSSHCommand(r.sshKeyPath, knownHostsPath)}
 	case r.token != "":
-		// HTTPS auth: inject token into URL
-		if u, err := url.Parse(r.repoURL); err == nil {
-			u.User = url.UserPassword("x-access-token", r.token)
-			cloneURL = u.String()
-		} else {
-			cloneURL = r.repoURL
+		// HTTPS auth: the token reaches git through a scoped credential
+		// helper reading the child's environment, never through argv.
+		// Fail closed if the URL cannot be scoped.
+		var err error
+		credArgs, credEnv, err = gitCredentialArgs(r.repoURL, r.token)
+		if err != nil {
+			return fmt.Errorf("building gitops credential helper: %w", err)
 		}
-	default:
-		cloneURL = r.repoURL
 	}
 
 	// Scrub the credential out of remote.origin.url. Registered as a defer,
@@ -445,7 +494,9 @@ func (r *Reader) refresh() error {
 			if _, err := os.Stat(filepath.Join(r.localPath, ".git")); err != nil {
 				return
 			}
-			if err := r.runGit(sshEnv, "remote", "set-url", "origin", r.repoURL); err != nil {
+			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), gitCleanupTimeout)
+			defer cancel()
+			if err := r.runGit(cctx, sshEnv, "remote", "set-url", "origin", r.repoURL); err != nil {
 				slog.Error("could not strip the credential from remote.origin.url; a plaintext token may remain in .git/config on the cache volume",
 					"path", filepath.Join(r.localPath, ".git", "config"), "error", err)
 			}
@@ -455,26 +506,27 @@ func (r *Reader) refresh() error {
 	gitDir := filepath.Join(r.localPath, ".git")
 	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
 		slog.Info("cloning gitops repo", "url", r.repoURL, "branch", r.branch, "path", r.localPath)
-		ctx, cancel := context.WithTimeout(context.Background(), gitCommandTimeout)
+		cloneCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 		defer cancel()
-		cmd := exec.CommandContext(ctx, "git", "clone", "--depth=1", "--branch="+r.branch, "--single-branch", cloneURL, r.localPath) //nolint:gosec // args are from trusted config
+		cloneArgs := append(append([]string{}, credArgs...), "clone", "--depth=1", "--branch="+r.branch, "--single-branch", cloneURL, r.localPath)
+		cmd := exec.CommandContext(cloneCtx, "git", cloneArgs...) //nolint:gosec // args are from trusted config
 		cmd.WaitDelay = gitWaitDelay
-		cmd.Env = append(os.Environ(), sshEnv...)
+		cmd.Env = append(append(os.Environ(), sshEnv...), credEnv...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("git clone failed: %w\n%s", err, r.redactTokenLocked(bytes.TrimSpace(out)))
 		}
 		slog.Info("gitops repo cloned successfully")
 	} else {
-		if err := r.runGit(sshEnv, "fetch", "--depth=1", cloneURL, r.branch); err != nil {
+		if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), "fetch", "--depth=1", cloneURL, r.branch); err != nil {
 			return fmt.Errorf("git fetch failed: %w", err)
 		}
-		if err := r.runGit(sshEnv, "reset", "--hard", "FETCH_HEAD"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "reset", "--hard", "FETCH_HEAD"); err != nil {
 			return fmt.Errorf("git reset failed: %w", err)
 		}
-		if err := r.runGit(sshEnv, "checkout", "-B", r.branch, "FETCH_HEAD"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "checkout", "-B", r.branch, "FETCH_HEAD"); err != nil {
 			return fmt.Errorf("git checkout failed: %w", err)
 		}
-		if err := r.runGit(sshEnv, "clean", "-fd"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "clean", "-fd"); err != nil {
 			return fmt.Errorf("git clean failed: %w", err)
 		}
 	}
@@ -487,7 +539,7 @@ func (r *Reader) refresh() error {
 	if s := r.snapshotPrincipalsLocked(); s.cacheable() {
 		r.principals.Store(s)
 	}
-	if head, err := r.gitOutput(sshEnv, "rev-parse", "--short", "HEAD"); err == nil {
+	if head, err := r.gitOutput(ctx, sshEnv, "rev-parse", "--short", "HEAD"); err == nil {
 		slog.Info("gitops refreshed",
 			"branch", r.branch,
 			"path", r.localPath,
@@ -571,7 +623,15 @@ func (r *Reader) resolveKnownHostsPathLocked() (string, error) {
 		return r.knownHostsPath, nil
 	}
 	if r.resolvedKnownHostsPath != "" {
-		return r.resolvedKnownHostsPath, nil
+		// Trust the cache only while the file is still there: a tmp reaper
+		// can remove it under a long-lived process, and with
+		// StrictHostKeyChecking=yes a missing file is a permanent fetch
+		// failure (mctl-api#233). Any stat failure, not only "not exist",
+		// is treated as unverified and re-materializes.
+		if _, err := os.Stat(r.resolvedKnownHostsPath); err == nil {
+			return r.resolvedKnownHostsPath, nil
+		}
+		r.resolvedKnownHostsPath = ""
 	}
 
 	f, err := os.CreateTemp("", "mctl-api-known-hosts-*")
@@ -603,14 +663,21 @@ func writeAndClose(f *os.File, b []byte) error {
 	return errors.Join(writeErr, closeErr)
 }
 
-func (r *Reader) runGit(extraEnv []string, args ...string) error {
-	_, err := r.gitOutput(extraEnv, args...)
+func (r *Reader) runGit(ctx context.Context, extraEnv []string, args ...string) error {
+	_, err := r.gitOutput(ctx, extraEnv, args...)
 	return err
 }
 
-func (r *Reader) gitOutput(extraEnv []string, args ...string) ([]byte, error) {
-	fullArgs := append([]string{"-C", r.localPath}, args...)
-	ctx, cancel := context.WithTimeout(context.Background(), gitCommandTimeout)
+func (r *Reader) gitOutput(ctx context.Context, extraEnv []string, args ...string) ([]byte, error) {
+	return r.gitOutputWith(ctx, nil, extraEnv, args...)
+}
+
+// gitOutputWith is gitOutput with preArgs (git -c options) placed before the
+// subcommand. Only network commands pass the credential through it.
+func (r *Reader) gitOutputWith(ctx context.Context, preArgs, extraEnv []string, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"-C", r.localPath}, preArgs...)
+	fullArgs = append(fullArgs, args...)
+	ctx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // args are from trusted config
 	cmd.WaitDelay = gitWaitDelay
@@ -687,10 +754,7 @@ func (r *Reader) listTenantsLocked() ([]Tenant, error) {
 	}
 
 	var tenants []Tenant
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
+	for _, entry := range r.tenantDirs(entries) {
 		t, err := r.readTenant(entry.Name())
 		if err != nil {
 			slog.Warn("failed to read tenant", "name", entry.Name(), "error", err)
@@ -750,6 +814,88 @@ func (r *Reader) TenantExists(name string) (bool, error) {
 	return false, fmt.Errorf("checking tenant %q: %w", name, err)
 }
 
+// AgentDeployProfile is the tenant.profile of a tenant whose deploys go
+// through a stored plan and a human grant only (mctl-api#1031,
+// mctl-api#1026). The same field selects the egress-off default in the
+// tenant chart (mctl-gitops#2624).
+const AgentDeployProfile = "agent-deploy"
+
+// profileCovers reports whether the tenant's profile applies to namespace:
+// the tenant's own name, and {tenant}-{team} for each of its teams. It is
+// wider than the membership ownership of memberRolesFor on purpose: a
+// multi-team tenant's own name grants no membership there, but an
+// agent-deploy profile must not be escaped by naming it.
+func (t *Tenant) profileCovers(namespace string) bool {
+	if t.Name == namespace {
+		return true
+	}
+	for _, team := range t.Teams {
+		if t.Name+"-"+team.Name == namespace {
+			return true
+		}
+	}
+	return false
+}
+
+// NamespaceProfile returns tenant.profile of the tenant whose profile covers
+// namespace (profileCovers: its own name or one of its {tenant}-{team}
+// namespaces). owned=false with a nil error means every tenant was read and
+// none covers namespace.
+//
+// Anything it could not read is an error, never "ordinary": a stale
+// checkout, an unreadable tenants directory, a values file that is missing
+// or malformed in a directory that could own namespace, two owners, or a
+// profile it does not know. A security gate rests on the answer.
+func (r *Reader) NamespaceProfile(namespace string) (profile string, owned bool, err error) {
+	if namespace == "" {
+		return "", false, errors.New("namespace profile: namespace is required")
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if err := r.checkFreshLocked(); err != nil {
+		return "", false, err
+	}
+
+	tenantsDir := filepath.Join(r.localPath, "platform-gitops", "tenants")
+	entries, err := os.ReadDir(tenantsDir)
+	if err != nil {
+		return "", false, fmt.Errorf("reading tenants dir: %w", err)
+	}
+
+	owner := ""
+	for _, entry := range r.tenantDirs(entries) {
+		t, err := r.readTenant(entry.Name())
+		if err != nil {
+			// A directory with no values file is skipped elsewhere, but here
+			// it could be the owner we cannot see: refuse when its name could
+			// own namespace, as the tenant itself or as {tenant}-{team}.
+			name := entry.Name()
+			if !errors.Is(err, fs.ErrNotExist) || name == namespace || strings.HasPrefix(namespace, name+"-") {
+				return "", false, fmt.Errorf("reading tenant %q: %w", name, err)
+			}
+			continue
+		}
+		if !t.profileCovers(namespace) {
+			continue
+		}
+		if owner != "" {
+			return "", false, fmt.Errorf("namespace %q is claimed by tenants %q and %q", namespace, owner, entry.Name())
+		}
+		owner = entry.Name()
+		profile = t.Profile
+	}
+	if owner == "" {
+		return "", false, nil
+	}
+	switch profile {
+	case "", AgentDeployProfile:
+		return profile, true, nil
+	default:
+		return "", false, fmt.Errorf("tenant %q has an unknown profile %q", owner, profile)
+	}
+}
+
 // checkFreshLocked returns an error unless the checkout has synced within
 // CheckoutMaxAge. An answer from a checkout that never synced, or that
 // stopped refreshing, is not one a security decision may rest on.
@@ -805,10 +951,7 @@ func (r *Reader) ListTenantsStrict() ([]Tenant, error) {
 		return nil, fmt.Errorf("listing tenants: %w", err)
 	}
 	var tenants []Tenant
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
+	for _, e := range r.tenantDirs(entries) {
 		t, err := r.readTenant(e.Name())
 		if err != nil {
 			return nil, fmt.Errorf("reading tenant %q: %w", e.Name(), err)
@@ -921,10 +1064,7 @@ func (r *Reader) memberRolesMatching(namespace string, match memberMatcher) ([][
 
 	var roles [][]string
 	owner := ""
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
+	for _, entry := range r.tenantDirs(entries) {
 		t, err := r.readTenant(entry.Name())
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -945,7 +1085,61 @@ func (r *Reader) memberRolesMatching(namespace string, match memberMatcher) ([][
 	return roles, nil
 }
 
+// tenantDirs returns the entries of a platform-gitops/tenants listing that
+// can be tenants: directories whose name passes tenantNamePattern. A
+// directory whose name fails the allowlist (_template, .archive, Old-Tenant)
+// can never be a tenant, so a scan skips it instead of failing every scan
+// with ErrInvalidTenantName. A directory whose name passes is returned even
+// when its values.yaml is unreadable or corrupt: that error must surface.
+// Names come from os.ReadDir and are single path segments, so the strict
+// request-path check in readTenant stays for GetTenant. The skip is counted
+// in tenantDirsSkipped and logged once per distinct set of names.
+func (r *Reader) tenantDirs(entries []os.DirEntry) []os.DirEntry {
+	var out []os.DirEntry
+	var skipped []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		if !tenantNamePattern.MatchString(e.Name()) {
+			skipped = append(skipped, e.Name())
+			continue
+		}
+		out = append(out, e)
+	}
+	tenantDirsSkipped.Set(float64(len(skipped)))
+	if len(skipped) > 0 {
+		sig := strings.Join(skipped, "\x00")
+		if prev, _ := r.skippedDirsWarned.Load().(string); prev != sig {
+			r.skippedDirsWarned.Store(sig)
+			const maxNames = 10
+			shown := skipped
+			if len(shown) > maxNames {
+				shown = shown[:maxNames]
+			}
+			slog.Warn("skipping directories under platform-gitops/tenants whose names are not valid tenant names",
+				"count", len(skipped), "names", shown)
+		}
+	}
+	return out
+}
+
+// tenantNamePattern is the allowlist for a tenant directory name. It is
+// matched against the whole name, anchored with \z so a trailing newline is
+// rejected.
+var tenantNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*\z`)
+
+// ErrInvalidTenantName is returned by readTenant for a name that is not a
+// valid tenant directory name. It deliberately does not wrap fs.ErrNotExist:
+// callers that skip a directory without values.yaml must not skip this.
+var ErrInvalidTenantName = errors.New("invalid tenant name")
+
 func (r *Reader) readTenant(name string) (*Tenant, error) {
+	// name reaches filepath.Join, which cleans ".." upward instead of
+	// refusing it. Reject, never sanitize (mctl-api#232).
+	if !tenantNamePattern.MatchString(name) {
+		return nil, fmt.Errorf("%w: %q", ErrInvalidTenantName, name)
+	}
 	valuesPath := filepath.Join(r.localPath, "platform-gitops", "tenants", name, "values.yaml")
 	data, err := os.ReadFile(valuesPath) //nolint:gosec // path built from trusted repo root
 	if err != nil {
@@ -958,6 +1152,7 @@ func (r *Reader) readTenant(name string) (*Tenant, error) {
 			DisplayName  string `yaml:"displayName"`
 			Description  string `yaml:"description"`
 			ContactEmail string `yaml:"contactEmail"`
+			Profile      string `yaml:"profile"`
 			Members      []struct {
 				UserID      string `yaml:"userId"`
 				PrincipalID string `yaml:"principalId"`
@@ -989,6 +1184,7 @@ func (r *Reader) readTenant(name string) (*Tenant, error) {
 		DisplayName:  raw.Tenant.DisplayName,
 		Description:  raw.Tenant.Description,
 		ContactEmail: raw.Tenant.ContactEmail,
+		Profile:      raw.Tenant.Profile,
 		Quotas:       raw.Tenant.Quotas,
 		Networking: map[string]bool{
 			"allowIntraNamespace": raw.Tenant.Networking.AllowIntraNamespace,
@@ -1267,6 +1463,44 @@ func (r *Reader) ServiceValuesAt(team, component string) (data []byte, sourceRep
 		return nil, "", false, "", err
 	}
 	return data, sourceRepo, true, rev, nil
+}
+
+// BaseServiceChartValuesAt reads platform-gitops/helm-charts/base-service/
+// values.yaml, the defaults every service's values are rendered over, from
+// the checkout at rev. A checkout now at another revision is an error, so
+// the defaults and the service values read by ServiceValuesAt are one
+// commit. Unlike a service, the chart has no documented absence: a missing
+// file, a symlink or non-plain entry on the path, a stale or never-synced
+// checkout are all errors.
+func (r *Reader) BaseServiceChartValuesAt(rev string) ([]byte, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if err := r.checkFreshLocked(); err != nil {
+		return nil, err
+	}
+	head, err := r.revisionLocked()
+	if err != nil {
+		return nil, err
+	}
+	if rev == "" || head != rev {
+		return nil, fmt.Errorf("base-service chart: checkout is at %q, not %q", head, rev)
+	}
+	path := r.localPath
+	for i, name := range []string{"platform-gitops", "helm-charts", "base-service", "values.yaml"} {
+		path = filepath.Join(path, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, fmt.Errorf("base-service chart: %w", err)
+		}
+		if last := i == 3; last && !info.Mode().IsRegular() || !last && !info.IsDir() {
+			return nil, fmt.Errorf("base-service chart: %s is not a plain entry", path)
+		}
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // fixed path, regular file inside the checkout
+	if err != nil {
+		return nil, fmt.Errorf("base-service chart: %w", err)
+	}
+	return data, nil
 }
 
 // ErrSourceRepoNotRegistered is ComponentSourceRepo's answer when the

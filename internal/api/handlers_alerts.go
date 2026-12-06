@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -75,6 +76,49 @@ func (h *Handlers) auditIncidentChange(r *http.Request, user *auth.User, op stri
 	})
 }
 
+// createStatuses are the statuses a caller may create an incident in: the
+// working states a producer's own pipeline moves through (mctl-agent creates
+// in `analyzing`). Acknowledged, resolved and suppressed are lifecycle states
+// that only the acknowledge/resolve/update paths may set, because those paths
+// record who made the move and when.
+var createStatuses = map[string]bool{
+	"":                       true,
+	alerts.StatusOpen:        true,
+	alerts.StatusAnalyzing:   true,
+	alerts.StatusFixProposed: true,
+}
+
+// serverOwnedLifecycleOnCreate reports why a create request is refused for
+// carrying server-owned lifecycle state, or "" when it carries none.
+//
+// The request is refused rather than silently corrected: an incident created
+// as already resolved would never page anyone, and answering 201 with a
+// different status than requested would let the caller believe it succeeded.
+// No known producer sends these fields on create (mctl-agent sends
+// resolved_at only when set, and it is never set before the first publish).
+func serverOwnedLifecycleOnCreate(a *alerts.Alert) string {
+	if !createStatuses[a.Status] {
+		return fmt.Sprintf("status %q cannot be set on create; use the acknowledge, resolve or update endpoints", a.Status)
+	}
+	var fields []string
+	if a.AcknowledgedBy != "" {
+		fields = append(fields, "acknowledged_by")
+	}
+	if a.AcknowledgedAt != nil {
+		fields = append(fields, "acknowledged_at")
+	}
+	if a.ResolvedBy != "" {
+		fields = append(fields, "resolved_by")
+	}
+	if a.ResolvedAt != nil {
+		fields = append(fields, "resolved_at")
+	}
+	if len(fields) > 0 {
+		return "server-owned lifecycle fields cannot be set on create: " + strings.Join(fields, ", ")
+	}
+	return ""
+}
+
 // CreateIncident handles POST /api/v1/incidents.
 func (h *Handlers) CreateIncident(w http.ResponseWriter, r *http.Request) {
 	user := auth.UserFromContext(r.Context())
@@ -122,6 +166,12 @@ func (h *Handlers) CreateIncident(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !h.requireTenantRole(w, r, user, a.Tenant, incidentWriteRole, "incident-create", operations.RiskLow) {
+			return
+		}
+		// The support producer path above already forces these fields;
+		// every other caller is refused rather than silently corrected.
+		if msg := serverOwnedLifecycleOnCreate(&a); msg != "" {
+			writeError(w, http.StatusBadRequest, msg)
 			return
 		}
 	}
@@ -247,13 +297,19 @@ func (h *Handlers) ListIncidents(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Scope in SQL, before LIMIT: filtering afterwards drops the caller's
+	// rows whenever other tenants' newer rows fill the page.
+	if tenants, all := user.TenantScope(); !all {
+		f.Tenants = tenants
+	}
+
 	all, err := h.opts.AlertStore.List(r.Context(), f)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list incidents: "+err.Error())
 		return
 	}
 
-	// Post-filter: non-admins see only their accessible tenants.
+	// Defense in depth: the query is already scoped.
 	var items []alerts.Alert
 	for i := range all {
 		if user.IsAdmin() || user.HasTenantAccess(all[i].Tenant) {
@@ -525,41 +581,17 @@ func (h *Handlers) IncidentSummary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Admins get the global summary; non-admins get a summary scoped to their tenants.
-	if user.IsAdmin() {
-		sum, err := h.opts.AlertStore.Summary(r.Context())
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to get summary: "+err.Error())
-			return
-		}
-		writeJSON(w, http.StatusOK, sum)
-		return
+	// One aggregate over every row the caller may see. Counting a page of
+	// List instead capped the total at 50 rows across all tenants.
+	var scope []string
+	if tenants, all := user.TenantScope(); !all {
+		scope = tenants
 	}
-
-	all, err := h.opts.AlertStore.List(r.Context(), alerts.ListFilter{})
+	sum, err := h.opts.AlertStore.Summary(r.Context(), scope)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to get summary: "+err.Error())
 		return
 	}
-
-	sum := &alerts.Summary{
-		ByStatus:   make(map[string]int),
-		BySeverity: make(map[string]int),
-		ByType:     make(map[string]int),
-	}
-	for i := range all {
-		if !user.HasTenantAccess(all[i].Tenant) {
-			continue
-		}
-		if all[i].Status == alerts.StatusResolved || all[i].Status == "suppressed" {
-			continue
-		}
-		sum.ByStatus[all[i].Status]++
-		sum.BySeverity[all[i].Severity]++
-		sum.ByType[all[i].Type]++
-		sum.Total++
-	}
-
 	writeJSON(w, http.StatusOK, sum)
 }
 

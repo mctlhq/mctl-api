@@ -44,6 +44,9 @@ var workflowGVR = schema.GroupVersionResource{
 // Executor submits Argo Workflows for platform operations.
 type Executor struct {
 	dynamicClient dynamic.Interface
+	// submitCreatesExecution makes Submit refuse an operation that needs an
+	// execution_id when it has none (MCTL_SUBMIT_CREATES_EXECUTION).
+	submitCreatesExecution bool
 }
 
 // SubmitResult contains the result of submitting a workflow.
@@ -124,28 +127,37 @@ func WorkflowNamespace(workflowTemplate, team string) string {
 // Submit creates an Argo Workflow CR referencing the ClusterWorkflowTemplate.
 func (e *Executor) Submit(ctx context.Context, op Operation, params map[string]string, userID string, team string) (*SubmitResult, error) {
 	if team == "" {
-		return nil, fmt.Errorf("team is required for workflow submission")
+		return nil, notCreated(fmt.Errorf("team is required for workflow submission"))
 	}
 	// Backstop for every caller of Submit, not only the REST handler (which
 	// has already rejected the name through Registry.ValidateInput): a
 	// reserved tenant name never reaches the workflow.
 	if err := checkCreateTenantName(op, params); err != nil {
 		slog.Warn("refusing to submit create-tenant", "user", userID, "error", err)
-		return nil, err
+		return nil, notCreated(err)
 	}
 	if err := checkServiceApplication(op, params); err != nil {
 		slog.Warn("refusing to submit service operation", "operation", op.Name, "user", userID, "error", err)
-		return nil, err
+		return nil, notCreated(err)
+	}
+	// Backstop for every caller of Submit: a run that must be correlated to a
+	// we_ execution is never submitted without one (mctl-agents#717 S3).
+	if err := e.checkExecutionRequired(op, params); err != nil {
+		slog.Warn("refusing to submit operation without an execution", "operation", op.Name, "user", userID)
+		return nil, notCreated(err)
 	}
 	// Secret values never enter the Workflow spec (secret_handoff.go).
 	submitParams, secretValues, err := splitSecretParams(op, params)
 	if err != nil {
 		slog.Warn("refusing to submit operation with secret parameters", "operation", op.Name, "user", userID, "error", err)
-		return nil, err
+		return nil, notCreated(err)
 	}
 	namespace := WorkflowNamespace(op.WorkflowTemplate, team)
 	requestID := uuid.New().String()[:8]
-	workflowName := fmt.Sprintf("%s-%s", op.WorkflowTemplate, requestID)
+	if preset, ok := WorkflowRequestIDFrom(ctx); ok {
+		requestID = preset
+	}
+	workflowName := WorkflowNameFor(op, requestID)
 
 	// Log params, redacting secrets.
 	logParams := make(map[string]string, len(params))
@@ -168,7 +180,7 @@ func (e *Executor) Submit(ctx context.Context, op Operation, params map[string]s
 	)
 
 	if e.dynamicClient == nil {
-		return nil, fmt.Errorf("kubernetes client not available — check cluster config")
+		return nil, notCreated(fmt.Errorf("kubernetes client not available — check cluster config"))
 	}
 
 	wf := &unstructured.Unstructured{}
@@ -209,7 +221,7 @@ func (e *Executor) Submit(ctx context.Context, op Operation, params map[string]s
 	if handoff {
 		if err := e.checkSecretHandoffSupport(ctx, op.WorkflowTemplate); err != nil {
 			slog.Warn("refusing to submit workflow", "operation", op.Name, "workflow", workflowName, "error", err)
-			return nil, err
+			return nil, notCreated(err)
 		}
 		submitParams[SecretHandoffParam] = secretName
 		// Nothing runs until the Secret exists: resumed below.
@@ -500,4 +512,76 @@ func buildArgoParams(params map[string]string) []interface{} {
 		result = append(result, map[string]interface{}{"name": k, "value": v})
 	}
 	return result
+}
+
+// WorkflowOutcome is a workflow's phase and its workflow-level output
+// parameters: status.outputs.parameters, plus the outputs of the workflow's
+// own root node for any name status.outputs lacks (see workflowOutcome).
+// Other nodes' outputs, artifacts and messages are not read.
+type WorkflowOutcome struct {
+	Phase   string
+	Outputs map[string]string
+}
+
+// GetWorkflowOutcome reads a workflow's phase and workflow-level output
+// parameters. A missing workflow is the apiserver's NotFound error,
+// unchanged, so callers can tell it from a failed read. An output whose
+// value is not a string is left out, never read as empty.
+func (e *Executor) GetWorkflowOutcome(ctx context.Context, namespace, name string) (*WorkflowOutcome, error) {
+	if e.dynamicClient == nil {
+		return nil, fmt.Errorf("kubernetes client not available")
+	}
+	wf, err := e.dynamicClient.Resource(workflowGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return workflowOutcome(wf.Object), nil
+}
+
+// workflowOutcome reads what a finished workflow reported.
+//
+// The platform's templates declare their results as outputs of the
+// entrypoint template (health, image_digest, commit_sha, ...). Argo keeps
+// those on the root node, whose id and name are the workflow's own, and does
+// NOT copy them into status.outputs: that field holds only global outputs
+// (globalName). Observed on Argo 3.7.14, preview-deploy-76aa07ff, 2026-11-17:
+// status.outputs null, root node carrying image_digest, health and
+// health_url. Reading only status.outputs therefore recorded every run as
+// health "unknown" with no digest. status.outputs still wins when both name
+// a parameter; the root node fills the rest. No other node is read: a step's
+// own output is not a result of the workflow.
+func workflowOutcome(obj map[string]interface{}) *WorkflowOutcome {
+	out := &WorkflowOutcome{Outputs: map[string]string{}}
+	status, _ := obj["status"].(map[string]interface{})
+	out.Phase, _ = status["phase"].(string)
+	collectOutputParams(out.Outputs, status["outputs"], false)
+	meta, _ := obj["metadata"].(map[string]interface{})
+	if name, _ := meta["name"].(string); name != "" {
+		nodes, _ := status["nodes"].(map[string]interface{})
+		if root, ok := nodes[name].(map[string]interface{}); ok {
+			if dn, _ := root["displayName"].(string); dn == "" || dn == name {
+				collectOutputParams(out.Outputs, root["outputs"], true)
+			}
+		}
+	}
+	return out
+}
+
+// collectOutputParams adds the string-valued parameters of an outputs
+// object to dst. keepExisting leaves a name already in dst alone.
+func collectOutputParams(dst map[string]string, outputs interface{}, keepExisting bool) {
+	o, _ := outputs.(map[string]interface{})
+	params, _ := o["parameters"].([]interface{})
+	for _, p := range params {
+		m, _ := p.(map[string]interface{})
+		name, _ := m["name"].(string)
+		value, ok := m["value"].(string)
+		if name == "" || !ok {
+			continue
+		}
+		if _, have := dst[name]; have && keepExisting {
+			continue
+		}
+		dst[name] = value
+	}
 }

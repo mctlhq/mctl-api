@@ -103,6 +103,19 @@ type ConsentEntry struct {
 	AuthMethod string
 	// Resource is the flow resource ("" is the default API resource).
 	Resource string
+	// TeamSelection marks a Glovo consent: the decision must carry exactly one
+	// team chosen from the eligible set recomputed at decision time.
+	// EligibleTenants is what the page listed, kept for audit only; it is
+	// never trusted as the eligible set.
+	TeamSelection   bool     `json:",omitempty"`
+	EligibleTenants []string `json:",omitempty"`
+	// PersonalGrant marks a Glovo consent for a principal with no eligible
+	// team that holds the glovo:c2 consent: the decision carries no team and
+	// yields a personal grant. Never set together with TeamSelection.
+	PersonalGrant bool `json:",omitempty"`
+	// AuthTime is the upstream's report of the human's last authentication,
+	// carried for a link flow only.
+	AuthTime int64 `json:",omitempty"`
 	// BrowserHash is the SHA-256 (hex) of the consent token, held by the
 	// browser that signed in as a cookie.
 	BrowserHash string

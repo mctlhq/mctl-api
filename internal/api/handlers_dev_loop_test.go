@@ -549,7 +549,7 @@ func TestApproveDevLoopWorkflow_MissingWorkflowID(t *testing.T) {
 func TestApproveDevLoopWorkflow_UnknownWorkflowIs404(t *testing.T) {
 	fake := &fakeDevLoopClient{approveErr: serviceerror.NewNotFound("workflow not found")}
 	logger := audit.NewLogger()
-	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger, DevLoopBearerApproveEnabled: true}}
 
 	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-999/approve", nil)
 	req = withChiParam(req, "workflow_id", "dev-loop-mctlhq-mctl-telegram-999")
@@ -577,7 +577,7 @@ func TestApproveDevLoopWorkflow_UnknownWorkflowIs404(t *testing.T) {
 func TestApproveDevLoopWorkflow_TemporalFailureIs502(t *testing.T) {
 	fake := &fakeDevLoopClient{approveErr: serviceerror.NewUnavailable("temporal frontend unreachable")}
 	logger := audit.NewLogger()
-	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger, DevLoopBearerApproveEnabled: true}}
 
 	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-1/approve", nil)
 	req = withChiParam(req, "workflow_id", "dev-loop-mctlhq-mctl-telegram-1")
@@ -599,7 +599,7 @@ func TestApproveDevLoopWorkflow_TemporalFailureIs502(t *testing.T) {
 func TestApproveDevLoopWorkflow_Success(t *testing.T) {
 	fake := &fakeDevLoopClient{}
 	logger := audit.NewLogger()
-	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger, DevLoopBearerApproveEnabled: true}}
 
 	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-1/approve", nil)
 	req = withChiParam(req, "workflow_id", "dev-loop-mctlhq-mctl-telegram-1")
@@ -635,6 +635,30 @@ func TestApproveDevLoopWorkflow_Success(t *testing.T) {
 	}
 }
 
+// Without a work-item store there is no grant to read, so an approve can only
+// be the legacy one; a bearer caller may not record it without the
+// break-glass (decide-page-only rule, 2026-11-18).
+func TestApproveDevLoopWorkflow_NoStoreBearerNeedsTheBreakGlass(t *testing.T) {
+	fake := &fakeDevLoopClient{}
+	logger := audit.NewLogger()
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-x/approve", nil)
+	req = withChiParam(req, "workflow_id", "dev-loop-x")
+	req = adminCtx(req)
+	rec := httptest.NewRecorder()
+	h.ApproveDevLoopWorkflow(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), devLoopCodeDecidePageRequired) {
+		t.Fatalf("got %d %s, want 403 %s", rec.Code, rec.Body.String(), devLoopCodeDecidePageRequired)
+	}
+	if fake.lastApprovePayload != nil {
+		t.Fatalf("signalled %v", fake.lastApprovePayload)
+	}
+	entries := logger.List(10)
+	if len(entries) != 1 || entries[0].Status != "denied" || entries[0].Operation != "dev-loop-approve" {
+		t.Fatalf("audit = %+v, want one denied dev-loop-approve", entries)
+	}
+}
+
 // The approver is a fact about who called, not a claim in the body. A request
 // that names someone else is rejected outright rather than having the field
 // quietly ignored — a caller that believes it is recording an approval under
@@ -642,7 +666,7 @@ func TestApproveDevLoopWorkflow_Success(t *testing.T) {
 func TestApproveDevLoopWorkflow_ExplicitDifferentApproverIs400(t *testing.T) {
 	fake := &fakeDevLoopClient{}
 	logger := audit.NewLogger()
-	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger, DevLoopBearerApproveEnabled: true}}
 
 	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-1/approve",
 		bytes.NewBufferString(`{"approver":"someone-else","reason":"looks good"}`))
@@ -663,7 +687,7 @@ func TestApproveDevLoopWorkflow_ExplicitDifferentApproverIs400(t *testing.T) {
 func TestApproveDevLoopWorkflow_ApproverComesFromCredential(t *testing.T) {
 	fake := &fakeDevLoopClient{}
 	logger := audit.NewLogger()
-	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger, DevLoopBearerApproveEnabled: true}}
 
 	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-1/approve",
 		bytes.NewBufferString(`{"reason":"looks good"}`))
@@ -697,7 +721,7 @@ func TestApproveDevLoopWorkflow_ApproverComesFromCredential(t *testing.T) {
 func TestApproveDevLoopWorkflow_MalformedBodyIs400(t *testing.T) {
 	fake := &fakeDevLoopClient{}
 	logger := audit.NewLogger()
-	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger}}
+	h := &Handlers{opts: Options{TemporalClient: fake, AuditLog: logger, DevLoopBearerApproveEnabled: true}}
 
 	req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-1/approve",
 		bytes.NewBufferString(`{"approver":`))
@@ -1187,4 +1211,49 @@ func TestStartDevLoopWorkflow_RunningLoopNeverReadsTheMarker(t *testing.T) {
 	if len(fake.endedReadRuns) != 0 || fake.restartCalls != 0 || fake.startCalls != 0 {
 		t.Fatalf("a running loop: reads %v, restarts %d, starts %d", fake.endedReadRuns, fake.restartCalls, fake.startCalls)
 	}
+}
+
+// DescribeDevLoopRun answers like DescribeDevLoopExecution, for any run.
+func (f *fakeDevLoopClient) DescribeDevLoopRun(ctx context.Context, workflowID, runID string) (*temporalclient.DevLoopExecution, error) {
+	return f.DescribeDevLoopExecution(ctx, workflowID)
+}
+
+// A shepherd run token reads dev-loop liveness; no other run token does, and
+// the read does not open the dev-loop writes (mctlhq/mctl-gitops#1980).
+func TestGetDevLoopWorkflow_ShepherdScopeOnly(t *testing.T) {
+	const wf = "dev-loop-mctlhq-mctl-telegram-1"
+	for name, c := range map[string]struct {
+		user *auth.User
+		want int
+	}{
+		"shepherd scope":  {auth.NewAgentUser("shepherd", auth.AgentRun{Agent: "shepherd", Scope: auth.AgentScopeShepherd}), http.StatusOK},
+		"implement scope": {auth.NewAgentUser("implementer", auth.AgentRun{Agent: "implementer", Scope: auth.AgentScopeImplement}), http.StatusForbidden},
+		"unscoped agent":  {auth.NewAgentUser("shepherd", auth.AgentRun{Agent: "shepherd"}), http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := &Handlers{opts: Options{TemporalClient: &fakeDevLoopClient{describeStatus: "Running"}}}
+			req := httptest.NewRequest("GET", "/api/v1/agents/dev-loop/"+wf, nil)
+			req = withChiParam(req, "workflow_id", wf)
+			req = req.WithContext(auth.WithUser(req.Context(), c.user))
+			rec := httptest.NewRecorder()
+			h.GetDevLoopWorkflow(rec, req)
+			if rec.Code != c.want {
+				t.Fatalf("expected %d, got %d: %s", c.want, rec.Code, rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("shepherd scope cannot write", func(t *testing.T) {
+		fake := &fakeDevLoopClient{describeStatus: "Running"}
+		h := &Handlers{opts: Options{TemporalClient: fake}}
+		user := auth.NewAgentUser("shepherd", auth.AgentRun{Agent: "shepherd", Scope: auth.AgentScopeShepherd})
+		req := httptest.NewRequest("POST", "/api/v1/agents/dev-loop/"+wf+"/abandon", strings.NewReader(`{}`))
+		req = withChiParam(req, "workflow_id", wf)
+		req = req.WithContext(auth.WithUser(req.Context(), user))
+		rec := httptest.NewRecorder()
+		h.AbandonDevLoopWorkflow(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
 }

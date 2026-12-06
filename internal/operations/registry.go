@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
 )
 
 // Registry holds all available platform operations mapped to Argo WorkflowTemplates.
@@ -110,10 +111,10 @@ func agentPinParams(agent string) []ParameterDef {
 	return []ParameterDef{
 		{Name: "agent_image", Type: "string", Required: false, OmitWhenEmpty: true,
 			Description: "Optional. Released image to run, from the agent registry (ghcr.io/mctlhq/mctl-agents:<version> or @sha256:<digest>). Omit to run the ClusterWorkflowTemplate's default image.",
-			Pattern:     agentImagePattern},
+			Pattern:     agentImagePattern, MaxLength: 256},
 		{Name: "agent_version", Type: "string", Required: false, OmitWhenEmpty: true,
 			Description: "Optional. Registry release being run, " + agent + "@<version>; recorded only. Omit when agent_image is omitted.",
-			Pattern:     `^` + regexp.QuoteMeta(agent) + `@[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]{1,64})?$`},
+			Pattern:     `^` + regexp.QuoteMeta(agent) + `@[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]{1,64})?$`, MaxLength: 128},
 	}
 }
 
@@ -277,6 +278,15 @@ func (r *Registry) ValidateInput(op Operation, input map[string]string) []string
 	if createsTenant(op) && IsReservedTenantName(input["tenant_name"]) {
 		errors = append(errors, reservedTenantNameMessage(input["tenant_name"]))
 	}
+	// preview-deploy: RE2 cannot say "no segment ends in .lock".
+	if op.Name == "preview-deploy" {
+		for _, seg := range strings.Split(input["git_ref"], "/") {
+			if strings.HasSuffix(seg, ".lock") {
+				errors = append(errors, "git_ref: must not have a component ending in .lock")
+				break
+			}
+		}
+	}
 	// A service whose Argo CD Application name (<team>-<component>) is
 	// platform-owned is refused for every operation that addresses one,
 	// except teardown (see teardownOperations).
@@ -368,20 +378,31 @@ const (
 	GitTagPattern = `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`
 	// githubRepoPattern: tpl-git-commit and preview-deploy repo check.
 	githubRepoPattern = `^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`
-	// repoPathPattern: deploy-service and preview-deploy dockerfile_path
-	// check. Every segment starts with a letter, digit or underscore, so
-	// "." and ".." segments, empty segments, absolute paths and a leading
-	// "-" are all refused, matching ciRelativePath in the CI deploy path.
-	// Length is bounded by the parameters' MaxLength.
-	repoPathPattern = `^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$`
+	// RepoPathPattern: deploy-service and preview-deploy dockerfile_path
+	// check, shared with ciDockerfilePathRe in the CI deploy path. Every
+	// segment starts with one optional dot and then a letter, digit or
+	// underscore, so ".docker/Dockerfile" is accepted while "." and ".."
+	// segments, empty segments, absolute paths and a leading "-" are refused.
+	// Length is bounded by RepoPathMaxLength.
+	RepoPathPattern = `^\.?[A-Za-z0-9_][A-Za-z0-9._-]*(/\.?[A-Za-z0-9_][A-Za-z0-9._-]*)*$`
+	// RepoPathMaxLength bounds a repository-relative path in bytes.
+	RepoPathMaxLength = 256
+	// CreatorUserIDPattern mirrors the guard in mctl-gitops
+	// wft-create-tenant.yaml, which splices the value into YAML unquoted.
+	// Widen both together.
+	CreatorUserIDPattern = `^[A-Za-z0-9._@-]{1,256}$`
+	// gitRefPattern: each segment starts with an alphanumeric or underscore,
+	// has no consecutive or trailing dots; segments joined by single slashes.
+	// A segment ending in ".lock" is refused in ValidateInput.
+	gitRefPattern = `^[A-Za-z0-9_](\.?[A-Za-z0-9_-])*(/[A-Za-z0-9_](\.?[A-Za-z0-9_-])*)*$`
 	// hostnameLabel and hostnameCore: add/remove-custom-domain and
 	// deploy-service host check. Label for label the same rule as
 	// validateHostname in internal/api, which gates what the domains store
 	// holds, so a stored domain (punycode TLDs such as xn--p1ai included) is
 	// never refused on its own teardown path. Length is bounded by MaxLength.
-	hostnameLabel   = `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`
-	hostnameCore    = hostnameLabel + `(\.` + hostnameLabel + `)+`
-	hostnamePattern = `^` + hostnameCore + `$`
+	HostnameLabelPattern = `[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?`
+	hostnameCore         = HostnameLabelPattern + `(\.` + HostnameLabelPattern + `)+`
+	hostnamePattern      = `^` + hostnameCore + `$`
 	// envBlockPattern: newline-separated KEY=value lines; no CR, NUL or other
 	// control characters (tab allowed in values).
 	envBlockPattern = `^(__CLEAR__|(([A-Za-z_][A-Za-z0-9_]*=[^\x00-\x08\x0a-\x1f\x7f]*)?\n)*([A-Za-z_][A-Za-z0-9_]*=[^\x00-\x08\x0a-\x1f\x7f]*)?)$`
@@ -404,9 +425,33 @@ const (
 	approvalRefPattern = `^aar_[A-Za-z0-9_-]{1,124}$`
 )
 
-// mctlAgentsServiceEnum lists the services mctl-agents knows, plus "" for
-// "all / unused".
-var mctlAgentsServiceEnum = []string{"", "mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"}
+// mctlAgentsServices is the single source of truth for the services
+// mctl-agents knows (mirror of SERVICES in mctl-agents config/settings.py).
+// Every service enum in this repository is derived from it.
+var mctlAgentsServices = []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"}
+
+// mctlAgentsSingleServiceServices is the deliberately shorter list of
+// rotating service-agent targets for mctl-agents-single-service: only the
+// services that have an agents/<svc> scaffold directory in mctl-agents.
+// run_service_agent.py exits with "Agent directory not found" for any other
+// service, so widening this list turns a 400 at validation into a failed
+// workflow. It is NOT derived from mctlAgentsServices.
+var mctlAgentsSingleServiceServices = []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents"}
+
+// MctlAgentsSingleServiceServices returns a copy of the single-service list.
+func MctlAgentsSingleServiceServices() []string {
+	return append([]string(nil), mctlAgentsSingleServiceServices...)
+}
+
+// mctlAgentsServiceEnum is mctlAgentsServices plus "" for "all / unused".
+var mctlAgentsServiceEnum = append([]string{""}, mctlAgentsServices...)
+
+// MctlAgentsServices returns a copy of the mctl-agents service list (no "").
+func MctlAgentsServices() []string { return append([]string(nil), mctlAgentsServices...) }
+
+// MctlAgentsServiceEnum returns a copy of the service list with a leading ""
+// meaning "all / unused".
+func MctlAgentsServiceEnum() []string { return append([]string(nil), mctlAgentsServiceEnum...) }
 
 // freeTextParameters lists the parameters that stay free text. Each carries a
 // MaxLength and a control-character-excluding Pattern. Workflow templates must
@@ -437,8 +482,8 @@ var builtinOperations = []Operation{
 		// RequiresConfirm stays false on purpose. The flag is per operation,
 		// and action=deploy is the unattended CI OIDC auto-deploy path
 		// (authorizeCIDeploy), which has no human to confirm. First onboard
-		// is high risk: it is refused at plan time (onboard_requires_preview_onboard)
-		// and is gated later by a server-held grant, not confirm="yes".
+		// is high risk: a preview onboard is planned from an intent and gated by a
+		// server-held owner grant (deploy_apply), not confirm="yes".
 		RequiresConfirm: false,
 		MinRole:         RoleDeveloper,
 		ModifiesPaths:   []string{"platform-gitops/services/{team_name}/{component_name}/"},
@@ -456,9 +501,9 @@ var builtinOperations = []Operation{
 			{Name: "clear_env", Type: "string", Default: "false", Description: "Clear existing plaintext environment variables", Enum: []string{"true", "false"}},
 			{Name: "clear_secrets", Type: "string", Default: "false", Description: "Clear existing secret environment variables", Enum: []string{"true", "false"}},
 			{Name: "provision_database", Type: "string", Default: "false", Description: "Also provision a PostgreSQL database", Enum: []string{"true", "false"}},
-			{Name: "skip_health_check", Type: "string", Default: "false", Description: "Skip post-deploy health check", Enum: []string{"true", "false"}},
+			{Name: "skip_health_check", Type: "string", Default: "false", Description: "Remove liveness/readiness probes (the post-deploy health gate still runs)", Enum: []string{"true", "false"}},
 			{Name: "health_check_path", Type: "string", Default: "", Description: "Override the liveness/readiness probe HTTP path (default: chart default /healthz + /readyz). Empty = unchanged.", Pattern: `^/[A-Za-z0-9._~/-]{0,255}$`},
-			{Name: "dockerfile_path", Type: "string", Default: "Dockerfile", Description: "Path to Dockerfile in the repo", Pattern: repoPathPattern, MaxLength: 256},
+			{Name: "dockerfile_path", Type: "string", Default: "Dockerfile", Description: "Path to Dockerfile in the repo", Pattern: RepoPathPattern, MaxLength: RepoPathMaxLength},
 			{Name: "image_tag", Type: "string", Description: "Explicit image tag override (default: derived from git_tag)", Pattern: ociTagPattern},
 			{Name: "autoscaling_enabled", Type: "string", Default: "false", Description: "Enable HPA autoscaling", Enum: []string{"true", "false"}},
 			{Name: "min_replicas", Type: "string", Default: "1", Description: "Minimum replica count (autoscaling)", Pattern: `^[0-9]{1,3}$`},
@@ -483,7 +528,11 @@ var builtinOperations = []Operation{
 			"platform-gitops/argo-workflows/sso-team-{tenant_name}.yaml",
 		},
 		Parameters: []ParameterDef{
-			{Name: "tenant_name", Type: "string", Required: true, Description: "Workspace name (DNS-safe, lowercase)", Pattern: "^[a-z0-9][a-z0-9-]{1,62}$"},
+			// 31, not 63: every operation that takes team_name (deploy and
+			// friends) and the portal's Vault secrets routes cap the name at
+			// 31, so a longer tenant could be created but never deployed to.
+			// Checks that read or delete existing tenants keep accepting 63.
+			{Name: "tenant_name", Type: "string", Required: true, Description: "Workspace name (DNS-safe, lowercase, 2-31 characters)", Pattern: "^[a-z0-9][a-z0-9-]{1,30}$"},
 			{Name: "display_name", Type: "string", Description: "Human-readable team name. Free text; passed to the workflow via env only.", Pattern: quotedTextPattern, MaxLength: 128},
 			{Name: "description", Type: "string", Description: "Team description. Free text; passed to the workflow via env only.", Pattern: quotedTextPattern, MaxLength: 1024},
 			{Name: "workspace_profile", Type: "string", Default: "standard", Enum: []string{"standard", "starter"}, Description: "Starter fixes production+preview CPU, memory and PVC-byte quotas; standard preserves administrator/pilot defaults."},
@@ -500,7 +549,7 @@ var builtinOperations = []Operation{
 			// closed.
 			{Name: "allow_internet_egress", Type: "string", Default: "true", Description: "Allow outbound internet egress from tenant pods (default: true)", Enum: []string{"true", "false"}},
 			{Name: "contact_email", Type: "string", Description: "Team contact email", Pattern: emailPattern, MaxLength: 254},
-			{Name: "creator_user_id", Type: "string", Description: "GitHub user ID of the workspace creator", Pattern: `^[A-Za-z0-9._@-]{1,256}$`},
+			{Name: "creator_user_id", Type: "string", Description: "Authenticated user ID of the workspace creator (set by the server from the session; never caller-supplied)", Pattern: CreatorUserIDPattern},
 			{Name: "creator_principal_id", Type: "string", Description: "Canonical principal of the workspace creator; set by the server from the session", Pattern: `^prn_[0-9A-HJKMNP-TV-Z]{26}$`},
 		},
 	},
@@ -575,6 +624,49 @@ var builtinOperations = []Operation{
 		},
 	},
 	{
+		Name:             "rollback-revision",
+		DisplayName:      "Roll Back To A Deployment",
+		Description:      "Roll a service back to the state of an earlier deployment: restores the whole values.yaml (image digest included) as it was at that deployment's gitops commit, then runs the health gate. Takes a deployment_id; the deployment must belong to the same workspace and service, have succeeded and been healthy, and carry its commit and digest. Fails closed otherwise. Use mctl_get_deployment to find the id.",
+		WorkflowTemplate: "rollback-revision",
+		RiskLevel:        RiskMedium,
+		RequiresConfirm:  false,
+		MinRole:          RoleDeveloper,
+		ModifiesPaths:    []string{"platform-gitops/services/{team_name}/{component_name}/"},
+		Parameters: []ParameterDef{
+			{Name: "team_name", Type: "string", Required: true, Description: "Team name", Pattern: "^[a-z0-9][a-z0-9-]{0,30}$"},
+			{Name: "component_name", Type: "string", Required: true, Description: "Service name", Pattern: "^[a-z0-9][a-z0-9-]{0,30}$"},
+			{Name: "deployment_id", Type: "string", Required: true, Description: "Deployment (dep_...) to restore; read from mctl_get_deployment", Pattern: "^dep_[0-9a-f-]{36}$"},
+			// Taken from the deployment's record by the execute handler; a body
+			// naming either is refused. Optional in the schema, like preview-deploy's
+			// server-set params, so clients do not list them as caller inputs; the
+			// handler always sets them.
+			{Name: "target_commit", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^[0-9a-f]{40}$", Description: "Server-set from the deployment record; never accepted from a caller."},
+			{Name: "expected_digest", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^sha256:[0-9a-f]{64}$", Description: "Server-set from the deployment record; never accepted from a caller."},
+		},
+	},
+	{
+		Name:             "promote-deployment",
+		DisplayName:      "Promote A Verified Preview To Production",
+		Description:      "Pin the image a successful preview ran, by digest, in the service's production values, then run the health gate. Reachable only through POST /api/v1/deploy/promote and /deploy/apply behind an owner's grant: the tag and digest are read from the preview's deployment record, never from a caller.",
+		WorkflowTemplate: "promote-deployment",
+		RiskLevel:        RiskMedium,
+		RequiresConfirm:  false,
+		// Only the deploy promote and apply routes submit it, behind an
+		// owner's grant; the generic execute path refuses it.
+		HandlerOnly:   true,
+		MinRole:       RoleDeveloper,
+		ModifiesPaths: []string{"platform-gitops/services/{team_name}/{component_name}/"},
+		Parameters: []ParameterDef{
+			{Name: "team_name", Type: "string", Required: true, Description: "Team name", Pattern: "^[a-z0-9][a-z0-9-]{0,30}$"},
+			{Name: "component_name", Type: "string", Required: true, Description: "Service name", Pattern: "^[a-z0-9][a-z0-9-]{0,30}$"},
+			// Server-set from the approved promote plan; a body naming either
+			// is refused, and the operation itself is not executable without
+			// a grant. Optional in the schema so clients do not list them.
+			{Name: "image_tag", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: ociTagPattern, Description: "Server-set from the preview's deployment record; never accepted from a caller."},
+			{Name: "image_digest", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^sha256:[0-9a-f]{64}$", Description: "Server-set from the preview's deployment record; never accepted from a caller."},
+		},
+	},
+	{
 		Name:             "preview-deploy",
 		DisplayName:      "Deploy Preview Environment",
 		Description:      "Deploy an ephemeral preview copy of a service. Supports two modes: (1) existing image — pass image_tag directly; (2) build from branch — pass git_ref + dockerfile_repo and the platform builds the image first. Preview is accessible at {app}-{id}.{platform_domain} and auto-deleted after the TTL.",
@@ -588,9 +680,18 @@ var builtinOperations = []Operation{
 			{Name: "component_name", Type: "string", Required: true, Description: "Service name", Pattern: "^[a-z0-9][a-z0-9-]{0,30}$"},
 			{Name: "image_tag", Type: "string", Description: "Image tag to deploy. Required unless git_ref is set — PreparePreviewDeployInput then auto-generates it.", Pattern: ociTagPattern},
 			{Name: "ttl_hours", Type: "string", Default: "24", Description: "Preview lifetime in hours (default: 24)", Pattern: `^[0-9]{1,4}$`},
-			{Name: "git_ref", Type: "string", Default: "", Pattern: `^[A-Za-z0-9._/-]{1,255}$`, Description: "Branch, SHA, or tag to build from. Leave empty to deploy an existing image_tag."},
+			{Name: "git_ref", Type: "string", Default: "", Pattern: gitRefPattern, MaxLength: 255, Description: "Branch, SHA, or tag to build from. Leave empty to deploy an existing image_tag."},
 			{Name: "dockerfile_repo", Type: "string", Default: "", Pattern: githubRepoPattern, Description: "Source repo in org/repo format. Required when git_ref is set."},
-			{Name: "dockerfile_path", Type: "string", Default: "Dockerfile", Pattern: repoPathPattern, Description: "Path to Dockerfile inside dockerfile_repo (default: Dockerfile)", MaxLength: 256},
+			{Name: "dockerfile_path", Type: "string", Default: "Dockerfile", Pattern: RepoPathPattern, Description: "Path to Dockerfile inside dockerfile_repo (default: Dockerfile)", MaxLength: RepoPathMaxLength},
+			// Set only by POST /api/v1/deploy/apply from an approved plan
+			// (mctl-api#1026); the generic execute path refuses them in a body.
+			// OmitWhenEmpty: every other preview-deploy submit must reach Argo
+			// without them, so the CWFT's own defaults (generate an id, use the
+			// gitops HEAD) apply rather than an empty override.
+			{Name: "preview_id", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^[a-z0-9]{6}$", Description: "Server-set from an approved deploy plan; never accepted from a caller."},
+			{Name: "gitops_ref", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^[0-9a-f]{40}$", Description: "Server-set gitops commit of an approved deploy plan; never accepted from a caller."},
+			{Name: "compiled_values", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^[A-Za-z0-9+/=]+$", MaxLength: 96000, Description: "Server-set values compiled from an approved onboard plan (gzip+base64); never accepted from a caller."},
+			{Name: "values_sha256", Type: "string", Default: "", OmitWhenEmpty: true, Pattern: "^[0-9a-f]{64}$", Description: "Server-set sha256 of compiled_values once decompressed; never accepted from a caller."},
 		},
 	},
 	{
@@ -776,7 +877,7 @@ var builtinOperations = []Operation{
 		ModifiesPaths:    []string{"platform-gitops/agents-state/{service}/"},
 		Parameters: []ParameterDef{
 			{Name: "mode", Type: "string", Required: false, Default: "single-service", Description: "Run mode (locked to 'single-service')", Enum: []string{"single-service"}},
-			{Name: "service", Type: "string", Required: true, Description: "Which service-agent to run", Enum: []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents"}},
+			{Name: "service", Type: "string", Required: true, Description: "Which service-agent to run", Enum: MctlAgentsSingleServiceServices()},
 		},
 	},
 	{
@@ -883,7 +984,7 @@ var builtinOperations = []Operation{
 		// `mctl-agents-investigate` ClusterWorkflowTemplate.
 		Name:             "mctl-agents-investigate",
 		DisplayName:      "Run mctl-agents issue-investigator",
-		Description:      "Issue-driven entry point: take a GitHub issue URL and turn it into a spec-driven proposal (requirements/design/tasks.md) under platform-gitops/agents-state/<service>/proposals/<slug>/ with .status.yaml status=proposed. The investigator reads the issue, clones the target repo read-only to ground the design in real code, and comments the proposal link back on the issue. The proposal then awaits human approval (the dev-loop approve signal, or the mctl-agents-approve operation, flips .status.yaml to accepted) before the Tier 2 implementer picks it up. Admin-only. Cost: ~$3 (subscription quota). Duration: ~5-10 min. Updates mctl-gitops main with the new proposal directory.",
+		Description:      "Issue-driven entry point: take a GitHub issue URL and turn it into a spec-driven proposal (requirements/design/tasks.md) under platform-gitops/agents-state/<service>/proposals/<slug>/ with .status.yaml status=proposed. The investigator reads the issue, clones the target repo read-only to ground the design in real code, and comments the proposal link back on the issue. The proposal then awaits human approval on the DevLoop decide page (the DevLoop then flips .status.yaml to accepted) before the Tier 2 implementer picks it up. Admin-only. Cost: ~$3 (subscription quota). Duration: ~5-10 min. Updates mctl-gitops main with the new proposal directory.",
 		WorkflowTemplate: "mctl-agents-investigate",
 		RiskLevel:        RiskLow,
 		RequiresConfirm:  false,
@@ -891,16 +992,18 @@ var builtinOperations = []Operation{
 		AdminOnly:        true,
 		ModifiesPaths:    []string{"platform-gitops/agents-state/{service}/proposals/{slug}/"},
 		Parameters: append([]ParameterDef{
-			{Name: "issue_url", Type: "string", Required: true, Description: "Full GitHub issue URL under the mctlhq org, e.g. https://github.com/mctlhq/mctl-telegram/issues/123", Pattern: `^https://github\.com/mctlhq/[A-Za-z0-9_.-]+/issues/[0-9]+$`},
-			// Resume identifiers (mctlhq/mctl-agents#267). Optional and opaque to
-			// mctl-api: nothing here resolves them, mints them, or defaults them.
-			// Declared so StripUndeclared stops dropping them on the way to Argo;
+			{Name: "issue_url", Type: "string", Required: true, Description: "Full GitHub issue URL under the mctlhq org, e.g. https://github.com/mctlhq/mctl-telegram/issues/123", Pattern: `^https://github\.com/mctlhq/[A-Za-z0-9_.-]+/issues/[0-9]+$`, MaxLength: 256},
+			// Resume identifiers (mctlhq/mctl-agents#267). Optional. With
+			// MCTL_SUBMIT_CREATES_EXECUTION=on (off by default, mctl-agents#717
+			// S3) the execute handler resolves or mints them for a submit that
+			// names no execution_id; with it off they are opaque to mctl-api and
+			// nothing resolves, mints or defaults them. Declared so StripUndeclared stops dropping them on the way to Argo;
 			// the CWFT half is mctlhq/mctl-gitops#1279.
 			{Name: "work_item_id", Type: "string", Required: false,
-				Description: "Optional. Canonical WorkItem id to resume from (docs/work-context-contract.md, e.g. wi_<uuid>). Omit for a cold issue-driven run.",
+				Description: "Optional. Canonical WorkItem id to resume from (docs/work-context-contract.md, e.g. wi_<uuid>). With MCTL_SUBMIT_CREATES_EXECUTION=on, omitting it makes mctl-api open or join the issue's work item itself; with it off (default), omit for a cold run.",
 				Pattern:     `^[A-Za-z0-9_-]{1,64}$`},
 			{Name: "execution_id", Type: "string", Required: false,
-				Description: "Optional. WorkItemExecution id this run is attributed to (e.g. we_<uuid>). Omit for a cold issue-driven run.",
+				Description: "Optional. WorkItemExecution id this run is attributed to (e.g. we_<uuid>). With MCTL_SUBMIT_CREATES_EXECUTION=on, omitting it makes mctl-api create the execution before submitting and a run is never submitted without one (mctl-agents#717); with it off (default), omit for a cold run.",
 				Pattern:     `^[A-Za-z0-9_-]{1,64}$`},
 			// Release pin (mctlhq/mctl-api#372): the DevLoop resolves the released
 			// issue-investigator and sends it; cwft-mctl-agents-investigate declares
@@ -917,7 +1020,7 @@ var builtinOperations = []Operation{
 			// OmitWhenEmpty so a run without answers keeps its exact argv.
 			{Name: "human_input_responses", Type: "string", Required: false, OmitWhenEmpty: true,
 				Description: "Optional. JSON array of accepted human-input answers for a DevLoop continuation (mctl-agents#473). Set only by the DevLoop; omit otherwise.",
-				Pattern:     `(?s)^\[.*\]$`},
+				Pattern:     `(?s)^\[.*\]$`, MaxLength: 65536},
 			// Owner principal for later-round questions (mctlhq/mctl-agents#684):
 			// a continuation pops work_item_id, so dev_loop.py carries the owner's
 			// prn_ from its round-1 request and the investigator names it as
@@ -961,14 +1064,17 @@ var builtinOperations = []Operation{
 		// Approve step — flips exactly one proposal's .status.yaml from
 		// proposed to accepted as an Argo-executed gitops commit under the
 		// mctl-gitops-main-writes mutex (mctlhq/mctl-agents#150). Submitted
-		// by the Temporal DevLoopWorkflow after its approve() signal; also
-		// usable directly for a manual approve. Idempotent: approving an
+		// by the Temporal DevLoopWorkflow after its approve() signal, through
+		// the action-approval grant a person approved on the DevLoop decide
+		// page. A direct submit from a bearer token is refused with 403
+		// decide_page_required unless DEVLOOP_BEARER_APPROVE_ENABLED is on
+		// (owner decision 2026-11-18; ExecuteOperation). Idempotent: approving an
 		// already-accepted proposal is a successful no-op. RiskMedium — the
 		// flip authorizes the Tier 2 implementer to spend a model attempt
 		// and open a PR for that proposal.
 		Name:             "mctl-agents-approve",
 		DisplayName:      "Approve mctl-agents proposal",
-		Description:      "Approve one proposal: flip platform-gitops/agents-state/<service>/proposals/<slug>/.status.yaml from proposed to accepted via a gitops commit, recording the approver identity. This is the automated form of the old manual .status.yaml edit; the Tier 2 implementer only picks up accepted proposals. Idempotent on already-accepted proposals; any other status fails. Admin-only. Cost: none (no model). Duration: <1 min.",
+		Description:      "Approve one proposal: flip platform-gitops/agents-state/<service>/proposals/<slug>/.status.yaml from proposed to accepted via a gitops commit, recording the approver identity. This is the automated form of the old manual .status.yaml edit; the Tier 2 implementer only picks up accepted proposals. Idempotent on already-accepted proposals; any other status fails. Submitted by the DevLoop through the approval grant a person approved on the DevLoop decide page; a direct call from a bearer token is refused with 403 decide_page_required unless the server's break-glass DEVLOOP_BEARER_APPROVE_ENABLED is on, and then only for a human admin acting directly. Cost: none (no model). Duration: <1 min.",
 		WorkflowTemplate: "mctl-agents-approve",
 		RiskLevel:        RiskMedium,
 		RequiresConfirm:  false,
@@ -976,7 +1082,7 @@ var builtinOperations = []Operation{
 		AdminOnly:        true,
 		ModifiesPaths:    []string{"platform-gitops/agents-state/{service}/proposals/{slug}/.status.yaml"},
 		Parameters: []ParameterDef{
-			{Name: "service", Type: "string", Required: true, Description: "Service owning the proposal.", Enum: []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"}},
+			{Name: "service", Type: "string", Required: true, Description: "Service owning the proposal.", Enum: MctlAgentsServices()},
 			{Name: "slug", Type: "string", Required: true, Description: "Proposal slug (directory name under proposals/), e.g. issue-42-fix-foo.", Pattern: slugPattern},
 			// No Default: "unknown" is not an identity, and a field that manufactures
 			// one is worse than an absent field — the implementer refuses an approval

@@ -24,14 +24,18 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/auth/cimd"
+	"github.com/mctlhq/mctl-api/internal/operations"
 )
 
 // OAuthMeta is returned by /.well-known/oauth-authorization-server (RFC 8414).
@@ -215,12 +219,40 @@ func (h *Handlers) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	upstream, customer, ok := h.pickOAuthUpstream(w, r)
+	// The link flow forces a fresh sign-in, which prompt=none forbids; and
+	// only ZITADEL can be told to force one, so no other upstream serves it.
+	linkFlow := o.IsGlovoLinkFlow(resource)
+	if linkFlow && hasPrompt(q, "none") {
+		oauthError(w, redirectURI, state, "invalid_request", "prompt=none is not allowed for this resource")
+		return
+	}
+
+	// The team of a Glovo flow is chosen by the human at consent and nowhere
+	// else: no authorize parameter may carry one.
+	if o.IsGlovoFlow(resource) && (q.Has("tenant") || q.Has("selected_tenant")) {
+		oauthError(w, redirectURI, state, "invalid_request", "a team is chosen at consent, not in the request")
+		return
+	}
+
+	var (
+		upstream, customerIdP string
+		ok                    bool
+	)
+	if h.glovoGoogleOnlyEnforced(resource) != "" {
+		upstream = auth.UpstreamZitadel
+		customerIdP, ok = h.startGlovoGoogleOnly(w, redirectURI, state)
+	} else {
+		upstream, customerIdP, ok = h.pickOAuthUpstream(w, r)
+	}
 	if !ok {
 		return
 	}
+	if linkFlow && upstream != auth.UpstreamZitadel {
+		oauthError(w, redirectURI, state, "invalid_request", "this resource requires a ZITADEL sign-in")
+		return
+	}
 	if upstream == auth.UpstreamZitadel {
-		h.startZitadelAuthorize(w, r, clientID, redirectURI, state, codeChallenge, resource, customer)
+		h.startZitadelAuthorize(w, r, clientID, redirectURI, state, codeChallenge, resource, customerIdP)
 		return
 	}
 
@@ -315,6 +347,13 @@ func (h *Handlers) handleOAuthGitHubCallback(w http.ResponseWriter, r *http.Requ
 		clientState = combinedState[idx+1:]
 	}
 
+	// This upstream is never Google. Under enforce no Glovo authorization is
+	// started here, but one started before the switch can still come back.
+	if h.refuseGlovoNonGoogle(w, pending.Resource, glovoSigninGitHubLegacy, pending.RedirectURI, clientState) {
+		oauthUpstreamSignins.WithLabelValues(auth.UpstreamGitHub, glovoGoogleRequired).Inc()
+		return
+	}
+
 	// Exchange GitHub code for access token.
 	ghToken, err := exchangeGitHubCode(r.Context(), o.GitHubClientID, o.GitHubClientSecret, code, o.BaseURL+"/oauth/github/callback")
 	if err != nil {
@@ -340,11 +379,20 @@ func (h *Handlers) handleOAuthGitHubCallback(w http.ResponseWriter, r *http.Requ
 	// principal mode they are decided per request by principal instead.
 	var groups []string
 	if h.opts.TenantAuthzMode != TenantAuthzPrincipal {
-		groups = o.ResolveGroups(login)
+		var gerr error
+		if groups, gerr = o.ResolveGroups(r.Context(), login); gerr != nil {
+			// Fail closed: a token minted from a failed lookup would carry an
+			// incomplete group set for its whole lifetime (mctl-api#158).
+			slog.Error("failed to resolve tenant groups at login", "error", gerr)
+			oauthUpstreamSignins.WithLabelValues(auth.UpstreamGitHub, "server_error").Inc()
+			oauthError(w, pending.RedirectURI, clientState, "server_error", "sign-in could not be completed; try again")
+			return
+		}
 	}
 
 	// Issue a mctl authorization code (or, for a CIMD client, ask the human
 	// first).
+	h.observeGlovoGoogleOnly(pending.Resource, glovoSigninGitHubLegacy, principalID)
 	res := h.finishAuthorization(w, r, authzCompletion{
 		Login: login, PrincipalID: principalID, Groups: groups,
 		ClientID: pending.ClientID, RedirectURI: pending.RedirectURI,
@@ -374,6 +422,18 @@ var oauthInvalidTarget = prometheus.NewCounterVec(prometheus.CounterOpts{
 }, []string{"endpoint"})
 
 func init() { prometheus.MustRegister(oauthInvalidTarget) }
+
+// oauthClientRegistrations counts POST /oauth/register outcomes
+// (mctl-api#200). The result label is a closed set, never caller input:
+// registered, unauthorized, invalid_metadata, redirect_rejected, error.
+// Requests dropped by the rate limiter never reach the handler and are
+// counted by the HTTP middleware's 429s instead.
+var oauthClientRegistrations = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "oauth_client_registrations_total",
+	Help: "Dynamic client registration outcomes on POST /oauth/register (mctl-api#200).",
+}, []string{"result"})
+
+func init() { prometheus.MustRegister(oauthClientRegistrations) }
 
 // handleOAuthToken exchanges an authorization code or refresh token for an access token.
 //
@@ -413,6 +473,12 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		refreshToken string
 		err          error
 	)
+	// A Glovo session's team never changes at the token endpoint; switching
+	// takes a new authorization and consent.
+	if o.GlovoReady() && (r.Form.Has("tenant") || r.Form.Has("selected_tenant") || r.Form.Has("team")) {
+		tokenError(w, "invalid_request", "a team cannot be chosen at the token endpoint")
+		return
+	}
 
 	switch grantType {
 	case "authorization_code":
@@ -534,13 +600,18 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"access_token":  accessToken,
-		"refresh_token": refreshToken,
-		"token_type":    "Bearer",
-		"expires_in":    int(ttl.Seconds()),
-		"scope":         oauthScope,
-	})
+	resp := map[string]any{
+		"access_token": accessToken,
+		"token_type":   "Bearer",
+		"expires_in":   int(ttl.Seconds()),
+		"scope":        oauthScope,
+	}
+	// The Glovo link resource has no refresh token: omit the member rather
+	// than send an empty one.
+	if refreshToken != "" {
+		resp["refresh_token"] = refreshToken
+	}
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 // handleOAuthRevoke accepts a token revocation request.
@@ -575,7 +646,18 @@ func (h *Handlers) handleOAuthRevoke(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, "invalid_request", "token parameter is required")
 		return
 	}
-	o.RevokeRefreshToken(token, r.FormValue("client_id"))
+	if err := o.RevokeRefreshToken(token, r.FormValue("client_id")); err != nil {
+		// Not revoked (the family and its team grant revoke together): never
+		// reported as revoked. RFC 7009 section 2.2.1 allows a 503.
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":             "temporarily_unavailable",
+			"error_description": "the revocation could not be completed; try again",
+		})
+		return
+	}
 	// Per RFC 7009, a successful revocation always returns 200.
 	w.WriteHeader(http.StatusOK)
 }
@@ -601,6 +683,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	if token := h.opts.OAuthRegistrationToken; token != "" {
 		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if got == r.Header.Get("Authorization") || !hmac.Equal([]byte(got), []byte(token)) {
+			oauthClientRegistrations.WithLabelValues("unauthorized").Inc()
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -625,6 +708,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		err = json.Unmarshal(raw, &req)
 	}
 	if err != nil {
+		oauthClientRegistrations.WithLabelValues("invalid_metadata").Inc()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -640,6 +724,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	// registration, so two different byte strings would otherwise quietly
 	// become one client under a name neither of them sent.
 	if !utf8.Valid(raw) {
+		oauthClientRegistrations.WithLabelValues("invalid_metadata").Inc()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -650,6 +735,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(req.RedirectURIs) == 0 {
+		oauthClientRegistrations.WithLabelValues("invalid_metadata").Inc()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -673,6 +759,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			// the allowlist itself; bound it so an oversized submission
 			// cannot inflate the response or the log line.
 			shown := truncateEchoedValue(uri)
+			oauthClientRegistrations.WithLabelValues("redirect_rejected").Inc()
 			slog.Warn("OAuth client registration rejected: redirect_uri not allowed",
 				"redirect_uri", shown, "client_name", truncateEchoedValue(req.ClientName))
 			w.Header().Set("Content-Type", "application/json")
@@ -690,6 +777,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	// returns the same client_id, and the id survives a restart.
 	client, err := o.RegisterDynamicClient(req.ClientName, req.RedirectURIs)
 	if err != nil {
+		oauthClientRegistrations.WithLabelValues("error").Inc()
 		slog.Error("OAuth client registration failed", "error", err)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
@@ -710,6 +798,24 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		loggedURIs = append(loggedURIs, truncateEchoedValue(uri))
 	}
 	slog.Info("OAuth client registered", "client_id", client.ClientID, "client_name", truncateEchoedValue(client.ClientName), "redirect_uris", loggedURIs)
+	oauthClientRegistrations.WithLabelValues("registered").Inc()
+	// The registration is an unauthenticated write, so the durable record is
+	// what an operator reads after a spike (mctl-api#200). Only bounded,
+	// non-secret fields: the client id, a truncated name, and the count and
+	// schemes of the redirect URIs -- never the URIs themselves, whose paths
+	// and queries are caller-controlled.
+	h.logAudit(r, audit.Entry{
+		UserID:    audit.UserOAuthRegistration,
+		Operation: audit.OperationOAuthClientRegister,
+		Parameters: map[string]string{
+			"client_id":           client.ClientID,
+			"client_name":         truncateEchoedValue(client.ClientName),
+			"redirect_uri_count":  strconv.Itoa(len(client.RedirectURIs)),
+			"redirect_uri_scheme": redirectSchemes(client.RedirectURIs),
+		},
+		Status:    "succeeded",
+		RiskLevel: string(operations.RiskLow),
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -727,6 +833,27 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		// usual case, and the Cloudflare portal's -- named none.
 		"scope": oauthScope,
 	})
+}
+
+// redirectSchemes returns the distinct URI schemes of uris, sorted and
+// comma-joined, for the registration audit row. A URI that does not parse
+// contributes "invalid" rather than its text.
+func redirectSchemes(uris []string) string {
+	seen := map[string]bool{}
+	for _, raw := range uris {
+		u, err := url.Parse(raw)
+		if err != nil || u.Scheme == "" {
+			seen["invalid"] = true
+			continue
+		}
+		seen[strings.ToLower(truncateEchoedValue(u.Scheme))] = true
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return strings.Join(out, ",")
 }
 
 // ─── GitHub OAuth helpers ─────────────────────────────────────────────────────
@@ -802,6 +929,7 @@ func oauthError(w http.ResponseWriter, redirectURI, state, errCode, errDesc stri
 		q.Set("state", state)
 	}
 	target.RawQuery = q.Encode()
+	w.Header().Del("Content-Security-Policy")
 	w.Header().Set("Location", target.String())
 	w.WriteHeader(http.StatusFound)
 }
@@ -841,4 +969,9 @@ func tokenError(w http.ResponseWriter, errCode, errDesc string) {
 		"error":             errCode,
 		"error_description": errDesc,
 	})
+}
+
+// hasPrompt reports whether the space-delimited prompt parameter holds v.
+func hasPrompt(q url.Values, v string) bool {
+	return slices.Contains(strings.Fields(q.Get("prompt")), v)
 }

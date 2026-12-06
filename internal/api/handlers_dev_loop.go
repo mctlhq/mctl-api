@@ -127,6 +127,22 @@ func startDevLoop(ctx context.Context, c DevLoopClient, issueURL, workflowID str
 	return startDevLoopAfterNotFound(ctx, c, issueURL, workflowID)
 }
 
+// startDevLoopWithoutRestart is startDevLoop without restartIfAbandoned, the
+// composition ExecuteRoadmapWave uses: an abandoned loop reports
+// already_exists instead of starting again. The orchestrator principal
+// (mctl-api#963) starts through it, because an abandon is a person's
+// decision that an automated re-triage must not silently undo; a human admin
+// restarts the loop if it should run again.
+func startDevLoopWithoutRestart(ctx context.Context, c DevLoopClient, issueURL, workflowID string) devLoopStartResult {
+	dctx, cancel := context.WithTimeout(ctx, devLoopDescribeTimeout)
+	result := classifyDevLoop(dctx, c, workflowID)
+	cancel()
+	if result.Outcome != "" {
+		return result
+	}
+	return startDevLoopAfterNotFound(ctx, c, issueURL, workflowID)
+}
+
 // restartIfAbandoned decides what an already_exists classification means
 // for the single-issue route (mctl-api#640). An operator's abandon is not a
 // verdict on the issue: since the legacy approver relay was turned off
@@ -315,6 +331,39 @@ func (h *Handlers) requireTemporalAdmin(w http.ResponseWriter, r *http.Request) 
 	return user, true
 }
 
+// requireDevLoopRead admits what requireTemporalAdmin admits, plus a run token
+// of the shepherd scope, whose sweep reads dev-loop liveness. It guards only
+// the read: every other dev-loop route stays admin-only.
+func (h *Handlers) requireDevLoopRead(w http.ResponseWriter, r *http.Request) bool {
+	// The orchestrator principal reaches this read only for a workflow of an
+	// allowed repository: orchestratorDevLoopGate has judged the path.
+	if user := auth.UserFromContext(r.Context()); user != nil && (user.AgentScopeName() == auth.AgentScopeShepherd || user.IsOrchestratorDevLoop()) {
+		if msg := h.temporalState(); msg != "" {
+			writeError(w, http.StatusServiceUnavailable, msg)
+			return false
+		}
+		return true
+	}
+	_, ok := h.requireTemporalAdmin(w, r)
+	return ok
+}
+
+// requireDevLoopStart admits what requireTemporalAdmin admits, plus the
+// orchestrator DevLoop principal (mctl-api#963), whose repository the
+// handler then checks against its allow-list.
+func (h *Handlers) requireDevLoopStart(w http.ResponseWriter, r *http.Request) (*auth.User, bool) {
+	if user := auth.UserFromContext(r.Context()); user.IsOrchestratorDevLoop() {
+		if msg := h.temporalState(); msg != "" {
+			// The gate left this start's record to the handler.
+			h.auditOrchestratorDevLoop(r, user, codeOrchestratorUnavailable, "")
+			writeError(w, http.StatusServiceUnavailable, msg)
+			return nil, false
+		}
+		return user, true
+	}
+	return h.requireTemporalAdmin(w, r)
+}
+
 type startDevLoopRequest struct {
 	IssueURL string `json:"issue_url"`
 }
@@ -332,17 +381,19 @@ type startDevLoopRequest struct {
 // would be a lie (issue #287, portfolio#7): this handler describes before it
 // starts, via the shared startDevLoop, and reports the real outcome.
 func (h *Handlers) StartDevLoopWorkflow(w http.ResponseWriter, r *http.Request) {
-	user, ok := h.requireTemporalAdmin(w, r)
+	user, ok := h.requireDevLoopStart(w, r)
 	if !ok {
 		return
 	}
 
 	var body startDevLoopRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		h.auditOrchestratorDevLoopInvalid(r, user, "")
 		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 		return
 	}
 	if body.IssueURL == "" {
+		h.auditOrchestratorDevLoopInvalid(r, user, "")
 		writeError(w, http.StatusBadRequest, "missing required field: issue_url")
 		return
 	}
@@ -350,14 +401,31 @@ func (h *Handlers) StartDevLoopWorkflow(w http.ResponseWriter, r *http.Request) 
 	workflowID, err := temporalclient.WorkflowIDForIssueURL(body.IssueURL)
 	if err != nil {
 		// Caller input (a malformed issue_url) — real 400, not audited, same
-		// as before this change.
+		// as before this change, except for the orchestrator principal,
+		// every one of whose calls is audited (mctl-api#963).
+		h.auditOrchestratorDevLoopInvalid(r, user, body.IssueURL)
 		writeError(w, http.StatusBadRequest, "invalid issue_url: "+err.Error())
 		return
 	}
 
+	if user.IsOrchestratorDevLoop() {
+		// The orchestrator starts loops only for allowed repositories
+		// (mctl-api#963). The URL already parsed above, so this cannot fail.
+		if repo, _ := temporalclient.RepoForIssueURL(body.IssueURL); !orchestratorDevLoopRepoAllowed(repo) {
+			h.auditOrchestratorDevLoop(r, user, codeOrchestratorRepoNotAllowed, body.IssueURL)
+			writeErrorCode(w, http.StatusForbidden, codeOrchestratorRepoNotAllowed,
+				orchestratorDevLoopRefusalText[codeOrchestratorRepoNotAllowed], nil)
+			return
+		}
+	}
+
 	auditParams := map[string]string{"issue_url": body.IssueURL}
 
-	result := startDevLoop(r.Context(), h.opts.TemporalClient, body.IssueURL, workflowID)
+	start := startDevLoop
+	if user.IsOrchestratorDevLoop() {
+		start = startDevLoopWithoutRestart
+	}
+	result := start(r.Context(), h.opts.TemporalClient, body.IssueURL, workflowID)
 	auditParams["outcome"] = result.Outcome
 
 	switch result.Outcome {
@@ -375,7 +443,7 @@ func (h *Handlers) StartDevLoopWorkflow(w http.ResponseWriter, r *http.Request) 
 			"run_id":      result.RunID,
 			"started":     true,
 			"outcome":     result.Outcome,
-			"message":     "DevLoopWorkflow started. Approve the implement step with POST /api/v1/agents/dev-loop/{workflow_id}/approve once the proposal is reviewed.",
+			"message":     "DevLoopWorkflow started. Its implement step is decided by a person on the DevLoop decide page: once the proposal waits for approval, read decide_url with GET /api/v1/agents/dev-loop/{workflow_id}/approval and hand it to them.",
 		})
 	case devLoopOutcomeRestartedAfterAbandon:
 		auditParams["previous_run_id"] = result.PreviousRunID
@@ -394,7 +462,7 @@ func (h *Handlers) StartDevLoopWorkflow(w http.ResponseWriter, r *http.Request) 
 			"previous_run_id": result.PreviousRunID,
 			"started":         true,
 			"outcome":         result.Outcome,
-			"message":         "The previous DevLoopWorkflow run for this issue was abandoned, so a new run started on the same workflow id. It re-investigates the issue; approve the implement step with POST /api/v1/agents/dev-loop/{workflow_id}/approve once the proposal is reviewed.",
+			"message":         "The previous DevLoopWorkflow run for this issue was abandoned, so a new run started on the same workflow id. It re-investigates the issue; its implement step is decided by a person on the DevLoop decide page (decide_url from GET /api/v1/agents/dev-loop/{workflow_id}/approval).",
 		})
 	case devLoopOutcomeAlreadyRunning:
 		h.logAudit(r, audit.Entry{
@@ -480,6 +548,19 @@ type approveDevLoopRequest struct {
 // A request that still carries an `approver` is rejected rather than having
 // the field quietly ignored: a caller that believes it is setting the
 // approver must be told it is not.
+//
+// Since the owner decision of 2026-11-18 a bearer-token call no longer
+// decides: deciding a pending grant, or recording a legacy approval with no
+// grant, is refused with 403 decide_page_required (and the decide_url of a
+// pending grant) unless it comes from the decide page or
+// DEVLOOP_BEARER_APPROVE_ENABLED is on; see mayDecideDevLoop. A grant a
+// person already approved is still re-sent as its approval_ref: that call
+// decides nothing, and it is the one way to deliver a decision whose signal
+// was lost after the decide page recorded it (the page then reports the
+// grant approved and offers nothing more, and the run parks on the signal).
+// The generic decision route no longer approves an mctl-agents-approve
+// grant from a bearer either (DecideActionApproval), so an approved grant
+// was decided on the page, under the break-glass, or before this rule.
 func (h *Handlers) ApproveDevLoopWorkflow(w http.ResponseWriter, r *http.Request) {
 	user, ok := h.requireTemporalAdmin(w, r)
 	if !ok {
@@ -602,7 +683,247 @@ func (h *Handlers) ApproveDevLoopWorkflow(w http.ResponseWriter, r *http.Request
 const (
 	devLoopCodeGrantMissing       = "approval_grant_missing"
 	devLoopCodeExecutionAmbiguous = "execution_ambiguous"
+	// devLoopCodeDecidePageRequired refuses a bearer-token decision of a
+	// DevLoop approval: it is made on the decide page only (owner decision
+	// 2026-11-18), unless DEVLOOP_BEARER_APPROVE_ENABLED is on.
+	devLoopCodeDecidePageRequired = "decide_page_required"
 )
+
+// mayDecideDevLoop reports whether this request may DECIDE a DevLoop
+// approval: approve a pending mctl-agents-approve grant, or record a legacy
+// approval with no grant at all. The owner's identity token is also held by
+// AI clients (the mctl CLI token Claude Code and Codex use, the claude.ai and
+// ChatGPT MCP connectors), so a bearer call cannot be told apart from the
+// owner's own click. Only the decide page's fresh second-factor sign-in can,
+// and its approve runs ApproveDevLoopWorkflow in-process under
+// withDecidePage. DEVLOOP_BEARER_APPROVE_ENABLED is the break-glass.
+func (h *Handlers) mayDecideDevLoop(r *http.Request) bool {
+	return fromDecidePage(r.Context()) || h.opts.DevLoopBearerApproveEnabled
+}
+
+// refuseDevLoopBearerDecision answers a bearer call that would decide a
+// DevLoop approval: 403 decide_page_required, audited as denied, with the
+// decide page link for the grant when there is a pending one and the page is
+// enabled. ref is the grant, "" when there is none.
+func (h *Handlers) refuseDevLoopBearerDecision(w http.ResponseWriter, r *http.Request, user *auth.User, workflowID, ref string, auditParams map[string]string, decideURL string) {
+	params := map[string]string{}
+	for k, v := range auditParams {
+		params[k] = v
+	}
+	if ref != "" {
+		params["approval_ref"] = ref
+	}
+	h.logAudit(r, audit.Entry{
+		UserID:       user.ID,
+		Operation:    "dev-loop-approve",
+		Parameters:   params,
+		WorkflowName: workflowID,
+		Status:       "denied",
+		RiskLevel:    string(operations.RiskMedium),
+		Message:      devLoopCodeDecidePageRequired + ": a bearer-token caller may not decide a DevLoop approval",
+	})
+	msg := "a DevLoop approval is decided on the DevLoop decide page only, by a person signing in there with a second factor; " +
+		"a bearer token cannot prove a person decided, because AI clients hold it too. "
+	details := map[string]interface{}{"workflow_id": workflowID}
+	if ref != "" {
+		details["approval_ref"] = ref
+	}
+	switch {
+	case decideURL != "":
+		details["decide_url"] = decideURL
+		msg += "Hand decide_url to the person who decides; do not open it on their behalf."
+	case ref != "":
+		msg += "Read decide_url with GET /api/v1/agents/dev-loop/{workflow_id}/approval and hand it to the person who decides."
+	default:
+		msg += "This DevLoop has no approval grant to decide, so there is nothing the decide page can offer; " +
+			"the legacy approval without a grant needs DEVLOOP_BEARER_APPROVE_ENABLED (break-glass)."
+	}
+	writeErrorCode(w, http.StatusForbidden, devLoopCodeDecidePageRequired, msg, details)
+}
+
+// mayDirectApproveProposal reports whether a caller off the grant path may
+// submit mctl-agents-approve itself. That operation flips a proposal's
+// .status.yaml to accepted: it IS the decision, so it falls under the same
+// decide-page-only rule as the DevLoop approve route (owner decision
+// 2026-11-18). Without the break-glass nobody may; with it, a human admin
+// acting directly only, never a service, agent, surface or relayed caller.
+// isHumanAdmin alone does not exclude an agent run credential, so that is
+// checked here too.
+//
+// The DevLoop worker never comes through here: after the decide page
+// approves the grant, the worker's agent run exercises it as
+// X-MCTL-On-Behalf-Of: aar_..., which ExecuteOperation authorizes from the
+// grant (grantAuthorized) before this check is reached.
+func (h *Handlers) mayDirectApproveProposal(r *http.Request, user *auth.User) bool {
+	return h.mayDecideDevLoop(r) && isHumanAdmin(user) && !user.IsAgent()
+}
+
+// refuseDirectProposalApprove answers a direct mctl-agents-approve that
+// mayDirectApproveProposal refused: 403 decide_page_required, audited as a
+// denied mctl-agents-approve with that refusal code. When the proposal maps
+// to a DevLoop whose newest grant is pending and the page is enabled, the
+// refusal carries that grant's decide_url. The lookup is best effort: a read
+// that fails only leaves the link out (and is logged), it never turns the
+// refusal into anything else.
+func (h *Handlers) refuseDirectProposalApprove(w http.ResponseWriter, r *http.Request, user *auth.User, op operations.Operation, input map[string]string) {
+	params := legacyRelayParams(user, op.Name, input)
+	details := map[string]interface{}{}
+	// An error leaves workflowID "": the proposal names no DevLoop.
+	workflowID, _ := temporalclient.WorkflowIDForProposalRef(input["service"] + "/" + input["slug"])
+	var ref, decideURL string
+	if workflowID != "" {
+		params["workflow_id"] = workflowID
+		details["workflow_id"] = workflowID
+		ref, decideURL = h.pendingDevLoopDecideURL(r.Context(), user, workflowID)
+	}
+	if ref != "" {
+		params["approval_ref"] = ref
+		details["approval_ref"] = ref
+	}
+	h.logAudit(r, audit.Entry{
+		UserID:       user.ID,
+		Operation:    op.Name,
+		Parameters:   params,
+		WorkflowName: workflowID,
+		Status:       "denied",
+		RiskLevel:    string(op.RiskLevel),
+		Message:      devLoopCodeDecidePageRequired + ": a bearer-token caller may not approve a proposal with " + op.Name,
+		RefusalCode:  devLoopCodeDecidePageRequired,
+	})
+	msg := "a proposal is approved on the DevLoop decide page only, by a person signing in there with a second factor; " +
+		"a bearer token cannot prove a person decided, because AI clients hold it too, so " + op.Name +
+		" is not submitted from a bearer token. "
+	switch {
+	case decideURL != "":
+		details["decide_url"] = decideURL
+		msg += "Hand decide_url to the person who decides; do not open it on their behalf."
+	case workflowID != "":
+		msg += "Read decide_url with GET /api/v1/agents/dev-loop/" + workflowID + "/approval and hand it to the person who decides."
+	default:
+		msg += "Read decide_url with GET /api/v1/agents/dev-loop/{workflow_id}/approval for the proposal's DevLoop and hand it to the person who decides."
+	}
+	writeErrorCode(w, http.StatusForbidden, devLoopCodeDecidePageRequired, msg, details)
+}
+
+// pendingDevLoopDecideURL is the decide_url of workflowID's newest
+// mctl-agents-approve grant when that grant is pending and the page is
+// enabled and user may read that grant (canSeeActionApproval, the rule of
+// GetDevLoopApproval); "" otherwise, including when the store could not be
+// read.
+func (h *Handlers) pendingDevLoopDecideURL(ctx context.Context, user *auth.User, workflowID string) (ref, decideURL string) {
+	if h.opts.WorkItems == nil {
+		return "", ""
+	}
+	execs, err := h.opts.WorkItems.OpenExecutionsOfEngineRun(ctx, workitems.EngineTemporal, workflowID)
+	if err != nil {
+		slog.Warn("direct approve refusal: decide_url lookup failed", "workflow_id", workflowID, "error", err)
+		return "", ""
+	}
+	if len(execs) != 1 {
+		return "", ""
+	}
+	list, err := h.opts.WorkItems.ActionApprovals(ctx, workitems.ActionApprovalFilter{
+		ExecutionID: execs[0].ID, ActionKind: devLoopApprovalKind, Limit: 1,
+	})
+	if err != nil {
+		slog.Warn("direct approve refusal: decide_url lookup failed", "workflow_id", workflowID, "error", err)
+		return "", ""
+	}
+	if len(list) == 0 || list[0].State != workitems.ApprovalPending {
+		return "", ""
+	}
+	newest := &list[0]
+	if !canSeeActionApproval(user, newest) {
+		return "", ""
+	}
+	dc := h.decisionContext(newest)
+	u, _ := h.decideURL(workflowID, decisionBinding{
+		ApprovalRef: newest.ID, ContextDigest: dc.ContextDigest, ContentDigest: dc.ArtifactHash,
+	})
+	return newest.ID, u
+}
+
+// GetDevLoopApproval handles GET /api/v1/agents/dev-loop/{workflow_id}/approval
+// (mctl-api#936): the grant a bound approve of this workflow would decide,
+// with its decision context, so a reviewer can check what they are about to
+// bind to. It resolves the grant as decideDevLoopApproval does and changes
+// nothing.
+//
+// A human admin reads every grant and the requesting service its own; anyone
+// else is refused before the store is asked. 404 is reported only when the
+// store proved there is no open execution or no grant; a store that could not
+// be read is a 503, never "no grant".
+func (h *Handlers) GetDevLoopApproval(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.workItemsUser(w, r)
+	if !ok {
+		return
+	}
+	forbidden := func() {
+		writeErrorCode(w, http.StatusForbidden, aarCodeReaderForbidden, "action approvals are read by admins and their requester", nil)
+	}
+	if !isHumanAdmin(user) && !isDirectService(user) {
+		forbidden()
+		return
+	}
+	workflowID := chi.URLParam(r, "workflow_id")
+	if workflowID == "" {
+		writeError(w, http.StatusBadRequest, "missing workflow_id path parameter")
+		return
+	}
+	unavailable := func(err error) {
+		slog.Error("dev-loop approval read: grant lookup failed", "workflow_id", workflowID, "error", err)
+		writeErrorCode(w, http.StatusServiceUnavailable, wiCodeUnavailable, "could not read the DevLoop's approval grant", nil)
+	}
+	ctx := r.Context()
+	execs, err := h.opts.WorkItems.OpenExecutionsOfEngineRun(ctx, workitems.EngineTemporal, workflowID)
+	switch {
+	case err != nil:
+		unavailable(err)
+		return
+	case len(execs) == 0:
+		writeErrorCode(w, http.StatusNotFound, devLoopCodeGrantMissing, "no open work-item execution is attached for this workflow", nil)
+		return
+	case len(execs) > 1:
+		writeErrorCode(w, http.StatusConflict, devLoopCodeExecutionAmbiguous,
+			fmt.Sprintf("%d open work-item executions are attached for this workflow; resolve them before approving", len(execs)), nil)
+		return
+	}
+	list, err := h.opts.WorkItems.ActionApprovals(ctx, workitems.ActionApprovalFilter{
+		ExecutionID: execs[0].ID, ActionKind: devLoopApprovalKind, Limit: 1,
+	})
+	if err != nil {
+		unavailable(err)
+		return
+	}
+	if len(list) == 0 {
+		writeErrorCode(w, http.StatusNotFound, devLoopCodeGrantMissing, "no "+devLoopApprovalKind+" approval for execution "+execs[0].ID, nil)
+		return
+	}
+	newest := &list[0]
+	if !canSeeActionApproval(user, newest) {
+		forbidden()
+		return
+	}
+	dc := h.decisionContext(newest)
+	out := map[string]any{
+		"schema_version":   workitems.ActionApprovalSchemaVersion,
+		"workflow_id":      workflowID,
+		"approval":         newest,
+		"decision_context": dc,
+	}
+	// decide_url is the DevLoop decide page for exactly this grant, offered
+	// only while it is pending and only when the page is enabled. It is for
+	// a person to open and sign in on with a second factor; an AI client
+	// hands it over and does not decide in its place (mctl-api#964).
+	if newest.State == workitems.ApprovalPending {
+		if u, ok := h.decideURL(workflowID, decisionBinding{
+			ApprovalRef: newest.ID, ContextDigest: dc.ContextDigest, ContentDigest: dc.ArtifactHash,
+		}); ok {
+			out["decide_url"] = u
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
 
 // decideDevLoopApproval resolves workflowID to the run's one open we_
 // execution (engine temporal, engine_ref the workflow id or, for a run
@@ -649,6 +970,12 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 			return refuse(http.StatusConflict, devLoopCodeGrantMissing,
 				why+"; the legacy approver payload is disabled (MCTL_AGENTS_APPROVE_LEGACY_APPROVER=false)")
 		}
+		// A legacy approval records the caller as the approver: it is a
+		// decision, so it is the decide page's or the break-glass's alone.
+		if !h.mayDecideDevLoop(r) {
+			h.refuseDevLoopBearerDecision(w, r, user, workflowID, "", auditParams, "")
+			return "", false
+		}
 		return "", true
 	}
 	unavailable := func(err error) (string, bool) {
@@ -659,6 +986,10 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 		if h.opts.LegacyApproverDisabled || bind != nil {
 			return refuse(http.StatusServiceUnavailable, wiCodeUnavailable,
 				"the work-item store is not configured, so the DevLoop's approval grant cannot be read")
+		}
+		if !h.mayDecideDevLoop(r) {
+			h.refuseDevLoopBearerDecision(w, r, user, workflowID, "", auditParams, "")
+			return "", false
 		}
 		return "", true
 	}
@@ -705,6 +1036,15 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 		}
 		return newest.ID, true
 	case workitems.ApprovalPending:
+		// Deciding the grant is the human act; see mayDecideDevLoop.
+		if !h.mayDecideDevLoop(r) {
+			dc := h.decisionContext(&newest)
+			u, _ := h.decideURL(workflowID, decisionBinding{
+				ApprovalRef: newest.ID, ContextDigest: dc.ContextDigest, ContentDigest: dc.ArtifactHash,
+			})
+			h.refuseDevLoopBearerDecision(w, r, user, workflowID, newest.ID, auditParams, u)
+			return "", false
+		}
 		digest, ok := h.guardDecision(w, r, user, &newest, workitems.DecisionApprove, "", bind)
 		if !ok {
 			return "", false
@@ -942,7 +1282,7 @@ func (h *Handlers) AbandonDevLoopWorkflow(w http.ResponseWriter, r *http.Request
 // mctl-agents#213), and this is the only Temporal surface the sweeper —
 // which deliberately holds no Temporal client — can reach.
 func (h *Handlers) GetDevLoopWorkflow(w http.ResponseWriter, r *http.Request) {
-	if _, ok := h.requireTemporalAdmin(w, r); !ok {
+	if !h.requireDevLoopRead(w, r) {
 		return
 	}
 

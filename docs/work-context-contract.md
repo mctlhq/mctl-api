@@ -100,8 +100,12 @@ may live in different databases.
   `execution_attached` | `approval_requested` | `approval_decided` |
   `surface_linked` | `snapshot_sealed` | `execution_requested` |
   `execution_request_claimed` | `execution_request_fulfilled` |
-  `execution_request_rejected`), `from_state`, `to_state`, `actor_principal`, `actor_client_id`, `surface`,
+  `execution_request_rejected`, `execution_orphan_closed`), `from_state`, `to_state`, `actor_principal`, `actor_client_id`, `surface`,
   `request_id`, `detail`, `created_at`. Unique per `(work_item_id, seq)`.
+- **`execution_provenance`** — one immutable row per `work_item_executions`
+  row, written in the same transaction: `attempt_id`, `lineage_root`,
+  `contract_version` (`execution_attempt_v1`), `root_execution_id`, the
+  attaching principal. See [execution-provenance.md](execution-provenance.md).
 - **`WorkItemIntent`** — a bounded, normalized statement of what the user
   asked for: `actor_principal`, `actor_client_id`, `surface`, `text` (max 8 KiB), `params`,
   `text_redacted`, `created_at`. Never a full chat transcript. Readable
@@ -192,7 +196,11 @@ may live in different databases.
   derive it from the intent alone. Every bound field and the decision
   `reason` pass the `secretscan.Scan` gate below (400). Decide: a human admin acting
   directly only — never a service, a surface or a relayed request, never
-  the requester. Consume is one compare-and-set `UPDATE` (`state='approved'`,
+  the requester. "The requester" is matched by principal string and, when
+  the request records `requested_by_principal_id`, by `prn_` id, so the same
+  human under another login is refused as 403 `approval_self_decision`; if
+  that id is recorded but the decider's principal cannot be resolved, the
+  decision is refused as 403 `approval_decider_unresolved`. Consume is one compare-and-set `UPDATE` (`state='approved'`,
   matching `intent_hash`, unexpired) that records `consumed_at`, so a
   receipt authorizes exactly one side effect. The execution mark is a
   second compare-and-set (`state='consumed'`, the requester, the stored
@@ -562,12 +570,32 @@ schema (`work_item_execution_requests`):
   `state_version_conflict` with the current state), a terminal item (409
   `invalid_transition`), a kind the item cannot take (`start` needs an
   active item that never ran; `resume` needs a waiting item or one that
-  ran), a Pending/Running execution (409 `execution_active`), a
+  ran), a Pending/Running execution (409 `execution_active`; see "Queued
+  while active" for the switch that queues it instead), a
   `resumed_from_execution_id` or `intent_id` of another item (404
   `execution_not_found` / `intent_not_found`), and a second open request
   (409 `execution_request_open`, the open one's id in `details`).
   Idempotency is the per-item key bound to the actor, as for every other
   work-item mutation.
+- **Queued while active** (`MCTL_EXECUTION_REQUEST_QUEUE_WHILE_ACTIVE=on`;
+  empty or `off`, the default, keeps everything above unchanged, and any
+  other value refuses to start). When the only reason create would refuse is
+  a Pending/Running execution, the request is stored `pending` with its
+  actor, intent, `expected_state_version` and idempotency key, the
+  `execution_requested` event carries `queued_behind_execution_id`, and the
+  response is 201. Every other create check is unchanged, and a replay of
+  the same key returns the original request whether the execution is still
+  open or not. While on, claim returns no request of an item that has an
+  open execution (checked at candidate selection and again under the item
+  lock). Fulfil is unchanged: a changed `state_version` is 409
+  `state_version_conflict` and an open execution is 409 `execution_active`.
+  A sweeper (every 2 minutes) closes a `temporal` execution that has a
+  request queued behind it, is at least 5 minutes old, and whose run
+  Temporal reports closed (Completed, Failed, Canceled, Terminated,
+  TimedOut) or not found: the execution becomes `Error` and an
+  `execution_orphan_closed` event is appended. Running, ContinuedAsNew,
+  Unknown and a failed describe leave it open. `argo` and `a2a` executions
+  are not swept. See `docs/adr/0001-queue-execution-request-while-active.md`.
 - Claim is a compare-and-set under the item's advisory lock: racing
   claimants serialize and one wins. A claim whose lease lapsed is
   claimable again. Each claim mints a `claim_token` (returned by claim

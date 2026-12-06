@@ -86,13 +86,17 @@ var (
 	digestRE      = anchored(`sha256:[0-9a-f]{64}`)
 	repoRE        = anchored(`[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}`)
 	slugRE        = anchored(`[a-z0-9][a-z0-9._-]{0,127}`)
-	serviceRE     = anchored(`[A-Za-z0-9][A-Za-z0-9._-]{0,127}`)
-	executionIDRE = anchored(`(?:we_[0-9a-f]{16,64}|ex-[0-9a-f]{16})`)
+	serviceRE     = anchored(`\.github|[A-Za-z0-9][A-Za-z0-9._-]{0,127}`)
+	executionIDRE = anchored(`(?:we_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|we_[0-9a-f]{16,64}|ex-[0-9a-f]{16})`)
 	evidenceIDRE  = anchored(`ev-[0-9a-f]{16}`)
 	createdAtRE   = anchored(`[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?Z`)
 	grantRefRE    = anchored(`aar_[A-Za-z0-9_-]{1,124}`)
 	requestIDRE   = anchored(`rr_[0-9a-f]{16}`)
 )
+
+// ValidExecutionID reports whether id has an execution-id shape the contract
+// accepts (executionIDRE): `we_<uuid>`, `we_<16-64 hex>` or `ex-<16 hex>`.
+func ValidExecutionID(id string) bool { return executionIDRE.MatchString(id) }
 
 // ReviewSubject is the exact, digest-bound thing under review.
 type ReviewSubject struct {

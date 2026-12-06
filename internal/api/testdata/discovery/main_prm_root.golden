@@ -1,0 +1,6 @@
+status: 200
+WWW-Authenticate: 
+Content-Type: application/json
+Cache-Control: public, max-age=300
+
+{"resource":"https://api.example","authorization_servers":["https://api.example"],"scopes_supported":["mctl"]}

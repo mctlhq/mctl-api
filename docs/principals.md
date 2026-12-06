@@ -259,6 +259,19 @@ authorization: whether the person signs in as a customer is decided in the
 callback from the verified ID token's organization (see "Self-service
 customers" in `docs/federation.md`), so choosing the entry grants nothing.
 
+**Google (mctl-api#1079).** When `ZITADEL_HOOK_GOOGLE_IDP_ID` also names
+the customers organization's Google IdP (a distinct ZITADEL resource id),
+the chooser adds `upstream=customer_google`, "Sign in with Google", after
+the GitHub entry, and its first line reads "Customers: sign in with your
+GitHub or Google account." It sends the same organization scope with
+`urn:zitadel:iam:org:idp:id:<google idp id>`. With only the Google IdP
+configured, Google is the primary customer entry. Without the Google id the
+chooser is byte-for-byte the GitHub one, and `upstream=customer_google`
+answers 400 like any customer choice that is not offered. The callback
+accepts a Google customer under the same condition, and resolves it to the
+principal of its Google subject (`docs/federation.md`, "Google customers").
+The startup log line also says `customer_google_signin=true|false`.
+
 It fails closed. Without both ids, or with the hook's organization unset or
 different, no customer entry is offered and `zitadel` goes straight to
 ZITADEL as before. An `upstream=customer` that is not offered answers 400
@@ -421,8 +434,11 @@ that submits (actor, `agent:<name>` with its `art_` token), the run's
    action kind `mctl-agents-approve`, target `<service>/<slug>`, policy
    `dev-loop.human-approval`/`v1`. Creating it still takes the
    `mctl-agent` service token.
-2. A human admin approves with
-   `POST /api/v1/agents/dev-loop/{workflow_id}/approve`. The workflow id is
+2. A human admin approves on the DevLoop decide page (below, "Deciding
+   from a link"), which runs
+   `POST /api/v1/agents/dev-loop/{workflow_id}/approve` in process as
+   them; a bearer-token call of that route no longer decides (see
+   "Decide page only" below). The workflow id is
    resolved to its one open `we_` (more than one is 409
    `execution_ambiguous`), and the newest `aar_` of that kind for it, in
    any state, decides the answer: a pending one is decided and its
@@ -490,6 +506,94 @@ service may still relay a free-text `approver`; every use writes one
 off only after a full natural DevLoop cycle (the Saturday cron and one
 issue-triggered loop) with mctl-agents#636 deployed records actor and
 subject separately and zero legacy relays.
+
+### Deciding from a link (#964)
+
+A notification (Telegram, e-mail) may carry a URL button to
+`/devloop/decide/{workflow_id}?grant=<aar_>&cd=<context_digest>&xd=<content_digest>`,
+the binding of `GET .../dev-loop/{workflow_id}/approval`. The link carries
+no secret and grants nothing; whoever sends it attests nothing.
+
+1. `GET` shows what the link names and changes nothing, so a link preview
+   or a prefetch creates no state. Its button POSTs to
+   `/devloop/decide/start`.
+2. The start sets a `__Host-mctl_devloop_decide` cookie (HttpOnly, Secure,
+   SameSite=Lax) and sends the browser to ZITADEL with PKCE, a nonce,
+   `prompt=login` and `max_age=0`. At most three unfinished sign-ins per
+   source address, a thousand in all, ten minutes each, in memory like
+   identity linking.
+3. `/devloop/decide/callback` requires the same browser, verifies the ID
+   token for the decide client, its nonce and a fresh `auth_time`, and
+   resolves the person under the `ZITADEL_LINK_PROVIDER` entry exactly as
+   their ZITADEL bearer would be (`auth.UserForSignIn`: principal attached,
+   principal mode applied). Unlike the middleware it fails closed when the
+   principal cannot be resolved. Only a human admin goes on.
+4. The grant is read as that person. If the newest grant is not the one the
+   link names, or its context or content digest moved, or it is no longer
+   pending, the page offers no decision.
+5. Approve or Reject POSTs to `/devloop/decide/confirm` with a one-time
+   CSRF token. The person is resolved again, then the decision runs through
+   the API's own handlers, in process, as them: Approve is
+   `POST .../dev-loop/{workflow_id}/approve` with the link's binding,
+   Reject is a `deny` of the grant through
+   `POST /api/v1/action-approvals/{id}/decision`. Every gate above
+   (human admin, binding, decision context, audit) decides; the page adds a
+   `dev-loop-decide-page` audit entry of its own.
+
+Configuration: `DEVLOOP_DECIDE_CLIENT_ID` and `DEVLOOP_DECIDE_CLIENT_SECRET`,
+a confidential ZITADEL web client (PKCE, bearer access tokens, ID token
+userinfo assertion) whose redirect URI is `<SELF_URL>/devloop/decide/callback`.
+
+The callback holds the ID token to this client, not merely to an `aud` that
+contains it: ZITADEL puts the project id and the project's other client ids
+into `aud`, so `azp` is required when `aud` has more than one entry and, when
+present, must be the decide client (OIDC Core 3.1.3.7, the release approval
+page's rule). A token issued to any other client is refused and audited as a
+`denied` `dev-loop-decide-page` entry.
+Both empty keeps the page off (503). It also needs the principal store,
+`TENANT_AUTHZ_MODE=principal` (outside it a federated user has no admin bit,
+so nobody could decide) and the `ZITADEL_LINK_PROVIDER` entry in
+`MCTL_OIDC_PROVIDERS`; with any missing it logs one line and stays off.
+
+### Decide page only (owner decision 2026-11-18)
+
+The owner's identity token is also held by AI clients (the mctl CLI token
+Claude Code and Codex use, the claude.ai and ChatGPT MCP connectors), so a
+bearer-token call cannot be told apart from the owner's own click. A DevLoop
+approval is therefore decided on the decide page only:
+
+- `POST /api/v1/agents/dev-loop/{workflow_id}/approve` from a bearer caller
+  that would decide -- approve a pending grant, or record a legacy approval
+  for a loop with no grant -- answers 403 `decide_page_required`, audited as a
+  `denied` `dev-loop-approve` entry. For a pending grant `details` carries
+  `approval_ref` and, when the page is enabled, `decide_url`.
+- A grant already approved is still re-sent as its `approval_ref`: that
+  decides nothing, and it is how a decision whose signal was lost after the
+  page recorded it reaches the parked run (the page then offers nothing more).
+- `POST /api/v1/action-approvals/{id}/decision` refuses an `approve` of a
+  pending `mctl-agents-approve` grant with 403 `decide_page_required` too
+  (`details.approval_ref` only; read `decide_url` from
+  `GET .../dev-loop/{workflow_id}/approval`), so it is not the way around the
+  page; a `deny` stays open (the page's Reject uses it), and a closed grant
+  keeps its typed state refusal.
+- A service or agent credential is refused as before (`decider_forbidden`).
+- `POST /api/v1/operations/mctl-agents-approve/execute` off the grant path
+  (a human admin's token; the MCP tool `mctl_trigger_approve` calls exactly
+  this) flips the proposal to `accepted` itself, so it is refused with 403
+  `decide_page_required` before anything in the body is weighed, audited as a
+  `denied` `mctl-agents-approve` entry with that refusal code. `details`
+  names the proposal's DevLoop `workflow_id` and, when its newest grant is
+  pending and the page is enabled, `approval_ref` and `decide_url`. Under the
+  break-glass only a human admin acting directly may submit it; a service
+  principal still cannot approve without a grant (no content digest), and an
+  agent credential is refused either way.
+- The DevLoop's own flip is unaffected: after the page approves the grant,
+  the worker's agent run submits `mctl-agents-approve` with
+  `X-MCTL-On-Behalf-Of: aar_...`, which the grant authorizes (see "DevLoop
+  approval by grant"). Spending a decision is not making one.
+
+`DEVLOOP_BEARER_APPROVE_ENABLED=true` is the break-glass that restores the
+bearer decision; empty or `false` is off, any other value refuses startup.
 
 ## Surface actors and human-input respondents by principal (#629)
 
@@ -684,8 +788,13 @@ as an audience and as `azp`: the mctl-web site's client
 (`MCTL_WEB_CLIENT_ID`) for `create`, the portal's (`ZITADEL_PORTAL_CLIENT_ID`)
 for `signin`. Any other client, the dev client included, is `401
 id_token_invalid`; a purpose whose client is not configured is `503`. The
-route answers `{"principalId", "githubId", "githubLogin"}`, keyed on the
-GitHub id the token proved. A token of another organization is `400
+route answers `{"principalId", "provider": "github", "githubId",
+"githubLogin"}`, keyed on the GitHub id the token proved. When Google
+customers are accepted (`ZITADEL_HOOK_GOOGLE_IDP_ID`, `docs/federation.md`,
+"Google customers") a Google customer's answer is `{"principalId",
+"provider": "google", "googleSub"}`, keyed on the Google subject, with no
+`githubId`: a client that still requires one refuses a Google customer
+instead of taking it for a GitHub account. A token of another organization is `400
 not_a_customer`, an unproven customer `403 customer_unproven`, a conflict
 `409 customer_conflict`, a disabled principal or refused identity `403`, a
 failed read `503`. Only the portal surface may call it. Resolutions are

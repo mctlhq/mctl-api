@@ -168,7 +168,9 @@ A JSON array, parsed by `auth.ParseOIDCProviders` and validated in
 | `groups_claim` | no | `groups` | Claim read for groups: an array of strings, or (outside the trusted Dex slot) an object whose keys are the group names (ZITADEL's `urn:zitadel:iam:org:project:roles`). Any other shape, or non-string array elements, counts in `federation_groups_claim_unreadable_total{provider}` and is dropped. It reaches `User.Groups` only for the trusted Dex slot or when `grant_groups` is on (see "Groups" below). |
 | `kind` | no | `human` | One of `human`, `agent`, `service`. |
 | `grant_groups` | no | `false` | Whether this entry's groups reach `User.Groups`, i.e. grant tenant access. Off: the claim is dropped and counted in `federation_groups_withheld_total{provider}`. On: kept, with `admins` still stripped. Refused at boot on the trusted Dex slot. See "Groups" below. |
-| `customers_org_id` | no | — | The ZITADEL organization of self-service customer accounts (digits; `human` entries only; at most one entry). When set, every token from this entry must carry `urn:zitadel:iam:user:resourceowner:id` or it is refused, and a customers token resolves by its proven GitHub id. See "Self-service customers" below. |
+| `customers_org_id` | no | — | The ZITADEL organization of self-service customer accounts (digits; `human` entries only; at most one entry). When set, every token from this entry must carry `urn:zitadel:iam:user:resourceowner:id` or it is refused (except a listed `service_subjects` machine user, which skips this), and a customers token resolves by its proven GitHub id. See "Self-service customers" below. |
+| `subject_audiences` | no | — | Extra accepted audiences for single verified subjects, as `{"<subject>": ["<audience>", ...]}` (not on `dex`, and only with the default `subject_claim` `sub`: a mutable claim such as email could be taken by another user). A ZITADEL machine user signing in with its own key (JWT profile) gets only the project id in `aud`, never the client id this entry enforces. Listing the project id in `audiences` would accept it from every client that requests the project audience scope, so any relying party could replay its users' tokens here; keyed by subject, it holds for that machine user alone. Signature, issuer and expiry are checked as for every token. Used by the orchestrator DevLoop principal (docs/orchestrator-devloop.md). |
+| `service_subjects` | no | — | Exact machine subjects that resolve to `kind: service` on this otherwise `human` entry, as `{"<subject>": "<audience>"}`, each pinned to the one audience it must present (also in `audit` mode). For a ZITADEL machine user (JWT profile) that must be a service identity, e.g. the Glovo consent reader, without converting the human ZITADEL entry or adding a second entry on the same issuer (refused). Rules: exact match only (no wildcard, no padding, no empty subject or audience); never derived from token claims, so a human subject of the issuer cannot become a service; such an identity carries no groups even with `grant_groups`; refused at boot on `dex`, on a `kind` other than `human`, with a `subject_claim` other than `sub`, when empty, when a subject repeats, when a subject is also a `subject_audiences` key, and when the same subject is listed on two entries. It may share an entry with `customers_org_id` (see "Threat model" below). Unset: no behaviour change. |
 
 A malformed value, an entry missing `audiences`, an invalid
 `audience_enforcement` or `kind`, a reserved or surface-colliding name, or two
@@ -327,6 +329,65 @@ set, or the boot is refused.
 
 The portal resolves a customer with `POST /api/v1/surface-principals/zitadel`
 (see `docs/principals.md`).
+
+#### Google customers (mctl-api#1079, slice 2)
+
+A customer may sign in with Google instead. The identity hook then issues
+`mctl:idp=google` and `mctl:google_sub` (the Google subject) and no
+`mctl:github_*` claim (`docs/zitadel-identity-hook.md`, "Google").
+
+- **Dark by default.** A Google customer is accepted only when
+  `ZITADEL_HOOK_GOOGLE_IDP_ID` is a ZITADEL resource id, differs from
+  `ZITADEL_HOOK_GITHUB_IDP_ID`, and `ZITADEL_HOOK_CUSTOMERS_ORG_ID` equals
+  the entry's `customers_org_id`. The same condition decides the OAuth
+  chooser's "Sign in with Google" and the bearer path (only the entry of
+  that organization accepts Google tokens). Otherwise a Google token is
+  refused as unproven, exactly as before. zitadel-iac writes the id only
+  while `customers_google_idp_enabled` is on, so a release is inert until
+  that flip.
+- **Keyed on the Google subject.** The principal is the one holding
+  `('google', '', <sub>)`, provisioned on first sight, then linked to the
+  ZITADEL identity, as for GitHub. The provider name `google` is reserved:
+  no `MCTL_OIDC_PROVIDERS` entry may use it. A Google identity has no
+  display name (the token carries neither email nor name) and never an
+  issuer, so the namespace has one row per subject.
+- **Separate from GitHub.** A Google subject and a GitHub id with the same
+  digits are different principals. Linking is off in ZITADEL, so a person
+  who signs in once with each gets two customers accounts and two
+  principals; a ZITADEL subject already linked to a GitHub customer is a
+  conflict (409), never re-keyed.
+- **Mixed tokens are refused.** A Google token with any `mctl:github_*`
+  claim, or a GitHub token with `mctl:google_sub`, is unproven.
+- **Portal resolution (slice 3).** `POST /api/v1/surface-principals/zitadel`
+  accepts a Google customer under the same condition and answers
+  `provider: "google"` and `googleSub` instead of the GitHub fields
+  (`docs/principals.md`).
+- **Workspaces.** A workspace claim (`POST
+  /api/v1/surface-principals/signup-claim`) is keyed on the customer's
+  provider: `signup_requests.github_id` for GitHub, `google_sub` for Google,
+  never both. Invitations are decided by GitHub login, so there are none
+  for Google: a Google customer is admitted by the public flow only, which
+  is on when `ZITADEL_HOOK_CUSTOMER_CREATE_GOOGLE_SUBS` is exactly `*`,
+  Google customers are accepted and `SIGNUP_PUBLIC_WORKSPACES` is exactly
+  `true`. It spends the same slot budget as GitHub claims. The same flag
+  gates the GitHub public flow: an open creation allowlist alone creates
+  accounts, never workspaces. A Google creation allowlist grants an account, not a workspace,
+  and no Google subject joins the GitHub pilot cohort. A principal holding
+  both a GitHub and a Google identity is refused as ambiguous.
+- **Deletion.** A Google customer's deletion manifest names its Google
+  subject and no GitHub login (`google_sub` in the manifest; stored as
+  `google:<sub>` in `customer_deletions.github_id`, so the existing
+  one-active-deletion index covers both providers, and a release without
+  Google support never progresses a Google row). The IdP check expects one
+  link to the Google IdP (`ZITADEL_HOOK_GOOGLE_IDP_ID`) naming that subject;
+  while it is unset, a Google deletion fails closed there. The site's
+  sessions are revoked by `{google_sub, subject}`, the signup reservation is
+  released by `google_sub`, and the identity hook refuses to re-create the
+  Google account until the deletion is released, as for GitHub.
+- **Not yet everywhere.** A Google customer has no GitHub login, so routes
+  that act as the caller's GitHub login (repository sync) answer as for any
+  principal without one. The portal's cleanup and lifecycle calls receive an
+  empty `login` for a Google customer.
 
 ## GitHub Actions: CI deploys (mctl-api#530)
 
@@ -595,18 +656,22 @@ These limits are deliberate:
   (10 per minute) is per host and shared by every document on it, and a
   `.suffix` entry lets a caller pick hosts and fill the bounded rate map.
 - **Unusable redirect entries are dropped.** A well-formed `redirect_uris`
-  entry that is neither https nor loopback-IP http (for example
-  `http://localhost/callback`, which Codex lists) is ignored rather than
-  refusing the document; a document left with none is refused, and a malformed
-  entry still refuses it. The `redirect_uri` of a request must match the
-  accepted set exactly (loopback IPs with any port), with no normalisation. A
+  entry that is neither https nor loopback http (for example a custom
+  scheme) is ignored rather than refusing the document; a document left with
+  none is refused, and a malformed entry still refuses it. The `redirect_uri`
+  of a request must match the accepted set exactly (loopback hosts with any
+  port), with no normalisation. A
   refused `redirect_uri` is logged with the dropped entries
   (`oauth: redirect_uri not in the client metadata document`).
-- **Loopback is the host spelled exactly `127.0.0.1` or `[::1]`.** The check
-  compares text, so other loopback addresses and other spellings of these two
-  (`127.000.000.001`, `[::0001]`) are refused. This is stricter than RFC 8252
-  section 7.3, which allows any loopback address. Widen it only for a real
-  native client that needs it.
+- **Loopback is the host spelled exactly `127.0.0.1`, `[::1]` or
+  `localhost`.** The check compares text, so other loopback addresses and
+  other spellings (`127.000.000.001`, `[::0001]`, `LOCALHOST`, `localhost.`)
+  are refused, and `localhost` and `127.0.0.1` never match each other's
+  entries. This is stricter than RFC 8252 section 7.3, which allows any
+  loopback address. Widen it only for a real native client that needs it.
+  `localhost` is accepted for that reason, despite section 8.3: Claude Code's
+  document (`https://claude.ai/oauth/claude-code-client-metadata`) lists
+  `http://localhost/callback` and sends that form with an ephemeral port.
 
 ## `MCTL_FEDERATION_DISABLED`: the kill switch
 
@@ -702,3 +767,168 @@ mctl-api#374's requirements/design records):
 - Re-resolving groups on refresh (slice C).
 - Any change to authorization, `ADMIN_USERS`, or tenant resolution by GitHub
   login — that is mctl-api#377.
+
+### Service identity for a ZITADEL machine user (`service_subjects`)
+
+The Glovo consent gate (`GLOVO_CONSENT_SERVICE_PROVIDER` /
+`GLOVO_CONSENT_SERVICE_SUBJECT`) requires an identity of kind `service`. The
+ZITADEL entry stays `human`; the machine user is listed on it. Exact shape
+(placeholders, no real ids):
+
+```json
+{"name":"zitadel","issuer":"https://<zitadel-issuer>","audiences":["<client-id>"],
+ "service_subjects":{"<consent-reader-machine-user-id>":"<zitadel-project-id>"}}
+```
+
+Add the `service_subjects` key to the existing ZITADEL entry of
+`MCTL_OIDC_PROVIDERS` (keep every other key as is), then set
+
+```
+GLOVO_CONSENT_SERVICE_PROVIDER=zitadel          # the entry's name
+GLOVO_CONSENT_SERVICE_SUBJECT=<consent-reader-machine-user-id>
+```
+
+The audience is the project id a machine user receives in `aud` with a JWT
+profile exchange (the same value `subject_audiences` uses). The kill-switch
+caller (mctl-api to mctl-glovo) is outbound and needs no entry here.
+
+With `GLOVO_CONSENT_ENABLED=true`, boot (and `--check-config`) also refuses a
+reader that can never resolve to kind `service`: a provider that is not an
+`MCTL_OIDC_PROVIDERS` entry, or, on a `human` or `agent` entry, a subject that
+is not in its `service_subjects`.
+
+Boot-time refusals where the consent routes used to stay silently off (new in
+this change; `GLOVO_CONSENT_ENABLED` is not set in any deployment today, checked
+on mctl-gitops `origin/main`, so no existing rollout changes). With
+`GLOVO_CONSENT_ENABLED=true` (env names exact):
+
+- `GLOVO_CONSENT_SERVICE_PROVIDER` or `GLOVO_CONSENT_SERVICE_SUBJECT` empty or
+  unset: refused (`--check-config` exits 1; boot exits 1). Before, boot logged
+  `glovo link consent disabled` and kept the routes off while the flag said on.
+- `GLOVO_CONSENT_ENABLED` set to anything other than `true` or `false` (for
+  example `yes`, `TRUE`): refused the same way. Unset or `false` is off and
+  unchecked.
+- Like every federation check, boot skips these while
+  `MCTL_FEDERATION_DISABLED` is on; `--check-config` never skips.
+
+Not checked, because the values live in Secrets `--check-config` cannot see:
+`GLOVO_CONSENT_DB_URL` / `AUDIT_DB_URL` (a missing one still leaves the routes
+off with a boot log line) and whether the store opens.
+
+#### What a machine-user token carries (evidence and gaps)
+
+Sources: ZITADEL docs via Context7 (`/zitadel/zitadel`: service-account
+"private key JWT" guide and the reserved-scopes reference), the zitadel-iac
+Terraform and the mctl-glovo `token-refresher` on `origin/main`.
+
+- Grant: the refresher posts `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`,
+  an RS256 `assertion` (`iss` = `sub` = machine user id, `aud` = the issuer URL,
+  5 minute lifetime) and `scope` = the value of `ZITADEL_SCOPE`
+  (`mctl-glovo/internal/tokenrefresh`; `cmd/token-refresher` reads
+  `ZITADEL_SCOPE`, `ZITADEL_USER_ID`, `ZITADEL_KEY_ID`, `KEY_FILE`, `TOKEN_FILE`).
+- Access token format: the consent reader is declared with
+  `access_token_type = ACCESS_TOKEN_TYPE_JWT` (`iac/c2-machine-users.tf`), so the
+  token is a JWT mctl-api can verify against the issuer's keys.
+- `sub`: the machine user id. `iss`: the ZITADEL issuer. These are the standard
+  claims of the issued token.
+- `aud`: ZITADEL documents that the reserved scope
+  `urn:zitadel:iam:org:project:id:{projectId}:aud` "adds the requested project id
+  to the audience of the access token". It adds; it does not say the audience is
+  that id alone. So `aud` contains the project id when that scope is requested,
+  and may contain other values. mctl-api only requires that `aud` CONTAINS the
+  subject's pinned audience, and refuses a listed subject whose `aud` lacks it,
+  so extra values are harmless; a token minted without the scope is refused.
+- `urn:zitadel:iam:org:project:id:{projectId}:aud` is also what the docs require
+  for the token to pass ZITADEL's own introspection; mctl-api does not
+  introspect, it verifies the JWT.
+- `resourceowner`: ZITADEL documents `urn:zitadel:iam:user:resourceowner`
+  ("id, name and primary_domain of the user's organization will be included").
+  The claim `urn:zitadel:iam:user:resourceowner:id` is therefore present only when
+  that scope is requested. The consent refresher's scope does not request it,
+  which is why the customers rule above exempts a listed service subject.
+- The pinned audience: zitadel-iac publishes, in the ConfigMap
+  `mctl-api-c2-machine-ids` (ids only, no secret), `consent_audience` =
+  the `mctl-api` project id and `consent_scope` =
+  `openid urn:zitadel:iam:org:project:id:<that project id>:aud`
+  (`iac/c2-machine-users.tf`, pinned by `tests/c2_machine_users.tftest.hcl`). The
+  Deployment of the refresher takes `ZITADEL_SCOPE` from the `scope` key of the
+  `<app>-consent-reader` Secret, which the operator copies from that ConfigMap by
+  hand into Vault (the c2-machine-users.tf comment: "The operator copies the
+  consumer's values into Vault by hand").
+
+So the assumption "aud contains the project id" holds if, and only if, the value
+operators put into Vault for `scope` equals the ConfigMap's `consent_scope` and
+`service_subjects` pins `consent_audience`. The unit tests here fake the verified
+token with `aud = [project id]`, which is the minimal shape and a subset of what
+ZITADEL may issue.
+
+Unverified until a live token is minted (nobody has decoded one): the exact `aud`
+list ZITADEL puts into a JWT-profile token of this machine user (extra entries,
+the order); that `sub` and `iss` are exactly the user id and
+`https://auth.mctl.ai` in the issued JWT; that the Vault `scope` value is the
+ConfigMap one (the secret is not read); and that no `resourceowner` claim is
+present. Check once: mint with the refresher, decode the payload locally and
+compare `sub`, `iss` and `aud` with `consent_user_id`, the issuer and
+`consent_audience` from the ConfigMap, never printing the token.
+
+#### `service_subjects` with `customers_org_id` (the live ZITADEL entry)
+
+The ZITADEL entry carries `customers_org_id`, so every other token of it must
+name its user's organization. A machine user's JWT-profile token carries no
+`urn:zitadel:iam:user:resourceowner:id` claim unless that scope is requested,
+so the rule is per subject:
+
+| Token | Result |
+| --- | --- |
+| `sub` is a listed service subject, `aud` contains its pinned audience | `kind: service`. No resourceowner needed; a resourceowner or customer claims it carries are ignored. Never a customer, no groups (not even with `grant_groups`), no principal mapping by GitHub id. |
+| `sub` is a listed service subject, any other audience (the entry's own included), in `audit` mode too | refused |
+| any other subject | exactly as before: resourceowner required (else refused), customers-org users resolve as customers, a user of another org is `human`, an unproven customer is refused |
+
+Precedence: `service_subjects` is decided first, by exact match on `sub`; only
+a subject that is not listed reaches the customers checks. Nothing in a token
+(`kind`, `groups`, `azp`, `client_id`, `preferred_username`, a resourceowner)
+can make an unlisted subject a service, or a listed one a customer.
+
+#### Threat model
+
+The service identity is a verified machine user of the issuer, listed by id in
+configuration, presenting a token minted for one audience only. What an
+attacker would need and what stops it:
+
+- Be a human with the machine user's id as `sub`: the id is the issuer's, a
+  human cannot choose it; and such a token still needs the pinned audience,
+  which a user-facing client does not request (the entry's own audience is
+  refused for the listed subject).
+- Replay the machine user's token elsewhere: it carries the project audience,
+  which no other subject may use on this entry, and the consent gate reaches
+  only its own prefix (every other path is 401 for it).
+- Present a token from another issuer or signed by another key: issuer routing
+  and the signature check are unchanged; the same subject on two entries is
+  refused at boot.
+- Pad, case-fold or extend the id, send it empty, swap `sub` and `aud`: exact
+  match only; no wildcard, padded or empty key or audience is accepted.
+- Gain a customer identity (and so a customers-org principal) through a
+  resourceowner claim of the customers org: the customers block is skipped for
+  a listed subject, so the identity has `Customer == nil`.
+- Gain tenant or admin access through groups: groups are dropped for a service
+  subject whatever `grant_groups` says.
+
+A `kind: service` federated identity has no capability beyond the kind itself:
+it is not the built-in service token, not an agent, not CI, and the consent
+gate additionally requires the exact provider and subject.
+
+## Checking the configuration without booting
+
+`mctl-api --check-config` runs the startup validation of the values the
+zitadel-iac Job writes (`MCTL_OIDC_PROVIDERS`, the `OAUTH_UPSTREAM` /
+`OAUTH_ZITADEL_*` / `ZITADEL_LINK_PROVIDER` cross-checks, the
+`ZITADEL_HOOK_*` keys and `customers_org_id` against
+`ZITADEL_HOOK_CUSTOMERS_ORG_ID`) from the environment, then exits: `0` with
+the line `mctl-api check-config: ok` on stdout, or `1` with the refusal on
+stderr. It needs no database, cluster or network, and ignores
+`MCTL_FEDERATION_DISABLED` (a value that boots only because the kill switch is
+on is not one to merge). `validate()` calls the same function, so a rule added
+there is a rule in the check. An image that predates the flag ignores it and
+boots the server, so a caller must require the `ok` line, not just exit 0.
+Not covered: `auth.NewRegistry` composition (needs issuer discovery) and keys
+from other Secrets.

@@ -35,6 +35,11 @@ const (
 	// ProviderGitHub: subject is the numeric GitHub user id. The login is
 	// display only, because logins can be renamed and then reused.
 	ProviderGitHub = "github"
+	// ProviderGoogle: subject is the Google account's OIDC subject, which
+	// never changes or moves to another account (mctl-api#1079). Only a
+	// customers-organization ZITADEL token whose identity hook proved it
+	// yields one; no provider may mint into it.
+	ProviderGoogle = "google"
 	// ProviderDex: issuer is the token's iss, subject its sub.
 	ProviderDex = "dex"
 	// ProviderService: subject is "mctl-agent", "surface:<name>", the usage
@@ -81,8 +86,8 @@ type Identity struct {
 	Kind    string
 	// Customer is set only on a ZITADEL identity of the customers
 	// organization (customer.go). The resolver then keys the principal on
-	// the GitHub id it carries and links this identity to it, instead of
-	// provisioning a principal for the ZITADEL subject.
+	// the GitHub id or Google subject it carries and links this identity to
+	// it, instead of provisioning a principal for the ZITADEL subject.
 	Customer *CustomerProof
 }
 
@@ -149,11 +154,21 @@ func (u *User) Identity() (Identity, bool) {
 		return Identity{Provider: ProviderService, Subject: UsageWriterUserID, Display: UsageWriterUserID, Kind: KindService}, true
 	case u.evidenceWriter:
 		return Identity{Provider: ProviderService, Subject: EvidenceWriterUserID, Display: EvidenceWriterUserID, Kind: KindService}, true
+	case u.glovoWorker:
+		return Identity{Provider: ProviderService, Subject: GlovoWorkerUserID, Display: GlovoWorkerUserID, Kind: KindService}, true
+	case u.glovoFacade:
+		return Identity{Provider: ProviderService, Subject: GlovoFacadeUserID, Display: GlovoFacadeUserID, Kind: KindService}, true
+	case u.glovoControlWorker:
+		return Identity{Provider: ProviderService, Subject: GlovoControlWorkerUserID, Display: GlovoControlWorkerUserID, Kind: KindService}, true
 	case u.registryPublisher:
 		return Identity{Provider: ProviderService, Subject: RegistryPublisherUserID, Display: RegistryPublisherUserID, Kind: KindService}, true
 	case u.supportIncidentProducer:
 		return Identity{Provider: ProviderService, Subject: SupportIncidentProducerUserID, Display: SupportIncidentProducerUserID, Kind: KindService}, true
 	case u.securityProvider != "":
+		return Identity{Provider: ProviderService, Subject: u.ID, Display: u.ID, Kind: KindService}, true
+	case u.orchestratorDevLoop:
+		return Identity{Provider: u.oidcProviderName, Issuer: u.oidcIssuer, Subject: u.oidcSubject, Display: OrchestratorDevLoopUserID, Kind: KindService}, true
+	case u.bridgeProvider != "":
 		return Identity{Provider: ProviderService, Subject: u.ID, Display: u.ID, Kind: KindService}, true
 	case u.ci:
 		return Identity{Provider: ProviderGitHubActions, Issuer: GitHubActionsIssuer, Subject: u.ciRepositoryID, Display: u.ID, Kind: KindService}, true

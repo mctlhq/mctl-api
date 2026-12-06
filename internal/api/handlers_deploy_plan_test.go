@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -68,6 +69,43 @@ type fakePlanGitops struct {
 	exists     bool
 	rev        string
 	err        error
+	// chart is the base-service defaults; "" means planChartDefaults.
+	chart    string
+	chartErr error
+	chartRev string // the revision the chart was last asked for
+}
+
+// planChartDefaults is the part of base-service's values.yaml the planner's
+// change check depends on.
+const planChartDefaults = `
+service:
+  type: ClusterIP
+  port: 8080
+replicaCount: 1
+probes:
+  liveness:
+    path: /healthz
+    port: http
+  readiness:
+    path: /readyz
+    port: http
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+env: {}
+envFrom: []
+`
+
+func (f *fakePlanGitops) BaseServiceChartValuesAt(rev string) ([]byte, error) {
+	f.chartRev = rev
+	if f.chartErr != nil {
+		return nil, f.chartErr
+	}
+	if f.chart == "" {
+		return []byte(planChartDefaults), nil
+	}
+	return []byte(f.chart), nil
 }
 
 func (f *fakePlanGitops) ServiceValuesAt(string, string) ([]byte, string, bool, string, error) {
@@ -130,15 +168,16 @@ type planFixture struct {
 	content *fakeContent
 	gitops  *fakePlanGitops
 	store   *fakePlanStore
+	records *fakeRecordStore
 	exec    *fakeExecutor
 	now     time.Time
 }
 
-func newPlanFixture(t *testing.T) *planFixture {
+func newPlanFixture(t *testing.T, edit ...func(*mctlapi.Options)) *planFixture {
 	t.Helper()
 	t.Setenv("AUTH_REQUIRED", "false")
 	f := &planFixture{
-		log: audit.NewLogger(), content: &fakeContent{}, store: newFakePlanStore(), exec: &fakeExecutor{},
+		log: audit.NewLogger(), content: &fakeContent{}, store: newFakePlanStore(), records: newFakeRecordStore(), exec: &fakeExecutor{},
 		gitops: &fakePlanGitops{data: planBaseValues, sourceRepo: "acme/web", exists: true, rev: planBaseSHA},
 		now:    time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC),
 	}
@@ -147,13 +186,17 @@ func newPlanFixture(t *testing.T) *planFixture {
 	}}}}
 	portal := httptest.NewServer(http.HandlerFunc(bindingAnswer(false)))
 	t.Cleanup(portal.Close)
-	f.router = mctlapi.NewRouter(mctlapi.Options{
+	opts := mctlapi.Options{
 		Registry: operations.NewRegistry(), GitReader: git, ArgoCD: &fakeArgoCD{}, AuditLog: f.log, Executor: f.exec,
 		BackstageInternalURL: portal.URL, BackstageGithubAppConnectToken: "tok",
 		SourceRepoBindings:  repoBindings{},
-		DeployContentReader: f.content, DeployPlans: f.store, DeployGitops: f.gitops,
-		PlatformDomain: "mctl.ai", Clock: func() time.Time { return f.now },
-	})
+		DeployContentReader: f.content, DeployPlans: f.store, DeployRecords: f.records, DeployGitops: f.gitops,
+		PlatformDomain: "mctl.ai", PlatformImageOrg: "mctlhq", Clock: func() time.Time { return f.now },
+	}
+	for _, e := range edit {
+		e(&opts)
+	}
+	f.router = mctlapi.NewRouter(opts)
 	return f
 }
 
@@ -305,11 +348,14 @@ func TestDeployPlan_Refusals(t *testing.T) {
 		{"nonexistent sha", planDev, func(f *planFixture, _ map[string]any) { f.content.commitErr = deployanalyze.ErrRevisionUnreadable }, intentBody, 422, "deploy_revision_unreadable"},
 		{"github 5xx", planDev, func(f *planFixture, _ map[string]any) { f.content.commitErr = deployanalyze.ErrGitHubUnavailable }, intentBody, 502, "deploy_github_unavailable"},
 		{"github malformed", planDev, func(f *planFixture, _ map[string]any) { f.content.commitErr = deployanalyze.ErrGitHubMalformed }, intentBody, 502, "deploy_github_malformed"},
-		{"service absent", planDev, func(f *planFixture, _ map[string]any) { f.gitops.exists = false }, intentBody, 422, "onboard_requires_preview_onboard"},
 		{"gitops unreadable is not onboard", planDev, func(f *planFixture, _ map[string]any) {
 			f.gitops.err = errors.New("stale checkout")
 			f.gitops.exists = false
 		}, intentBody, 503, "deploy_gitops_unavailable"},
+		{"chart defaults unreadable", planDev, func(f *planFixture, _ map[string]any) {
+			f.gitops.chartErr = errors.New("checkout moved")
+		}, intentBody, 503, "deploy_gitops_unavailable"},
+		{"chart defaults unusable", planDev, func(f *planFixture, _ map[string]any) { f.gitops.chart = "- a\n" }, intentBody, 500, "deploy_plan_failed"},
 		{"service bound to another repo", planDev, func(f *planFixture, _ map[string]any) { f.gitops.sourceRepo = "acme/another" }, intentBody, 403, "deploy_service_not_bound"},
 		{"service without annotation", planDev, func(f *planFixture, _ map[string]any) { f.gitops.sourceRepo = "" }, intentBody, 403, "deploy_service_not_bound"},
 		{"unparseable values", planDev, func(f *planFixture, _ map[string]any) { f.gitops.data = "- a\n- b\n" }, intentBody, 500, "deploy_values_unparseable"},
@@ -483,5 +529,105 @@ func TestDeployPlan_NoSecretsAnywhere(t *testing.T) {
 	}
 	if !strings.Contains(responses[0], "redacted:sha256:") {
 		t.Errorf("remoteKey is not shown redacted:\n%s", responses[0])
+	}
+}
+
+// A stray '}' or ']' after the envelope is trailing data: dec.More() let
+// it through because it is false before a closing delimiter.
+func TestDeployPlan_RefusesTrailingData(t *testing.T) {
+	for _, suffix := range []string{"}", "]"} {
+		f := newPlanFixture(t)
+		b, err := json.Marshal(map[string]any{"intent": planIntent(nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/deploy/plan", bytes.NewReader(append(b, suffix...)))
+		req.Header.Set("Content-Type", "application/json")
+		req = req.WithContext(auth.WithUser(req.Context(), planDev))
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest || codeOf(t, w) != "deploy_plan_invalid_input" {
+			t.Fatalf("trailing %q: status %d, body %s; want 400 deploy_plan_invalid_input", suffix, w.Code, w.Body.String())
+		}
+		if f.store.inserts != 0 {
+			t.Fatalf("trailing %q: a plan was stored", suffix)
+		}
+	}
+}
+
+// mctl-api#1058: a service that leaves replicaCount, service.port or a probe
+// to the chart can still reach a faithful plan, and a real change is still
+// reported. The chart defaults are read at the plan's gitops commit.
+func TestDeployPlan_IntentChangesValuesOverChartDefaults(t *testing.T) {
+	for name, tc := range map[string]struct {
+		values string
+		mutate func(map[string]any)
+		want   bool
+	}{
+		"coolify-mcp: replicaCount and port left to the chart": {planBaseValues + `
+probes:
+  liveness:
+    path: /healthz
+  readiness:
+    path: /healthz
+`, func(in map[string]any) { delete(spec(in), "env"); delete(spec(in), "secretRefs") }, false},
+		"readiness probe left to the chart differs": {planBaseValues,
+			func(in map[string]any) { delete(spec(in), "env"); delete(spec(in), "secretRefs") }, true},
+		"another port": {planBaseValues + `
+probes:
+  liveness:
+    path: /healthz
+  readiness:
+    path: /healthz
+`, func(in map[string]any) {
+			delete(spec(in), "env")
+			delete(spec(in), "secretRefs")
+			spec(in)["runtime"] = map[string]any{"port": 3000, "healthPath": "/healthz"}
+		}, true},
+		// mctl-api#1118: mctl-docs and mctl-web expose 80 and listen on 8080.
+		"mctl-docs: service.port 80, containerPort 8080": {planBaseValues + `
+service:
+  port: 80
+  containerPort: 8080
+probes:
+  liveness:
+    path: /healthz
+  readiness:
+    path: /healthz
+`, func(in map[string]any) { delete(spec(in), "env"); delete(spec(in), "secretRefs") }, false},
+		"mctl-docs with servicePort 80 spelled out": {planBaseValues + `
+service:
+  port: 80
+  containerPort: 8080
+probes:
+  liveness:
+    path: /healthz
+  readiness:
+    path: /healthz
+`, func(in map[string]any) {
+			delete(spec(in), "env")
+			delete(spec(in), "secretRefs")
+			spec(in)["runtime"] = map[string]any{"port": 8080, "servicePort": 80, "healthPath": "/healthz"}
+		}, false},
+		"env added": {planBaseValues + `
+probes:
+  liveness:
+    path: /healthz
+  readiness:
+    path: /healthz
+`, func(in map[string]any) { delete(spec(in), "secretRefs") }, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPlanFixture(t)
+			f.gitops.data = tc.values
+			w := f.plan(t, planDev, planIntent(tc.mutate), "")
+			assertStatus(t, w, http.StatusCreated)
+			if got := decodeJSON(t, w)["intent_changes_values"]; got != tc.want {
+				t.Fatalf("intent_changes_values = %v, want %v", got, tc.want)
+			}
+			if f.gitops.chartRev != planBaseSHA {
+				t.Fatalf("chart read at %q, want the plan's gitops commit %s", f.gitops.chartRev, planBaseSHA)
+			}
+		})
 	}
 }

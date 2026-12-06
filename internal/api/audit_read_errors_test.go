@@ -18,8 +18,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	mctlapi "github.com/mctlhq/mctl-api/internal/api"
 	"github.com/mctlhq/mctl-api/internal/argocd"
@@ -52,7 +54,9 @@ func (unreadableAuditLog) LookupByWorkflow(context.Context, string) (*audit.Entr
 	return &e, nil
 }
 
-func (unreadableAuditLog) List(int) []audit.Entry { return []audit.Entry{unreadableEntry()} }
+func (unreadableAuditLog) ListFeed(context.Context, int, audit.CollabReader) ([]audit.Entry, error) {
+	return []audit.Entry{unreadableEntry()}, nil
+}
 
 // countingExecutor records every live status lookup, so a test can prove the
 // cron fallback was not taken.
@@ -226,6 +230,191 @@ func TestGetWorkflow_ReadableRowUnchanged(t *testing.T) {
 	for _, k := range []string{"workflow", "audit", "namespace", "live"} {
 		if _, ok := body[k]; !ok {
 			t.Errorf("response lost key %q: %v", k, body)
+		}
+	}
+}
+
+// failingFeedLog fails every read of the audit feed.
+type failingFeedLog struct{ *audit.Logger }
+
+func (failingFeedLog) ListFeed(context.Context, int, audit.CollabReader) ([]audit.Entry, error) {
+	return nil, errors.New("pool closed")
+}
+
+// A feed that could not be read is not an empty feed.
+func TestCollabAuditFeedReadFailureIsNotAnEmptyFeed(t *testing.T) {
+	router, _ := auditRouter(failingFeedLog{audit.NewLogger()})
+	for _, path := range []string{"/api/v1/audit", "/api/v1/workflows"} {
+		w := getAs(t, router, path, adminUser)
+		wantStatus(t, path, w.Code, http.StatusServiceUnavailable, w.Body.String())
+		if strings.Contains(w.Body.String(), "pool closed") {
+			t.Errorf("%s leaks the cause: %s", path, w.Body.String())
+		}
+	}
+}
+
+// cronHistory answers the scheduled runs of the agent-run list.
+type cronHistory struct {
+	*fakeExecutor
+	err error
+}
+
+func (c cronHistory) ListCronAgentRuns(context.Context, string, string, time.Time) ([]map[string]interface{}, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
+	return []map[string]interface{}{{"workflowName": "wf-cron", "source": "cron", "timestamp": "2026-12-01T00:00:00Z"}}, nil
+}
+
+// The agent-run list has two histories. One that cannot be read is named and
+// does not hide the other; with neither there is no list.
+func TestCollabAgentRunsNameTheHistoryThatCouldNotBeRead(t *testing.T) {
+	ok := audit.NewLogger()
+	ok.Log(audit.Entry{Operation: "mctl-agents-daily", WorkflowName: "wf-operator"})
+	broken := errors.New("pool closed")
+	for name, c := range map[string]struct {
+		log     audit.Log
+		cronErr error
+		status  int
+		run     string
+		errors  []string
+	}{
+		"both read":       {ok, nil, http.StatusOK, "", nil},
+		"no audit":        {failingFeedLog{audit.NewLogger()}, nil, http.StatusOK, "wf-cron", []string{"operatorHistoryError"}},
+		"no cluster":      {ok, broken, http.StatusOK, "wf-operator", []string{"cronHistoryError"}},
+		"neither history": {failingFeedLog{audit.NewLogger()}, broken, http.StatusServiceUnavailable, "", nil},
+	} {
+		router := mctlapi.NewRouter(mctlapi.Options{Registry: operations.NewRegistry(), GitReader: &fakeGitReader{},
+			ArgoCD: &fakeArgoCD{apps: map[string]*argocd.AppStatus{}}, AuditLog: c.log,
+			Executor: cronHistory{&fakeExecutor{}, c.cronErr}})
+		w := getAs(t, router, "/api/v1/agent-runs", adminUser)
+		wantStatus(t, name, w.Code, c.status, w.Body.String())
+		if strings.Contains(w.Body.String(), "pool closed") {
+			t.Errorf("%s leaks the cause: %s", name, w.Body.String())
+		}
+		if c.status != http.StatusOK {
+			continue
+		}
+		body := decodeJSON(t, w)
+		for _, key := range []string{"operatorHistoryError", "cronHistoryError"} {
+			if _, has := body[key]; has != slices.Contains(c.errors, key) {
+				t.Errorf("%s: %s present = %v: %v", name, key, has, body)
+			}
+		}
+		if c.run != "" {
+			items, _ := body["items"].([]interface{})
+			if len(items) != 1 || items[0].(map[string]interface{})["workflowName"] != c.run {
+				t.Errorf("%s: items %v, want %s", name, items, c.run)
+			}
+		}
+	}
+}
+
+// historyRead is one read of a history of the agent-run list.
+type historyRead func(ctx context.Context) error
+
+type hookedFeed struct {
+	*audit.Logger
+	read historyRead
+}
+
+func (h hookedFeed) ListFeed(ctx context.Context, limit int, c audit.CollabReader) ([]audit.Entry, error) {
+	if err := h.read(ctx); err != nil {
+		return nil, err
+	}
+	return h.Logger.ListFeed(ctx, limit, c)
+}
+
+type hookedCron struct {
+	*fakeExecutor
+	read historyRead
+}
+
+func (h hookedCron) ListCronAgentRuns(ctx context.Context, _, _ string, _ time.Time) ([]map[string]interface{}, error) {
+	if err := h.read(ctx); err != nil {
+		return nil, err
+	}
+	return []map[string]interface{}{{"workflowName": "wf-cron", "source": "cron", "timestamp": "2026-12-01T00:00:00Z"}}, nil
+}
+
+// agentRuns asks for the agent-run list over the two hooked histories.
+func agentRuns(t *testing.T, audited, cron historyRead) map[string]any {
+	t.Helper()
+	log := audit.NewLogger()
+	log.Log(audit.Entry{Operation: "mctl-agents-daily", WorkflowName: "wf-operator"})
+	router := mctlapi.NewRouter(mctlapi.Options{Registry: operations.NewRegistry(), GitReader: &fakeGitReader{},
+		ArgoCD: &fakeArgoCD{apps: map[string]*argocd.AppStatus{}}, AuditLog: hookedFeed{log, audited},
+		Executor: hookedCron{&fakeExecutor{}, cron}})
+	w := getAs(t, router, "/api/v1/agent-runs", adminUser)
+	wantStatus(t, "agent runs", w.Code, http.StatusOK, w.Body.String())
+	return decodeJSON(t, w)
+}
+
+// Neither history of the agent-run list waits for the other to be over.
+func TestCollabAgentRunsReadBothHistoriesAtOnce(t *testing.T) {
+	// meet returns once the other read has begun as well.
+	meet := func(mine, other chan struct{}) historyRead {
+		return func(context.Context) error {
+			close(mine)
+			select {
+			case <-other:
+				return nil
+			case <-time.After(2 * time.Second):
+				return errors.New("the other history was not being read")
+			}
+		}
+	}
+	audited, cron := make(chan struct{}), make(chan struct{})
+	body := agentRuns(t, meet(audited, cron), meet(cron, audited))
+	if body["count"] != float64(2) || body["operatorHistoryError"] != nil || body["cronHistoryError"] != nil {
+		t.Errorf("body = %v", body)
+	}
+}
+
+// The cluster history is read on its own goroutine, out of reach of the
+// recovering middleware: a panic there is a history that was not read, not the
+// end of the process.
+func TestCollabAgentRunsSurviveAPanicOfTheClusterRead(t *testing.T) {
+	body := agentRuns(t,
+		func(context.Context) error { return nil },
+		func(context.Context) error { panic("cluster read") })
+	items, _ := body["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["workflowName"] != "wf-operator" ||
+		body["cronHistoryError"] == nil || body["operatorHistoryError"] != nil {
+		t.Errorf("body = %v", body)
+	}
+}
+
+// A history that stalls is cut off in time to answer with the other one.
+func TestCollabAgentRunsAnswerPartiallyWhenOneHistoryStalls(t *testing.T) {
+	if got := mctlapi.AgentRunsReadBudget(); got <= 0 || got > mctlapi.ServerWriteTimeout-5*time.Second {
+		t.Errorf("read budget %s leaves no time to answer within %s", got, mctlapi.ServerWriteTimeout)
+	}
+	t.Cleanup(mctlapi.SetAgentRunsReadBudget(100 * time.Millisecond))
+	answers := func(context.Context) error { return nil }
+	stalls := func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(3 * time.Second):
+			return errors.New("the read had no bound")
+		}
+	}
+	for name, c := range map[string]struct {
+		audited, cron      historyRead
+		run, missing, read string
+	}{
+		"cluster stalls": {answers, stalls, "wf-operator", "cronHistoryError", "operatorHistoryError"},
+		"audit stalls":   {stalls, answers, "wf-cron", "operatorHistoryError", "cronHistoryError"},
+	} {
+		start := time.Now()
+		body := agentRuns(t, c.audited, c.cron)
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("%s: the answer took %s", name, took)
+		}
+		items, _ := body["items"].([]any)
+		if len(items) != 1 || items[0].(map[string]any)["workflowName"] != c.run || body[c.missing] == nil || body[c.read] != nil {
+			t.Errorf("%s: body = %v", name, body)
 		}
 	}
 }

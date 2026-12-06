@@ -94,6 +94,19 @@ func (s *Store) IngestRequest(ctx context.Context, raw []byte, actor Actor) (*St
 	if err != nil {
 		return nil, false, err
 	}
+	// A byte-identical replay of a stored request was verified when it was
+	// first ingested. It must not depend on the provenance store being up.
+	// Any read failure other than "not found" is an error, never a miss.
+	if stored, rerr := s.Request(ctx, req.RequestID); rerr == nil {
+		if bytes.Equal(stored.Document, raw) {
+			return stored, true, nil
+		}
+	} else if !errors.Is(rerr, ErrRequestNotFound) {
+		return nil, false, rerr
+	}
+	if err := s.checkAuthoring(ctx, req); err != nil {
+		return nil, false, err
+	}
 	tag, err := s.pool.Exec(ctx, `
 INSERT INTO review_requests (request_id, content_hash, document, subject_kind, identity_key, binding_key,
     mode, nonce_sha256, authoring_execution_id, tenant, ingested_by, ingested_by_principal_id, ingested_at)

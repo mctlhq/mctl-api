@@ -88,6 +88,16 @@ type Claims struct {
 	// localOAuthProvider sets them.
 	TokenAudience   []string
 	SupportAudience bool
+	// GlovoAudience: the aud is exactly the Glovo resource.
+	GlovoAudience bool
+	// ConnectAudience: the aud is exactly the Connect resource.
+	ConnectAudience bool
+	// TeamGrant and SelectedTenant are the tgr and stn claims of a
+	// Glovo-audience token; set only with GlovoAudience.
+	TeamGrant      string
+	SelectedTenant string
+	// PersonalGrant is set when TeamGrant names a personal grant (tgk).
+	PersonalGrant bool
 	// OAuthClientID is the verified client_id claim (provenance only).
 	OAuthClientID string
 }
@@ -170,14 +180,24 @@ var ErrProviderContractViolation = errors.New("provider returned identity outsid
 var reservedProviderNames = map[string]bool{
 	ProviderGitHub:  true,
 	ProviderService: true,
-	ProviderDev:     true,
-	ProviderAgent:   true,
+	// Only a customers token the identity hook proved yields it (customer.go);
+	// a provider named "google" would mint Google principals at will.
+	ProviderGoogle: true,
+	ProviderDev:    true,
+	ProviderAgent:  true,
 	// Only githubActionsProvider may declare it (NewRegistry exempts that
 	// type), so no MCTL_OIDC_PROVIDERS entry can mint a CI principal.
 	ProviderGitHubActions: true,
 	// The local-OAuth provider alone yields it, for a token minted for a
 	// principal; any other provider declaring it could name any principal.
 	ProviderPrincipal: true,
+}
+
+// IsReservedProviderName reports whether name is an identity namespace of a
+// built-in principal type (or the legacy Dex slot), which a configuration
+// that names one federated machine user must never point at.
+func IsReservedProviderName(name string) bool {
+	return reservedProviderNames[name] || name == ProviderDex
 }
 
 // reservedNameExempt reports whether p is one of the built-in JWT providers

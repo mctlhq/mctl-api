@@ -104,10 +104,27 @@ func TestCIMDRedirectDecidedByDocumentAlone(t *testing.T) {
 	}
 }
 
+// The Claude Code document lists http://localhost/callback and
+// http://127.0.0.1/callback; Claude Code sends the localhost form with an
+// ephemeral port. Both forms pass, and neither host stands in for the other.
+func TestCIMDLocalhostRedirectAnyPort(t *testing.T) {
+	h, _ := cimdEnv(t, cimdDoc("http://localhost/callback"))
+	for _, u := range []string{"http://localhost/callback", "http://localhost:62049/callback"} {
+		if rec := authorize(h, cimdID, u); rec.Code != http.StatusFound {
+			t.Errorf("%s: %d", u, rec.Code)
+		}
+	}
+	for _, u := range []string{"http://127.0.0.1:62049/callback", "http://localhost:62049/other", "http://LOCALHOST:62049/callback"} {
+		if rec := authorize(h, cimdID, u); rec.Code != http.StatusBadRequest || rec.Header().Get("Location") != "" {
+			t.Errorf("%s: %d Location=%q", u, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+}
+
 // A refused redirect_uri is logged clipped: /authorize takes it from the query
 // before any other check, so one request must not write an unbounded record.
 func TestCIMDRefusedRedirectIsLoggedClipped(t *testing.T) {
-	h, _ := cimdEnv(t, cimdDoc(cbURL, "http://localhost/callback"))
+	h, _ := cimdEnv(t, cimdDoc(cbURL, "http://app.example.com/callback"))
 	var buf bytes.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
@@ -117,7 +134,7 @@ func TestCIMDRefusedRedirectIsLoggedClipped(t *testing.T) {
 		t.Fatalf("code %d", rec.Code)
 	}
 	out := buf.String()
-	if !strings.Contains(out, "redirect_uri not in the client metadata document") || !strings.Contains(out, "http://localhost/callback") {
+	if !strings.Contains(out, "redirect_uri not in the client metadata document") || !strings.Contains(out, "http://app.example.com/callback") {
 		t.Fatalf("missing log line or dropped entry: %.300s", out)
 	}
 	if len(out) > 4096 {
@@ -241,6 +258,7 @@ func postConsent(h *Handlers, token, decision string, cookies ...*http.Cookie) *
 		}
 	}
 	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'none'")
 	h.handleOAuthConsent(rec, req)
 	return rec
 }
@@ -260,6 +278,9 @@ func TestConsentApproveIssuesCodeAndAudits(t *testing.T) {
 	loc := rec.Header().Get("Location")
 	if rec.Code != http.StatusFound || !strings.HasPrefix(loc, cbURL+"?") || !strings.Contains(loc, "code=") || !strings.Contains(loc, "state=st") {
 		t.Fatalf("%d %q", rec.Code, loc)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != "" {
+		t.Errorf("redirect response must not carry Content-Security-Policy, got %q", csp)
 	}
 	entries := log.List(10)
 	if len(entries) != 1 {
@@ -283,6 +304,9 @@ func TestConsentDeny(t *testing.T) {
 	rec := postConsent(h, token, "deny", cookie)
 	if loc := rec.Header().Get("Location"); !strings.Contains(loc, "error=access_denied") || strings.Contains(loc, "code=") {
 		t.Fatalf("%q", loc)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); csp != "" {
+		t.Errorf("redirect response must not carry Content-Security-Policy, got %q", csp)
 	}
 	if len(log.List(10)) != 0 {
 		t.Fatal("a denial issues nothing")
@@ -399,8 +423,14 @@ func TestConsentPageInShellNamesPrincipalWithoutLogin(t *testing.T) {
 	if !strings.Contains(body, "signed in as "+testPRN+".") {
 		t.Errorf("page does not name the principal:\n%s", body)
 	}
+	if !strings.Contains(body, `onsubmit="if(this.submitted)return false;this.submitted=true;setTimeout(()=>{for(const b of this.querySelectorAll('button'))b.disabled=true},0)"`) {
+		t.Errorf("consent form missing onsubmit double-click protection:\n%s", body)
+	}
 	if h := rec.Header().Get("Content-Security-Policy"); !strings.Contains(h, "form-action 'self' https://app.example.com;") {
 		t.Errorf("CSP %q does not allow the consent form and its redirect to the client", h)
+	}
+	if h := rec.Header().Get("Content-Security-Policy"); !strings.Contains(h, "script-src 'unsafe-inline';") {
+		t.Errorf("CSP %q missing script-src 'unsafe-inline' for onsubmit handler", h)
 	}
 }
 
@@ -415,6 +445,9 @@ func TestConsentFormTarget(t *testing.T) {
 		"cursor://anysphere.cursor-mcp/oauth/callback":     " cursor:",
 		"https://a.example/cb;x":                           " https://a.example",
 		"/relative":                                        "",
+		"https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-123": " https://oauth-redirect.googleusercontent.com https://*.google.com",
+		"https://oauth-redirect-sandbox.googleusercontent.com/r/123":               " https://oauth-redirect-sandbox.googleusercontent.com https://*.google.com",
+		"https://oauth-redirect.googleusercontent.com:443/cb":                      " https://oauth-redirect.googleusercontent.com:443 https://*.google.com",
 	} {
 		u, err := url.Parse(raw)
 		if err != nil {

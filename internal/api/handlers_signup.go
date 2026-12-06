@@ -24,28 +24,45 @@ import (
 )
 
 type SignupOptions struct {
-	PublicFlow   bool
-	Store        *principals.Store
-	SiteCall     func(context.Context, string, string, []byte) ([]byte, error)
-	Cohort       map[string]bool
-	GitHubClient *http.Client
-	GitHubURL    string
+	// PublicFlow admits any GitHub customer through bounded public claims
+	// (ZITADEL_HOOK_CUSTOMER_CREATE_GITHUB_IDS is exactly "*" and
+	// SIGNUP_PUBLIC_WORKSPACES is "true").
+	PublicFlow bool
+	// GooglePublicFlow admits Google customers through the public flow
+	// (ZITADEL_HOOK_CUSTOMER_CREATE_GOOGLE_SUBS is exactly "*", Google
+	// customers are accepted and SIGNUP_PUBLIC_WORKSPACES is "true").
+	// There are no invitations for Google customers, so without it a
+	// Google customer is never admitted; a Google creation allowlist
+	// grants an account, not a workspace.
+	GooglePublicFlow bool
+	Store            *principals.Store
+	SiteCall         func(context.Context, string, string, []byte) ([]byte, error)
+	Cohort           map[string]bool
+	GitHubClient     *http.Client
+	GitHubURL        string
 }
 
 var signupID = regexp.MustCompile(`^[1-9][0-9]{0,19}$`)
 var signupLogin = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9-]{0,38}$`)
 
-func (h *Handlers) signupAdmin(w http.ResponseWriter, r *http.Request) bool {
-	u := auth.UserFromContext(r.Context())
-	delegated := false
-	if u != nil {
-		_, delegated = u.DelegatingAgent()
-	}
-	if u == nil || delegated || !isHumanAdmin(u) || u.IsAgent() || u.ViaPrincipalID() != "" || u.PrincipalID() == "" {
-		writeError(w, 403, "direct human platform administrator required")
+// directHumanAdmin reports whether u is a direct human platform administrator:
+// never a service, relay, surface, agent or delegated caller.
+func directHumanAdmin(u *auth.User) bool {
+	if u == nil {
 		return false
 	}
-	if identity, proven := u.Identity(); !proven || identity.Kind != auth.KindHuman {
+	if _, delegated := u.DelegatingAgent(); delegated {
+		return false
+	}
+	if !isHumanAdmin(u) || u.IsAgent() || u.ViaPrincipalID() != "" || u.PrincipalID() == "" {
+		return false
+	}
+	identity, proven := u.Identity()
+	return proven && identity.Kind == auth.KindHuman
+}
+
+func (h *Handlers) signupAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if !directHumanAdmin(auth.UserFromContext(r.Context())) {
 		writeError(w, 403, "direct human platform administrator required")
 		return false
 	}
@@ -514,30 +531,52 @@ func (h *Handlers) claimSignupPrincipal(ctx context.Context, pid, tenant, memory
 		signupFailure(ctx, "claim_identity_read", err, "principal_id", pid)
 		return 503, "identity unreadable"
 	}
-	githubID := ""
+	githubID, googleSub := "", ""
 	for n := range identities {
 		i := &identities[n]
-		if i.Provider == "github" && i.RevokedAt == nil {
+		switch {
+		case i.RevokedAt != nil:
+		case i.Provider == auth.ProviderGitHub:
 			if githubID != "" && githubID != i.Subject {
 				return 409, "ambiguous GitHub identity"
 			}
 			githubID = i.Subject
+		case i.Provider == auth.ProviderGoogle && i.Issuer == "":
+			if googleSub != "" && googleSub != i.Subject {
+				return 409, "ambiguous Google identity"
+			}
+			googleSub = i.Subject
 		}
 	}
-	if !signupID.MatchString(githubID) {
+	// A customer principal is keyed on exactly one of the two
+	// (principals.ResolveCustomer); both is not a customer to admit.
+	provider, subject := auth.ProviderGitHub, githubID
+	switch {
+	case githubID != "" && googleSub != "":
+		return 409, "ambiguous customer identity"
+	case googleSub != "":
+		// Google customers have no invitations: only the open public
+		// flow admits one (SignupOptions.GooglePublicFlow).
+		if !o.GooglePublicFlow {
+			return 403, "Google customers are not admitted to a workspace"
+		}
+		if !auth.ValidGoogleSubject(googleSub) {
+			return 403, "Google customer identity required"
+		}
+		provider, subject = auth.ProviderGoogle, googleSub
+	case !signupID.MatchString(githubID):
 		return 403, "GitHub customer identity required"
-	}
-	if o.Cohort[githubID] {
+	case o.Cohort[githubID]:
 		return 0, ""
 	}
 	if profile != "starter" || memory != "512Mi" || cpu != "500m" || memoryLimit != "1Gi" || cpuLimit != "2" || !signupBound(pods, 5) || !signupBound(pvcs, 1) || !signupBound(services, 5) {
 		return 409, "workspace profile exceeds funded admission: use workspace_profile=starter (production 500m/512Mi, limits 2 CPU/1Gi, preview 100m/256Mi; PVC storage 10Gi production, no persistent preview disk)"
 	}
 
-	if o.PublicFlow {
-		err = o.Store.ClaimPublicSignup(ctx, githubID, tenant, pid)
+	if (provider == auth.ProviderGitHub && o.PublicFlow) || provider == auth.ProviderGoogle {
+		err = o.Store.ClaimPublicSignup(ctx, provider, subject, tenant, pid)
 	} else {
-		err = o.Store.ClaimSignup(ctx, githubID, tenant, pid)
+		err = o.Store.ClaimSignup(ctx, provider, subject, tenant, pid)
 	}
 	if errors.Is(err, principals.ErrSignupCapacity) {
 		return 409, "signup_capacity_exhausted"

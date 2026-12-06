@@ -20,6 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,6 +59,10 @@ ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS via_principal_id TEXT NOT NULL
 ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS via_execution_id TEXT NOT NULL DEFAULT '';
 -- The tenant a support-scope request was bound to (mctl-api#813).
 ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS tenant TEXT NOT NULL DEFAULT '';
+-- The typed code a refused request was answered with, kept out of params so it
+-- cannot collide with a submitted parameter. '' on every other row and on every
+-- row written before this column existed.
+ALTER TABLE audit_events ADD COLUMN IF NOT EXISTS refusal_code TEXT NOT NULL DEFAULT '';
 `
 
 // PostgresLogger persists audit entries to PostgreSQL via pgx.
@@ -109,46 +116,87 @@ func (p *PostgresLogger) Ping(ctx context.Context) error {
 	return p.pool.Ping(ctx)
 }
 
+// auditWriteBudget bounds one write of audit rows, however many it holds.
+// Tests shorten it.
+var auditWriteBudget = 5 * time.Second
+
+// auditColumns is the number of columns of an inserted row.
+const auditColumns = 17
+
 // Log inserts an audit entry into PostgreSQL.
 func (p *PostgresLogger) Log(entry Entry) {
-	if entry.ID == "" {
-		entry.ID = uuid.NewString()
-	}
-	entry.Timestamp = time.Now().UTC()
+	p.LogBatch(context.Background(), []Entry{entry})
+}
 
-	params, merr := json.Marshal(entry.Parameters)
-	if merr != nil {
-		recordWriteFailure(entry, merr)
-		params = nil
+// LogBatch inserts entries with one statement under one budget, so that all of
+// them are written or none, and so that the time spent does not grow with their
+// number times the budget. Cancelling ctx does not cancel the write: what the
+// rows record has happened even if the caller is gone. A failed write is
+// counted and logged for every entry, and, as for Log, is not reported to the
+// caller.
+func (p *PostgresLogger) LogBatch(ctx context.Context, entries []Entry) {
+	if len(entries) == 0 {
+		return
+	}
+	entries = slices.Clone(entries)
+	now := time.Now().UTC()
+	args := make([]any, 0, len(entries)*auditColumns)
+	var values strings.Builder
+	for i := range entries {
+		entry := &entries[i]
+		if entry.ID == "" {
+			entry.ID = uuid.NewString()
+		}
+		entry.Timestamp = now
+
+		params, merr := json.Marshal(entry.Parameters)
+		if merr != nil {
+			recordWriteFailure(*entry, merr)
+			params = nil
+		}
+		if i > 0 {
+			values.WriteString(", ")
+		}
+		values.WriteByte('(')
+		for c := range auditColumns {
+			if c > 0 {
+				values.WriteByte(',')
+			}
+			values.WriteString("$" + strconv.Itoa(i*auditColumns+c+1))
+		}
+		values.WriteByte(')')
+		args = append(args, entry.ID, entry.Timestamp, entry.UserID, entry.Operation,
+			params, entry.WorkflowName, entry.Status, entry.RiskLevel, entry.Message,
+			entry.ClientIP, entry.UserAgent, entry.RequestID,
+			entry.PrincipalID, entry.ViaPrincipalID, entry.ViaExecutionID, entry.Tenant,
+			entry.RefusalCode)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), auditWriteBudget)
 	defer cancel()
 
 	_, err := p.pool.Exec(ctx,
 		`INSERT INTO audit_events (id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id,
-		                           user_principal_id, via_principal_id, via_execution_id, tenant)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-		 ON CONFLICT (id) DO NOTHING`,
-		entry.ID, entry.Timestamp, entry.UserID, entry.Operation,
-		params, entry.WorkflowName, entry.Status, entry.RiskLevel, entry.Message,
-		entry.ClientIP, entry.UserAgent, entry.RequestID,
-		entry.PrincipalID, entry.ViaPrincipalID, entry.ViaExecutionID, entry.Tenant,
-	)
-	if err != nil {
-		recordWriteFailure(entry, err)
-	}
+		                           user_principal_id, via_principal_id, via_execution_id, tenant, refusal_code)
+		 VALUES `+values.String()+`
+		 ON CONFLICT (id) DO NOTHING`, args...)
 
-	slog.Info("audit",
-		"user", entry.UserID,
-		"principal", entry.PrincipalID,
-		"operation", entry.Operation,
-		"workflow", entry.WorkflowName,
-		"status", entry.Status,
-		"riskLevel", entry.RiskLevel,
-		"clientIp", entry.ClientIP,
-		"requestId", entry.RequestID,
-	)
+	for i := range entries {
+		entry := &entries[i]
+		if err != nil {
+			recordWriteFailure(*entry, err)
+		}
+		slog.Info("audit",
+			"user", entry.UserID,
+			"principal", entry.PrincipalID,
+			"operation", entry.Operation,
+			"workflow", entry.WorkflowName,
+			"status", entry.Status,
+			"riskLevel", entry.RiskLevel,
+			"clientIp", entry.ClientIP,
+			"requestId", entry.RequestID,
+		)
+	}
 }
 
 // List returns the most recent audit entries from PostgreSQL.
@@ -160,7 +208,7 @@ func (p *PostgresLogger) List(limit int) []Entry {
 	defer cancel()
 
 	rows, err := p.pool.Query(ctx,
-		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id
+		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code
 		 FROM audit_events WHERE operation <> $2 ORDER BY timestamp DESC LIMIT $1`, limit, OperationSupportRequest)
 	if err != nil {
 		slog.Error("audit postgres: list failed", "error", err)
@@ -180,6 +228,53 @@ func (p *PostgresLogger) List(limit int) []Entry {
 	return entries
 }
 
+// ListFeed returns the most recent entries that collab sees, newest first. A
+// failed query, row or iteration is an error, never a shorter feed.
+func (p *PostgresLogger) ListFeed(ctx context.Context, limit int, collab CollabReader) ([]Entry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	// The condition on collaboration rows is CollabReader.Sees: a row whose
+	// parameters cannot be read names nobody.
+	rows, err := p.pool.Query(ctx,
+		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code
+		   FROM audit_events
+		  WHERE operation <> $2
+		    AND (NOT starts_with(operation, $3) OR $4::boolean
+		         OR ($5::text <> '' AND (params->>'caller_principal' = $5::text
+		                                 OR params->>'owner_principal' = $5::text
+		                                 OR params->>'recipient_principal' = $5::text)
+		             AND `+feedReadableParams+`))
+		  ORDER BY timestamp DESC LIMIT $1`,
+		limit, OperationSupportRequest, CollabOperationPrefix, collab.All, collab.Principal)
+	if err != nil {
+		return nil, fmt.Errorf("audit postgres: list feed: %w", err)
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		e, err := scanAuditEntry(rows.Scan)
+		if err != nil {
+			return nil, fmt.Errorf("audit postgres: list feed: scan: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("audit postgres: list feed: iterate: %w", err)
+	}
+	return entries, nil
+}
+
+// feedReadableParams holds for the parameters scanAuditEntry can decode. A row
+// whose parameters cannot be read names nobody (CollabReader.Sees), also when
+// one of its values happens to be the reader's principal.
+const feedReadableParams = `CASE WHEN jsonb_typeof(params) = 'object' THEN NOT EXISTS (
+	SELECT 1 FROM jsonb_each(params) v WHERE jsonb_typeof(v.value) NOT IN ('string', 'null')) ELSE false END`
+
 // LookupByWorkflow returns the newest entry for workflowName. Only
 // pgx.ErrNoRows means "no record" ((nil, nil)); every other failure, including
 // the caller's context ending and the 5 s bound below, is an error.
@@ -188,7 +283,7 @@ func (p *PostgresLogger) LookupByWorkflow(ctx context.Context, workflowName stri
 	defer cancel()
 
 	row := p.pool.QueryRow(ctx,
-		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id
+		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code
 		 FROM audit_events WHERE workflow = $1 ORDER BY timestamp DESC LIMIT 1`, workflowName)
 
 	e, err := scanAuditEntry(row.Scan)
@@ -204,9 +299,9 @@ func (p *PostgresLogger) LookupByWorkflow(ctx context.Context, workflowName stri
 func scanAuditEntry(scan func(dest ...any) error) (Entry, error) {
 	var e Entry
 	var params []byte
-	var workflow, riskLevel, message, clientIP, userAgent, requestID *string
+	var workflow, riskLevel, message, clientIP, userAgent, requestID, refusalCode *string
 	if err := scan(&e.ID, &e.Timestamp, &e.UserID, &e.Operation,
-		&params, &workflow, &e.Status, &riskLevel, &message, &clientIP, &userAgent, &requestID); err != nil {
+		&params, &workflow, &e.Status, &riskLevel, &message, &clientIP, &userAgent, &requestID, &refusalCode); err != nil {
 		return Entry{}, err
 	}
 	if workflow != nil {
@@ -226,6 +321,9 @@ func scanAuditEntry(scan func(dest ...any) error) (Entry, error) {
 	}
 	if requestID != nil {
 		e.RequestID = *requestID
+	}
+	if refusalCode != nil {
+		e.RefusalCode = *refusalCode
 	}
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &e.Parameters); err != nil {
@@ -307,7 +405,7 @@ func (p *PostgresLogger) ListByStatus(status string, maxAge time.Duration, limit
 	defer cancel()
 
 	rows, err := p.pool.Query(ctx,
-		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id
+		`SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code
 		   FROM audit_events
 		  WHERE status = $1 AND workflow <> '' AND timestamp > $2 AND timestamp > $4
 		  ORDER BY timestamp ASC
@@ -341,7 +439,7 @@ func (p *PostgresLogger) ListSupport(ctx context.Context, f SupportFilter) ([]En
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	q := `SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id,
+	q := `SELECT id, timestamp, user_id, operation, params, workflow, status, risk_level, message, client_ip, user_agent, request_id, refusal_code,
 	             user_principal_id, via_principal_id, via_execution_id, tenant
 	        FROM audit_events
 	       WHERE (operation = $1 OR (operation = $2 AND tenant <> ''))

@@ -107,6 +107,10 @@ var (
 	ErrApprovalAlreadyDecided = errors.New("action approval request is already decided")
 	// ErrApprovalSelfDecision: the requester tried to decide its own request.
 	ErrApprovalSelfDecision = errors.New("the requester cannot decide its own action approval request")
+	// ErrApprovalDeciderUnresolved: the request records its requester's
+	// principal but the decider's could not be resolved, so the two cannot
+	// be told apart. An unknown decider is never treated as a different one.
+	ErrApprovalDeciderUnresolved = errors.New("the decider's principal could not be resolved, so it cannot be told apart from the requester")
 	// Consume refusals, one per reason.
 	ErrApprovalNotApproved    = errors.New("action approval request is not approved")
 	ErrApprovalDenied         = errors.New("action approval request was denied")
@@ -155,6 +159,13 @@ CREATE INDEX IF NOT EXISTS action_approval_requests_execution
     ON action_approval_requests (execution_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS action_approval_requests_state
     ON action_approval_requests (state, created_at DESC);
+-- NewestSpentActionApproval runs on every grant-pinned token exchange and
+-- filters by kind, target and requester. The state index matches every
+-- executed row, and those only grow, so without this the lookup scans all
+-- spent grants. Partial on consumed_at, the same predicate the query uses.
+CREATE INDEX IF NOT EXISTS action_approval_requests_spent
+    ON action_approval_requests (action_kind, target, requested_by, consumed_at DESC, id DESC)
+    WHERE consumed_at IS NOT NULL;
 -- Canonical principal ids (mctl-api#373), dual-written next to the strings.
 ALTER TABLE action_approval_requests ADD COLUMN IF NOT EXISTS requested_by_principal_id TEXT NOT NULL DEFAULT '';
 ALTER TABLE action_approval_requests ADD COLUMN IF NOT EXISTS via_principal_id TEXT NOT NULL DEFAULT '';
@@ -553,6 +564,17 @@ func (s *Store) getActionApproval(ctx context.Context, q querier, id, lock strin
 // requester's idempotency key already names with the same intent
 // (created=false).
 func (s *Store) CreateActionApproval(ctx context.Context, in ActionApprovalInput) (*ActionApprovalRequest, bool, error) {
+	// A Glovo approval has its own creator (CreateGlovoApprovalTx): the owner,
+	// the binding and the order are part of it (mctl-api#989). A deploy
+	// approval has its own too (CreateDeployApproval): its intent is the
+	// stored plan's (mctl-api#1026).
+	if isDedicatedKind(in.ActionKind) {
+		return nil, false, fmt.Errorf("%w: %q", ErrApprovalKindNotCreatable, in.ActionKind)
+	}
+	return s.createActionApproval(ctx, in)
+}
+
+func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput) (*ActionApprovalRequest, bool, error) {
 	if err := in.validate(); err != nil {
 		return nil, false, err
 	}
@@ -626,6 +648,34 @@ func (s *Store) CreateActionApproval(ctx context.Context, in ActionApprovalInput
 // ActionApproval returns one request with its effective state.
 func (s *Store) ActionApproval(ctx context.Context, id string) (*ActionApprovalRequest, error) {
 	return s.getActionApproval(ctx, s.pool, id, "")
+}
+
+// newestSpentActionApprovalSQL is served by action_approval_requests_spent;
+// TestNewestSpentActionApprovalUsesItsIndex plans this exact text.
+const newestSpentActionApprovalSQL = `SELECT ` + actionApprovalColumns + `
+		FROM action_approval_requests
+		WHERE action_kind=$1 AND target=$2 AND requested_by=$3
+		  AND state IN ('consumed', 'executed') AND consumed_at IS NOT NULL
+		ORDER BY consumed_at DESC, id DESC LIMIT 1`
+
+// NewestSpentActionApproval returns the most recently spent request of this
+// kind, target and requester: consumed, or already marked executed by an
+// earlier attempt on it. ErrApprovalNotFound means the store answered and
+// holds none; any other error is a failed read, never an absence.
+//
+// Newest rather than "the only one": a proposal amended after a decision is
+// decided again, so one target can hold several spent requests, and the
+// latest decision is the one that stands. An older one is never a fallback.
+func (s *Store) NewestSpentActionApproval(ctx context.Context, actionKind, target, requestedBy string) (*ActionApprovalRequest, error) {
+	now := s.now()
+	a, err := scanActionApproval(s.pool.QueryRow(ctx, newestSpentActionApprovalSQL, actionKind, target, requestedBy), now)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("workitems: spent action approval for %s: %w", target, ErrApprovalNotFound)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("workitems: spent action approval for %s: %w", target, err)
+	}
+	return a, nil
 }
 
 // ActionApprovalFilter narrows a listing. RequestedBy, when set, limits it
@@ -731,10 +781,40 @@ type ActionDecisionInput struct {
 	FreshFor       time.Duration
 }
 
+// CheckSelfDecision refuses a decision by the request's own requester. The
+// principal string alone is not enough: one human signed in through two
+// providers (github:x, oidc:x) has two strings but one prn_ principal. When
+// the request records the requester's principal id, the decider's must be
+// known and different; an unresolved decider is refused rather than assumed
+// to be someone else. Rows written before principal ids were recorded carry
+// none, and for those the string comparison is all the evidence there is.
+func CheckSelfDecision(cur *ActionApprovalRequest, decidedBy, decidedByPrincipalID string) error {
+	if cur.RequestedBy == decidedBy {
+		return fmt.Errorf("%w: %s requested %s", ErrApprovalSelfDecision, decidedBy, cur.ID)
+	}
+	if cur.RequestedByPrincipalID == "" {
+		return nil
+	}
+	if decidedByPrincipalID == "" {
+		return fmt.Errorf("%w: %s", ErrApprovalDeciderUnresolved, cur.ID)
+	}
+	if decidedByPrincipalID == cur.RequestedByPrincipalID {
+		return fmt.Errorf("%w: principal %s requested %s", ErrApprovalSelfDecision, decidedByPrincipalID, cur.ID)
+	}
+	return nil
+}
+
 // DecideActionApproval moves a pending request to approved or denied. A
 // request that is decided, consumed or expired is refused, and the
 // requester can never decide its own request.
 func (s *Store) DecideActionApproval(ctx context.Context, in ActionDecisionInput) (*ActionApprovalRequest, error) {
+	return s.decideActionApproval(ctx, in, false)
+}
+
+// decideActionApproval decides a generic request, or, with deploy, a
+// deploy.apply request (DecideDeployApproval) whose requester check is the
+// caller's fresh sign-in, not the principal comparison.
+func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput, deploy bool) (*ActionApprovalRequest, error) {
 	if err := checkText("decided_by", in.DecidedBy, MaxExternalIDBytes, true); err != nil {
 		return nil, err
 	}
@@ -759,8 +839,15 @@ func (s *Store) DecideActionApproval(ctx context.Context, in ActionDecisionInput
 		if err != nil {
 			return err
 		}
-		if cur.RequestedBy == in.DecidedBy {
-			return fmt.Errorf("%w: %s requested %s", ErrApprovalSelfDecision, in.DecidedBy, cur.ID)
+		switch {
+		case deploy && cur.ActionKind != ActionKindDeployApply:
+			return fmt.Errorf("%w: %s", ErrApprovalKindNotSpendable, cur.ID)
+		case !deploy && isDedicatedKind(cur.ActionKind):
+			return fmt.Errorf("%w: %s", ErrApprovalKindNotSpendable, cur.ID)
+		case !deploy:
+			if err := CheckSelfDecision(cur, in.DecidedBy, in.DecidedByPrincipalID); err != nil {
+				return err
+			}
 		}
 		switch cur.State {
 		case ApprovalPending:
@@ -823,6 +910,16 @@ func ConsumeStateRefusal(a *ActionApprovalRequest) error {
 // a refusal the request is read back to name the reason; the refusal itself
 // never depends on that read.
 func (s *Store) ConsumeActionApproval(ctx context.Context, id, intentHash string) (*ActionApprovalRequest, error) {
+	return s.consumeActionApproval(ctx, id, intentHash, false)
+}
+
+// consumeActionApproval spends a generic request, or, with deploy, a
+// deploy.apply request (ConsumeDeployApproval).
+func (s *Store) consumeActionApproval(ctx context.Context, id, intentHash string, deploy bool) (*ActionApprovalRequest, error) {
+	kindPredicate := "NOT " + dedicatedKindPredicate
+	if deploy {
+		kindPredicate = "action_kind = '" + ActionKindDeployApply + "'"
+	}
 	if err := checkText("intent_hash", intentHash, MaxApprovalFieldBytes, true); err != nil {
 		return nil, err
 	}
@@ -830,7 +927,7 @@ func (s *Store) ConsumeActionApproval(ctx context.Context, id, intentHash string
 	out, err := scanActionApproval(s.pool.QueryRow(ctx, `UPDATE action_approval_requests
 		SET state='consumed', consumed_at=$3
 		WHERE id=$1 AND state='approved' AND intent_hash=$2 AND expires_at > $3
-			  AND (fresh_until IS NULL OR fresh_until > $3)
+			  AND (fresh_until IS NULL OR fresh_until > $3) AND `+kindPredicate+`
 		RETURNING `+actionApprovalColumns, id, intentHash, now), now)
 	if err == nil {
 		return out, nil
@@ -841,6 +938,9 @@ func (s *Store) ConsumeActionApproval(ctx context.Context, id, intentHash string
 	cur, err := s.getActionApproval(ctx, s.pool, id, "")
 	if err != nil {
 		return nil, err
+	}
+	if (deploy && cur.ActionKind != ActionKindDeployApply) || (!deploy && isDedicatedKind(cur.ActionKind)) {
+		return nil, fmt.Errorf("%w: %s", ErrApprovalKindNotSpendable, id)
 	}
 	if err := ConsumeStateRefusal(cur); err != nil {
 		return nil, err
@@ -879,7 +979,7 @@ func (s *Store) MarkActionApprovalExecuted(ctx context.Context, id, target, arti
 	out, err := scanActionApproval(s.pool.QueryRow(ctx, `UPDATE action_approval_requests
 		SET state='executed', executed_at=$5
 		WHERE id=$1 AND state='consumed' AND requested_by=$2 AND target=$3
-		  AND artifact_hash=$4 AND artifact_hash <> ''
+		  AND artifact_hash=$4 AND artifact_hash <> '' AND NOT `+dedicatedKindPredicate+`
 		RETURNING `+actionApprovalColumns, id, caller, target, artifactHash, now), now)
 	if err == nil {
 		return out, nil
@@ -893,6 +993,9 @@ func (s *Store) MarkActionApprovalExecuted(ctx context.Context, id, target, arti
 	}
 	if cur.RequestedBy != caller {
 		return nil, fmt.Errorf("workitems: action approval %s: %w", id, ErrApprovalNotFound)
+	}
+	if isDedicatedKind(cur.ActionKind) {
+		return nil, fmt.Errorf("%w: %s", ErrApprovalKindNotSpendable, id)
 	}
 	switch cur.State {
 	case ApprovalExecuted:
@@ -969,7 +1072,7 @@ func (s *Store) ReserveActionApproval(ctx context.Context, id, target, artifactH
 		WHERE id=$1 AND state='consumed' AND requested_by=$2 AND target=$3
 		  AND artifact_hash=$4 AND artifact_hash <> ''
 		  AND consumed_at > $6
-		  AND (fresh_until IS NULL OR fresh_until > $5)
+		  AND (fresh_until IS NULL OR fresh_until > $5) AND NOT `+dedicatedKindPredicate+`
 		RETURNING `+actionApprovalColumns, id, caller, target, artifactHash, now, now.Add(-maxAge)), now)
 	if err == nil {
 		return out, nil
@@ -983,6 +1086,9 @@ func (s *Store) ReserveActionApproval(ctx context.Context, id, target, artifactH
 	}
 	if cur.RequestedBy != caller {
 		return nil, fmt.Errorf("workitems: action approval %s: %w", id, ErrApprovalNotFound)
+	}
+	if isDedicatedKind(cur.ActionKind) {
+		return nil, fmt.Errorf("%w: %s", ErrApprovalKindNotSpendable, id)
 	}
 	switch cur.State {
 	case ApprovalExecuted:
@@ -1020,11 +1126,11 @@ func (s *Store) SettleActionApproval(ctx context.Context, id, caller string, suc
 	}
 	now := s.now()
 	q, args := `UPDATE action_approval_requests SET state='consumed'
-		WHERE id=$1 AND state='in_flight' AND requested_by=$2
+		WHERE id=$1 AND state='in_flight' AND requested_by=$2 AND NOT `+dedicatedKindPredicate+`
 		RETURNING `+actionApprovalColumns, []any{id, caller}
 	if succeeded {
 		q, args = `UPDATE action_approval_requests SET state='executed', executed_at=$3
-		WHERE id=$1 AND state='in_flight' AND requested_by=$2
+		WHERE id=$1 AND state='in_flight' AND requested_by=$2 AND NOT `+dedicatedKindPredicate+`
 		RETURNING `+actionApprovalColumns, []any{id, caller, now}
 	}
 	out, err := scanActionApproval(s.pool.QueryRow(ctx, q, args...), now)
@@ -1040,6 +1146,9 @@ func (s *Store) SettleActionApproval(ctx context.Context, id, caller string, suc
 	}
 	if cur.RequestedBy != caller {
 		return nil, fmt.Errorf("workitems: action approval %s: %w", id, ErrApprovalNotFound)
+	}
+	if isDedicatedKind(cur.ActionKind) {
+		return nil, fmt.Errorf("%w: %s", ErrApprovalKindNotSpendable, id)
 	}
 	if cur.State == ApprovalExecuted {
 		return nil, fmt.Errorf("%w: %s", ErrApprovalExecuted, id)

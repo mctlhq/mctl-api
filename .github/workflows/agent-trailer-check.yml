@@ -1,0 +1,17 @@
+name: Agent trailers
+
+# Reports which assistant each commit declares through its Agent trailer and
+# sets the agent:* label (mctlhq/.github#316). Warning only for now.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  agent-trailer:
+    permissions:
+      issues: write
+      pull-requests: write
+    uses: mctlhq/.github/.github/workflows/agent-trailer.yml@a35d84ea2402ee672c34d13e64b44bc4615e87a7

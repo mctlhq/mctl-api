@@ -25,6 +25,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
@@ -44,6 +45,8 @@ var legacyRelayTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "mctl_agents_approve_legacy_relay_total",
 	Help: "Free-text approver relays on mctl-agents-approve by a service principal, by outcome (relayed, refused).",
 }, []string{"outcome"})
+
+var creatorUserIDRe = regexp.MustCompile(operations.CreatorUserIDPattern)
 
 func init() { prometheus.MustRegister(legacyRelayTotal) }
 
@@ -114,6 +117,38 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	delete(input, "confirm")
+
+	// The preview id and the pinned gitops commit of a preview are the
+	// approved plan's, set by the deploy apply route alone (mctl-api#1026).
+	// A body naming either is refused, whatever its value: on this path it
+	// would pick another preview's id or deploy an older commit with no
+	// grant behind it.
+	if opName == previewDeployOp {
+		for _, k := range deployServerSetParams {
+			if _, named := input[k]; named {
+				h.logAudit(r, audit.Entry{UserID: user.ID, Operation: opName, Status: "denied",
+					RiskLevel: string(op.RiskLevel), Message: k + " in the request body refused"})
+				writeErrorCode(w, http.StatusBadRequest, wiCodeActorNotAccepted,
+					k+" is set from an approved deploy plan (POST /api/v1/deploy/apply), not from the request body", nil)
+				return
+			}
+		}
+	}
+
+	// The commit and digest a revision rollback restores are the deployment
+	// record's, set by prepareRollbackRevision alone: a body naming either
+	// would restore an arbitrary commit with no record behind it.
+	if opName == rollbackRevisionOp {
+		for _, k := range rollbackServerSetParams {
+			if _, named := input[k]; named {
+				h.logAudit(r, audit.Entry{UserID: user.ID, Operation: opName, Status: "denied",
+					RiskLevel: string(op.RiskLevel), Message: k + " in the request body refused"})
+				writeErrorCode(w, http.StatusBadRequest, codeRollbackServerSetInBody,
+					k+" is taken from the deployment record, not from the request body", nil)
+				return
+			}
+		}
+	}
 
 	// Drop anything the operation does not declare, before RBAC reads the
 	// input and before it reaches Argo — but AFTER the authentication check,
@@ -216,7 +251,22 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Force creator_user_id from the authenticated session (prevent spoofing).
+		// creator_user_id is always forced from the authenticated session, never
+		// taken from the caller. The workflow splices it into YAML unquoted, so
+		// an identity outside its charset is refused here with a clear cause
+		// instead of a pattern error on a field the caller never sent.
+		if !creatorUserIDRe.MatchString(user.ID) {
+			h.logAudit(r, audit.Entry{
+				UserID:    user.ID,
+				Operation: opName,
+				Status:    "denied",
+				RiskLevel: string(op.RiskLevel),
+				Message:   fmt.Sprintf("create-tenant refused: sign-in identity %q does not match the creator_user_id format", user.ID),
+			})
+			writeError(w, http.StatusBadRequest,
+				fmt.Sprintf("your sign-in identity %q cannot be recorded as a workspace owner (allowed characters: A-Z a-z 0-9 . _ @ -)", user.ID))
+			return
+		}
 		input["creator_user_id"] = user.ID
 		// The owner entry is keyed by the creator's canonical principal too:
 		// principal-mode authorization grants by members[].principalId alone
@@ -262,6 +312,19 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 	// to. create-tenant is the one operation with no tenant to hold a role
 	// in; its own rules are the branch above.
 	if opName != "create-tenant" && !ciAuthorized && !grantAuthorized && !h.requireTenantRole(w, r, user, tenantParam, op.MinRole, opName, op.RiskLevel) {
+		return
+	}
+
+	// An agent-deploy tenant deploys through a stored plan and a human grant
+	// only (mctl-api#1031): POST /api/v1/deploy/apply submits preview-deploy
+	// itself and never comes through here. Direct deploys and previews are
+	// refused for it whoever calls, admins included; CI OIDC, authorized by
+	// authorizeCIDeploy above, is the one caller that passes.
+	if !ciAuthorized && agentDeployGated(opName) && !h.refuseAgentDeployDirect(w, r, user, op, tenantParam) {
+		return
+	}
+
+	if opName == rollbackRevisionOp && !h.prepareRollbackRevision(w, r, user, op, input) {
 		return
 	}
 
@@ -340,6 +403,15 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 				legacyRelay = true
 			}
 		} else {
+			// A direct approve by a person's token is a decision made
+			// without the decide page; refused before anything in the body
+			// is weighed (owner decision 2026-11-18). A service principal
+			// cannot approve off the grant path at all (no digest, above
+			// and below), so this branch is the one that needed closing.
+			if !h.mayDirectApproveProposal(r, user) {
+				h.refuseDirectProposalApprove(w, r, user, op, input)
+				return
+			}
 			if input["approver"] != "" && input["approver"] != user.ID {
 				// Audited like the other denials in this handler. An attempt
 				// to attribute an approval to a colleague is exactly the event
@@ -369,15 +441,14 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 		// point never carries a digest (refused above), so without a grant
 		// it cannot approve at all: only a grant holds a human's decision.
 		if code, msg := directApproveDigestRefusal(input[expectedContentDigestParam]); code != "" {
-			params := legacyRelayParams(user, opName, input)
-			params["code"] = code
 			h.logAudit(r, audit.Entry{
-				UserID:     user.ID,
-				Operation:  opName,
-				Status:     "denied",
-				RiskLevel:  string(op.RiskLevel),
-				Message:    code + ": " + msg,
-				Parameters: params,
+				UserID:      user.ID,
+				Operation:   opName,
+				Status:      "denied",
+				RiskLevel:   string(op.RiskLevel),
+				Message:     code + ": " + msg,
+				Parameters:  legacyRelayParams(user, opName, input),
+				RefusalCode: code,
 			})
 			// A relay attempt refused here is still an attempt: counted as
 			// refused, like legacy_approver_disabled, so the counter keeps
@@ -422,9 +493,27 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 		// that read only "error" (the MCP tools' doRequest, shell clients)
 		// would otherwise report a bare "validation failed". The prefix is
 		// unchanged for anything that matches on it.
+		//
+		// Audited like the other refusals in this handler (mctl-api#760). This
+		// runs before the grant is bound or spent and before Submit, so an
+		// invalid request consumes nothing and reaches no executor.
+		auditParams := redactSecrets(op, input)
+		// redactSecrets keys on the parameter name; a non-secret field that
+		// carries a secret's value would still record it, so match on value too.
+		redactSecretFragments(op, input, auditParams)
+		h.logAudit(r, audit.Entry{
+			UserID:      user.ID,
+			Operation:   opName,
+			Parameters:  auditParams,
+			RefusalCode: codeValidationFailed,
+			Status:      "denied",
+			RiskLevel:   string(op.RiskLevel),
+			Message:     codeValidationFailed + ": " + strings.Join(scrubSecretValues(op, input, errs), "; "),
+		})
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{
 			"error":            "validation failed: " + strings.Join(errs, "; "),
 			"validationErrors": errs,
+			"code":             codeValidationFailed,
 		})
 		return
 	}
@@ -434,6 +523,12 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	auditParams := redactSecrets(op, input)
+
+	// deployment_id selects the record; the workflow takes the commit and
+	// digest and declares no such argument, so Argo would reject it.
+	if opName == rollbackRevisionOp {
+		delete(input, rollbackDeploymentIDParam)
+	}
 
 	// create-tenant makes a new tenant; it never joins one. For an existing
 	// name the workflow would skip writing the tenant and carry on
@@ -550,8 +645,28 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A run that must carry a we_ execution gets it created here, first; a
+	// failure to create it refuses the request (handlers_submit_execution.go).
+	submitCtx, executionEnded, prepared := h.prepareSubmitExecution(w, r, user, op, tenantParam, input)
+	if !prepared {
+		h.logAudit(r, audit.Entry{
+			UserID:     user.ID,
+			Operation:  opName,
+			Parameters: auditParams,
+			Status:     "failed",
+			RiskLevel:  string(op.RiskLevel),
+			Message:    "could not create the run's execution; nothing was submitted",
+		})
+		return
+	}
+	executionRequired := h.executionRequired(op)
+	if executionRequired {
+		auditParams["execution_id"], auditParams["work_item_id"] = input["execution_id"], input["work_item_id"]
+	}
+
 	// Submit the Argo Workflow in the team's namespace (team-{name}).
-	result, err := h.opts.Executor.Submit(r.Context(), op, input, user.ID, tenantParam)
+	result, err := h.opts.Executor.Submit(submitCtx, op, input, user.ID, tenantParam)
+	executionNote := executionEnded(result, err)
 	if err != nil {
 		h.logAudit(r, audit.Entry{
 			UserID:     user.ID,
@@ -568,7 +683,7 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "failed to submit workflow: "+err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to submit workflow: "+err.Error()+executionNote)
 		return
 	}
 
@@ -588,6 +703,9 @@ func (h *Handlers) ExecuteOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	if tid := telemetry.TraceIDFrom(r.Context()); tid != "" {
 		resp["trace_id"] = tid
+	}
+	if executionRequired {
+		resp["work_item_id"], resp["execution_id"] = input["work_item_id"], input["execution_id"]
 	}
 	writeJSON(w, http.StatusAccepted, resp)
 }
@@ -696,6 +814,98 @@ func extractTenantParam(op operations.Operation, input map[string]string) string
 		}
 	}
 	return ""
+}
+
+// codeValidationFailed is the stable machine-readable code of an
+// ExecuteOperation request refused by Registry.ValidateInput (mctl-api#760).
+const codeValidationFailed = "validation_failed"
+
+// reasonWithheld replaces a validation reason that would echo a secret
+// fragment in the audit row.
+const reasonWithheld = "[REDACTED: reason withheld, it echoes a secret value]"
+
+// secretFragments lists every piece of the operation's Secret parameters that
+// must not reach the validation-denied audit row: the whole value, each
+// non-empty line, and the value after the first "=" of each line (the usual
+// KEY=value form, any length, including "=" itself). Nothing is exempted for
+// being short or for its characters, but a
+// whitespace-only fragment is skipped: it carries no secret and would match
+// ordinary reasons and unrelated parameters.
+func secretFragments(op operations.Operation, input map[string]string) []string {
+	var out []string
+	add := func(s string) {
+		if strings.TrimSpace(s) != "" {
+			out = append(out, s)
+		}
+	}
+	for i := range op.Parameters {
+		p := &op.Parameters[i]
+		if !p.Secret {
+			continue
+		}
+		v := input[p.Name]
+		add(v)
+		add(strings.TrimSpace(v))
+		for _, line := range strings.Split(v, "\n") {
+			line = strings.TrimSpace(line)
+			add(line)
+			// secret_env_vars is newline-separated KEY=value; the value is
+			// everything after the first "=". No character heuristic reliably
+			// separates a bare token such as "YWJjZA==" (Cut gives key "YWJjZA",
+			// value "=") from a genuine assignment such as "K==", so no value is
+			// exempted for its shape (only whitespace-only ones, in add). A value
+			// of "=" therefore withholds any reason and blanks any audit
+			// parameter containing "=": conservative on purpose, like a
+			// one-character value. KEY=<padded base64> protects the whole padded
+			// value; arbitrary transformed or unpadded forms of a secret are not
+			// promised.
+			if _, val, ok := strings.Cut(line, "="); ok {
+				add(strings.TrimSpace(val))
+			}
+		}
+	}
+	return out
+}
+
+func containsAny(s string, fragments []string) bool {
+	for _, f := range fragments {
+		if strings.Contains(s, f) {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubSecretValues returns reasons where any reason containing a secret
+// fragment is replaced whole by a generic text. A validation reason may echo a
+// submitted value (the reserved-service message does); a short fragment cannot
+// be cut out of prose reliably, so the reason is withheld instead. Reasons
+// without a match are kept verbatim.
+func scrubSecretValues(op operations.Operation, input map[string]string, reasons []string) []string {
+	fragments := secretFragments(op, input)
+	if len(fragments) == 0 {
+		return reasons
+	}
+	out := make([]string, len(reasons))
+	for i, reason := range reasons {
+		if containsAny(reason, fragments) {
+			reason = reasonWithheld
+		}
+		out[i] = reason
+	}
+	return out
+}
+
+// redactSecretFragments blanks every audit parameter value that contains a
+// fragment of a Secret parameter; redactSecrets already blanked the secret
+// fields themselves by name.
+func redactSecretFragments(op operations.Operation, input, params map[string]string) {
+	fragments := secretFragments(op, input)
+	for k, v := range params {
+		if containsAny(v, fragments) {
+			params[k] = "[REDACTED]"
+		}
+	}
 }
 
 func redactSecrets(op operations.Operation, input map[string]string) map[string]string {
