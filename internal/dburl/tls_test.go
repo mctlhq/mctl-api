@@ -285,6 +285,92 @@ func TestEnforceTLS_RefusesWhatItCannotReadLikePgx(t *testing.T) {
 	}
 }
 
+// pgx reads a string as a URI only when it starts with postgres:// or
+// postgresql://, and as keyword/value otherwise. A keyword/value string whose
+// first key starts like a URI would be written back with that key first, and
+// pgx would then read the result as a URI: the appended sslmode lands in the
+// database name or the host, and pgx connects with its default, prefer, which
+// falls back to plaintext. Such a string is refused, with a CA as well as
+// without one, since require adds no sslrootcert after the swallowed sslmode.
+func TestEnforceTLS_RefusesKeyValueThatPgxReadsAsAURI(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_DB", "")
+	ca := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(ca, []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, root := range []string{"", ca} {
+		t.Setenv("PGSSLROOTCERT", root)
+		for _, in := range []string{
+			" postgres://u=x@db/",
+			"sslmode=disable postgres://u=x@db/",
+			"sslmode=require postgresql://mctl:dummy-pass==@shared-pg-rw.platform-db.svc:5432/",
+			"\npostgresql://mctl:dummy-pass==@shared-pg-rw.platform-db.svc:5432/",
+			"\t\tpostgres://dummy-pass==@",
+			"sslrootcert=/x postgresql://u:dummy-pass=@db/x",
+		} {
+			name := "no CA|" + in
+			if root != "" {
+				name = "CA|" + in
+			}
+			t.Run(name, func(t *testing.T) {
+				out, err := EnforceTLS(in)
+				if err == nil {
+					t.Fatalf("no error, got %q", out)
+				}
+				if strings.Contains(err.Error(), "dummy-pass") {
+					t.Fatalf("error leaked the DSN: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// net/url writes a URI with an empty authority and an empty path without its
+// "//": postgres://?sslmode=verify-full would become
+// postgres:?sslmode=verify-full, which pgx reads as keyword/value with one key,
+// "postgres:?sslmode", so no sslmode at all and the host from PGHOST. The
+// empty-host form is valid libpq, so it must stay a URI that means the same.
+func TestEnforceTLS_EmptyAuthorityStaysAURI(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_DB", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	t.Setenv("PGSSLMODE", "")
+	t.Setenv("PGHOST", "db.example")
+	for _, in := range []string{
+		"postgres://",
+		"postgresql://?sslmode=verify-full",
+		"postgres://?sslmode=disable",
+		"postgres://?dbname=x&user=u&password=dummy-pass&sslmode=require",
+	} {
+		t.Run(in, func(t *testing.T) {
+			out, err := EnforceTLS(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(out, "postgres://") && !strings.HasPrefix(out, "postgresql://") {
+				t.Fatalf("%q became %q, which pgx does not read as a URI", in, out)
+			}
+			cfg, err := pgconn.ParseConfig(out)
+			if err != nil {
+				t.Fatalf("%q became %q, which pgx cannot parse: %v", in, out, err)
+			}
+			requireTLS(t, cfg, in, out)
+			if strings.Contains(in, "verify-full") && (cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db.example") {
+				t.Fatalf("%q became %q, which pgx reads as less than verify-full", in, out)
+			}
+			want, err := pgconn.ParseConfig(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.User != want.User || cfg.Password != want.Password || cfg.Host != want.Host ||
+				cfg.Port != want.Port || cfg.Database != want.Database || !maps.Equal(cfg.RuntimeParams, want.RuntimeParams) {
+				t.Fatalf("%q became %q, which pgx reads differently:\n got %s@%s:%d/%s %v\nwant %s@%s:%d/%s %v", in, out,
+					cfg.User, cfg.Host, cfg.Port, cfg.Database, cfg.RuntimeParams,
+					want.User, want.Host, want.Port, want.Database, want.RuntimeParams)
+			}
+		})
+	}
+}
+
 func TestEnforceTLS_KeyValue(t *testing.T) {
 	t.Setenv("ALLOW_INSECURE_DB", "")
 	t.Setenv("PGSSLROOTCERT", "")

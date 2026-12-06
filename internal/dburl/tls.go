@@ -43,10 +43,26 @@ func EnforceTLS(connStr string) (string, error) {
 	if connStr == "" || allowInsecureDB() {
 		return connStr, nil
 	}
-	if isURL(connStr) {
-		return enforceURL(connStr)
+	asURI := isURL(connStr)
+	var out string
+	var err error
+	if asURI {
+		out, err = enforceURL(connStr)
+	} else {
+		out, err = enforceKeyValue(connStr)
 	}
-	return enforceKeyValue(connStr)
+	if err != nil {
+		return "", err
+	}
+	// The TLS settings are where they win only in the form they were written
+	// in. A keyword/value string whose first key starts like a URI, such as
+	// "sslmode=disable postgres://u=x@db/", comes out starting with that key,
+	// and pgx would read the result as a URI with the appended sslmode inside
+	// its database name.
+	if pgxReadsAsURI(out) != asURI {
+		return "", errForm
+	}
+	return out, nil
 }
 
 // isURL reports whether connStr is a connection URI. pgx takes only a
@@ -56,6 +72,12 @@ func EnforceTLS(connStr string) (string, error) {
 func isURL(connStr string) bool {
 	scheme, _, ok := strings.Cut(connStr, "://")
 	return ok && (strings.EqualFold(scheme, "postgres") || strings.EqualFold(scheme, "postgresql"))
+}
+
+// pgxReadsAsURI is the test pgx (pgconn.ParseConfigWithOptions) applies to
+// pick its parser: these two prefixes exactly, nothing before them.
+func pgxReadsAsURI(s string) bool {
+	return strings.HasPrefix(s, "postgres://") || strings.HasPrefix(s, "postgresql://")
 }
 
 func allowInsecureDB() bool {
@@ -90,6 +112,7 @@ var (
 	errQuery      = errors.New("dburl: invalid query parameter")
 	errKeyValue   = errors.New("dburl: invalid keyword/value string")
 	errNULInInput = errors.New("dburl: NUL byte in connection string")
+	errForm       = errors.New("dburl: pgx would not read the result in the form it was written in")
 )
 
 // param is one setting of a connection string, decoded.
@@ -120,6 +143,14 @@ func enforceURL(connStr string) (string, error) {
 		b.WriteString(queryEscape(p.value))
 	}
 	u.RawQuery = b.String()
+	// net/url writes an empty authority without its "//" when the path is
+	// empty too: postgres://?sslmode=verify-full would come out as
+	// postgres:?sslmode=verify-full, which pgx reads as keyword/value with
+	// one key named "postgres:?sslmode". An empty path "/" keeps the "//",
+	// and pgx reads it as no path: no database, as before.
+	if u.Host == "" && u.User == nil && u.Path == "" {
+		u.Path = "/"
+	}
 	return u.String(), nil
 }
 
