@@ -22,12 +22,15 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // fakeEvidenceRows yields n rows; scanErrAt (1-based, 0 = never) makes that
 // row's Scan fail, and streamErr is reported by Err after the last row. Unlike
 // real pgx it does not fold a scan error into Err, so each check in
-// collectEvidence is exercised on its own.
+// collectEvidence is exercised on its own. Scan writes Go values directly and
+// decodes nothing through a pgtype.Map, so TypeMap returns nil; collectEvidence
+// never asks for one.
 type fakeEvidenceRows struct {
 	n, i, scanErrAt int
 	streamErr       error
@@ -40,6 +43,7 @@ func (r *fakeEvidenceRows) FieldDescriptions() []pgconn.FieldDescription { retur
 func (r *fakeEvidenceRows) Values() ([]any, error)                       { return nil, nil }
 func (r *fakeEvidenceRows) RawValues() [][]byte                          { return nil }
 func (r *fakeEvidenceRows) Conn() *pgx.Conn                              { return nil }
+func (r *fakeEvidenceRows) TypeMap() *pgtype.Map                         { return nil }
 func (r *fakeEvidenceRows) Next() bool {
 	if r.i >= r.n {
 		return false

@@ -330,7 +330,7 @@ func (s *Store) fenceTx(ctx context.Context, projectID string, bounded bool, bef
 		return false, err
 	}
 	s.hook(fencePointBeforeCommit)
-	if err := tx.Commit(ctx); err != nil {
+	if err := commit(ctx, tx); err != nil {
 		return false, fmt.Errorf("collab: commit: %w", err)
 	}
 	return true, nil

@@ -1254,32 +1254,32 @@ func (c *stallConn) Write(b []byte) (int, error) {
 	return c.Conn.Write(b)
 }
 
-// stallOnRollback stalls the connection that is about to send a rollback and
-// records its backend.
-type stallOnRollback struct{ backends *sync.Map }
+// stallOn stalls the connection that is about to send sql and records its
+// backend.
+type stallOn struct {
+	sql      string
+	backends *sync.Map
+}
 
-func (s stallOnRollback) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
-	if c, ok := conn.PgConn().Conn().(*stallConn); ok && d.SQL == "rollback" {
+func (s stallOn) TraceQueryStart(ctx context.Context, conn *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if c, ok := conn.PgConn().Conn().(*stallConn); ok && d.SQL == s.sql {
 		c.stalled.Store(true)
 		s.backends.Store(conn.PgConn().PID(), true)
 	}
 	return ctx
 }
 
-func (stallOnRollback) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (stallOn) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// A rollback on a stalled connection gives up, so the call returns and a fence
-// gives its slots back.
-func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
-	e := newEnv(t)
-	ctx := context.Background()
-	p := e.project(e.owner)
+// stallingStore is a store on a pool of its own whose connections stall when
+// they are about to send sql. stalled collects their backends.
+func (e *testEnv) stallingStore(sql string, stalled *sync.Map) *Store {
+	e.t.Helper()
 	var mu sync.Mutex
 	var conns []net.Conn
-	var stalled sync.Map
 	s := e.ownStore(4, func(cfg *pgxpool.Config) {
 		cfg.ConnConfig.TLSConfig, cfg.ConnConfig.Fallbacks = nil, nil
-		cfg.ConnConfig.Tracer = stallOnRollback{&stalled}
+		cfg.ConnConfig.Tracer = stallOn{sql, stalled}
 		cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
 			if err != nil {
@@ -1291,14 +1291,25 @@ func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
 			return &stallConn{Conn: c}, nil
 		}
 	})
-	// Runs before the pool closes: it unblocks a rollback that never gave up.
-	t.Cleanup(func() {
+	// Runs before the pool closes: it unblocks a call that never gave up.
+	e.t.Cleanup(func() {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, c := range conns {
 			_ = c.Close()
 		}
 	})
+	return s
+}
+
+// A rollback on a stalled connection gives up, so the call returns and a fence
+// gives its slots back.
+func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	var stalled sync.Map
+	s := e.stallingStore("rollback", &stalled)
 	boom := errors.New("boom")
 	bounded := func(name string, run func() error) error {
 		t.Helper()
@@ -1354,6 +1365,74 @@ func TestPGRollbackIsBoundedOnAStalledConnection(t *testing.T) {
 		}
 		c.Release()
 	}
+}
+
+// A commit on a stalled connection fails when the call's time is up, and the
+// server loses the transaction with the socket at once: the next fence gets the
+// project lock within its lock timeout. pgx itself would keep the socket open
+// for 15 seconds after the failure (jackc/pgx#2584), and the backend with it.
+func TestPGCommitOnAStalledConnectionReleasesTheTransaction(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.project(e.owner)
+	b := e.member(p)
+	e.grant(p, b)
+	var stalled sync.Map
+	s := e.stallingStore("commit", &stalled)
+	s.timeout = 2 * time.Second
+
+	failed := func(name string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "commit") {
+			t.Fatalf("%s: %v, want a failed commit", name, err)
+		}
+	}
+	// gone waits for the backend of the one stalled commit to leave the server.
+	gone := func(name string) {
+		t.Helper()
+		var pids []uint32
+		stalled.Range(func(k, _ any) bool {
+			pids = append(pids, k.(uint32))
+			stalled.Delete(k)
+			return true
+		})
+		if len(pids) != 1 {
+			t.Fatalf("%s: %d stalled commits, want 1", name, len(pids))
+		}
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			var n int
+			if err := e.s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, int64(pids[0])).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			if n == 0 {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: backend %d of the stalled commit is still there", name, pids[0])
+			}
+		}
+	}
+
+	failed("fence", s.withFence(ctx, p.ID, fenceBounded, noop))
+	if err := e.s.withFence(ctx, p.ID, fenceBounded, noop); err != nil {
+		t.Fatalf("fence after a stalled commit: %v", err)
+	}
+	gone("fence")
+
+	failed("project transaction", s.withProjectTx(ctx, p.ID, func(context.Context, pgx.Tx, *Project) error { return nil }))
+	if err := e.s.withFence(ctx, p.ID, fenceBounded, noop); err != nil {
+		t.Fatalf("fence after a stalled project transaction: %v", err)
+	}
+	gone("project transaction")
+
+	_, err := s.Access(ctx, p.ID, b, OperationQuery, e.clock())
+	failed("access", err)
+	gone("access")
+
+	sctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	failed("schema", applySchema(sctx, s.pool, "collab-test-stalled-commit", ""))
+	gone("schema")
 }
 
 func TestPGSnapshotEndedIsNoOp(t *testing.T) {

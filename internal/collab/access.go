@@ -78,7 +78,7 @@ func (s *Store) Access(ctx context.Context, projectID, callerPrincipal, operatio
 	if err != nil || !d.Allowed {
 		return d, err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commit(ctx, tx); err != nil {
 		return Decision{}, fmt.Errorf("collab: access commit: %w", err)
 	}
 	return s.applyOwnerRole(&p, d, OwnerRoleReader.MemberRolesForPrincipal)
