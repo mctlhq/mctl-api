@@ -16,6 +16,7 @@ package collab
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -142,7 +143,35 @@ func rollback(ctx context.Context, tx pgx.Tx) {
 func tryRollback(ctx context.Context, tx pgx.Tx) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
-	return tx.Rollback(ctx)
+	err := tx.Rollback(ctx)
+	if err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		closeSocket(tx.Conn())
+	}
+	return err
+}
+
+// closeSocket closes the socket of a connection whose rollback failed. pgx has
+// already closed the connection then, but since v5.11.0 it keeps the socket
+// open after Terminate until the server closes it, for up to 15 seconds
+// (jackc/pgx#2584). When the rollback failed because the server stopped
+// getting the client's bytes, the server never gets Terminate either, so its
+// backend keeps the transaction, and the row locks, until the socket closes.
+// Closing it here ends them as soon as the rollback gives up, as pgx did
+// before. A TLS connection is closed underneath, without the close_notify a
+// tls.Conn would first try to write to that same socket.
+//
+// Only a failure other than ErrTxClosed means the rollback ran on the
+// connection: after a commit the connection is back in the pool, perhaps in
+// use, and must not be touched.
+func closeSocket(c *pgx.Conn) {
+	if c == nil {
+		return
+	}
+	nc := c.PgConn().Conn()
+	if t, ok := nc.(*tls.Conn); ok {
+		nc = t.NetConn()
+	}
+	_ = nc.Close()
 }
 
 func (s *Store) run(ctx context.Context, lock func(context.Context, pgx.Tx) error, fn func(context.Context, pgx.Tx) error) error {
