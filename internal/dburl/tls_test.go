@@ -175,6 +175,116 @@ func TestEnforceTLS_URLKeepsItsMeaningForPgx(t *testing.T) {
 	}
 }
 
+// requireTLS fails unless every connection attempt pgx would make for cfg
+// uses TLS: no plaintext first try and no plaintext fallback.
+func requireTLS(t *testing.T, cfg *pgconn.Config, in, out string) {
+	t.Helper()
+	if cfg.TLSConfig == nil {
+		t.Fatalf("%q became %q, which pgx connects to without TLS", in, out)
+	}
+	for _, fb := range cfg.Fallbacks {
+		if fb.TLSConfig == nil {
+			t.Fatalf("%q became %q, which pgx falls back to plaintext on", in, out)
+		}
+	}
+}
+
+// EnforceTLS must decide on the settings pgx reads, and pgx must read the
+// result the same way apart from TLS. Since pgx v5.11.0 the last of a repeated
+// URI query key wins, ";" is data, and keyword/value strings follow libpq's
+// quoting and backslash rules. Each input here was misread before, and most of
+// the misreadings let pgx connect without TLS.
+func TestEnforceTLS_ReadsLikePgx(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_DB", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	for _, in := range []string{
+		"postgres://u@db:5432/x?sslmode=require&sslmode=disable",
+		"postgres://u@db:5432/x?sslmode=require&ssl%6Dode=disable",
+		"postgres://u@db:5432/x?sslmode=disable&ssl=true",
+		"postgres://u@db:5432/x?dbname=a&database=b&sslmode=disable",
+		"postgres://u@db:5432/x?options=-c%20a%3Db;c&sslmode=disable",
+		"postgres://u@db:5432/x?application_name= %20a%20 &sslmode=disable&",
+		"host=db user=u application_name=a\\ sslmode=disable",
+		"host=db user=u application_name='a sslmode=disable' sslmode=require",
+		"host=db user=u password= sslmode=disable",
+		"host=db user=u sslmode = disable application_name='it\\'s'",
+		"host=db user=u sslmode=disable application_name=/a://b",
+		"host=db user=u password=",
+	} {
+		t.Run(in, func(t *testing.T) {
+			out, err := EnforceTLS(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := pgconn.ParseConfig(out)
+			if err != nil {
+				t.Fatalf("%q became %q, which pgx cannot parse: %v", in, out, err)
+			}
+			requireTLS(t, cfg, in, out)
+			want, err := pgconn.ParseConfig(in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.User != want.User || cfg.Password != want.Password || cfg.Host != want.Host ||
+				cfg.Port != want.Port || cfg.Database != want.Database || !maps.Equal(cfg.RuntimeParams, want.RuntimeParams) {
+				t.Fatalf("%q became %q, which pgx reads differently:\n got %s@%s:%d/%s %v\nwant %s@%s:%d/%s %v", in, out,
+					cfg.User, cfg.Host, cfg.Port, cfg.Database, cfg.RuntimeParams,
+					want.User, want.Host, want.Port, want.Database, want.RuntimeParams)
+			}
+		})
+	}
+}
+
+// The URI alias ssl=true means sslmode=require when it comes after the last
+// sslmode. Written after the TLS settings it would turn verify-full into
+// require, which skips the server's certificate check.
+func TestEnforceTLS_SSLAliasCannotWeakenTheMode(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_DB", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	in := "postgres://u@db:5432/x?sslmode=verify-full&ssl=true"
+	out, err := EnforceTLS(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgconn.ParseConfig(out)
+	if err != nil {
+		t.Fatalf("pgx cannot parse %q: %v", out, err)
+	}
+	requireTLS(t, cfg, in, out)
+	if cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != "db" {
+		t.Fatalf("%q became %q, which pgx reads as less than verify-full", in, out)
+	}
+}
+
+// What EnforceTLS cannot read exactly as pgx does is an error, not a guess:
+// a "#" that net/url would cut off as a fragment and pgx reads as data, and
+// anything pgx itself refuses, which url.Values used to drop silently.
+func TestEnforceTLS_RefusesWhatItCannotReadLikePgx(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_DB", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	for _, in := range []string{
+		"postgres://u:dummy-pass@db/x?sslmode=require#&sslmode=disable",
+		"postgres://u:dummy-pass@db/x?sslmode=require&a=%zz",
+		"postgres://u:dummy-pass@db/x?sslmode=require&a=%00",
+		"postgres://u:dummy-pass@db/x?sslmode=require&a=b=c",
+		"postgres://u:dummy-pass@db/x?sslmode=require&a",
+		"postgres://u:dummy-pass@db/x?sslmode=require&a=b c",
+		"host=db password=dummy-pass application_name='unterminated",
+		"host=db password=dummy-pass =x",
+		"host=db password=dummy-pass sslmode",
+	} {
+		t.Run(in, func(t *testing.T) {
+			out, err := EnforceTLS(in)
+			if err == nil {
+				t.Fatalf("no error, got %q", out)
+			}
+			if strings.Contains(err.Error(), "dummy-pass") {
+				t.Fatalf("error leaked the DSN: %v", err)
+			}
+		})
+	}
+}
+
 func TestEnforceTLS_KeyValue(t *testing.T) {
 	t.Setenv("ALLOW_INSECURE_DB", "")
 	t.Setenv("PGSSLROOTCERT", "")
