@@ -1,5 +1,19 @@
 # Changelog
 
+## [4.186.3](https://github.com/mctlhq/mctl-api/compare/4.186.2...4.186.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* **alerts:** implement pgx.Rows TypeMap in the evidence test fake ([174cbae](https://github.com/mctlhq/mctl-api/commit/174cbae2b37b0833b9a0f389aa9b6bae3447fdd2))
+* **collab:** close the socket of a connection whose commit failed ([0e56f30](https://github.com/mctlhq/mctl-api/commit/0e56f30223da683caeefa023a59d4757de240bfa))
+* **collab:** close the socket of a connection whose rollback failed ([5cb1e51](https://github.com/mctlhq/mctl-api/commit/5cb1e51ead7a34cdb9a95ae93c9e48775b2ec029))
+* **dburl:** decide TLS on the settings pgx 5.11 reads ([a2afd17](https://github.com/mctlhq/mctl-api/commit/a2afd172408af709d617c9ab49f67dbb0c64d0f3))
+* **dburl:** keep URI query values intact for pgx 5.11 ([498688c](https://github.com/mctlhq/mctl-api/commit/498688c095a7a86e256a1f775c70976564e9c1ba))
+* **dburl:** refuse output pgx would read in another form ([10a3466](https://github.com/mctlhq/mctl-api/commit/10a3466df66ad3efc3eb41907b550f9e3ea677ac))
+* **deps:** bump pgx to 5.13.0 ([682b736](https://github.com/mctlhq/mctl-api/commit/682b7363917c1dba9c8d894759b58c094414df5b))
+* **deps:** bump pgx to 5.13.0 with the 5.11 adaptations ([b1e34b3](https://github.com/mctlhq/mctl-api/commit/b1e34b3a133d016be799085353c88291dcfc7d28))
+
 ## [4.186.2](https://github.com/mctlhq/mctl-api/compare/4.186.1...4.186.2) (2026-12-05)
 
 
