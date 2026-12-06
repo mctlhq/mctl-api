@@ -443,7 +443,9 @@ func TestWrongRoleIsRefusedBeforeAnyChange(t *testing.T) {
 	// connection options): the in-transaction check must catch it too.
 	e.exec(e.root(), fmt.Sprintf(`GRANT %s TO %s`, e.rt, e.mig))
 	c = e.cfg(ModeApply)
-	c.DSN = e.dsn(e.mig) + "&options=" + url.QueryEscape("-c role="+e.rt)
+	// pgx reads a URI query like libpq, where "+" is a literal plus, so the
+	// space must be %20, not the "+" that QueryEscape writes.
+	c.DSN = e.dsn(e.mig) + "&options=" + strings.ReplaceAll(url.QueryEscape("-c role="+e.rt), "+", "%20")
 	err := e.run(c)
 	if !errors.Is(err, ErrRefused) {
 		t.Fatalf("session role differs from the DSN user: %v", err)

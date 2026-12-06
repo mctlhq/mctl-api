@@ -72,9 +72,17 @@ func enforceURL(connStr string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("dburl: parse failed")
 	}
+	// pgx (since v5.11.0) reads connection URIs the way libpq does: "+" in a
+	// query value is a literal plus, not a space. url.Values decodes and
+	// encodes with form rules, where "+" means a space, so a plain round trip
+	// would turn options=-c%20role%3Dx into options=-c+role%3Dx and pgx would
+	// send the server "-c+role=x". Keep a literal "+" a plus on the way in and
+	// write a space as %20 on the way out; Encode escapes every literal "+" as
+	// %2B, so each "+" it emits is a space.
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, "+", "%2B")
 	q := u.Query()
 	applySSLMode(q)
-	u.RawQuery = q.Encode()
+	u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
 	return u.String(), nil
 }
 

@@ -15,11 +15,14 @@
 package dburl
 
 import (
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestEnforceTLS_Empty(t *testing.T) {
@@ -134,6 +137,41 @@ func TestEnforceTLS_ParseErrorOmitsDSN(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "dummy-pass") || strings.Contains(err.Error(), "postgresql://") {
 		t.Fatalf("parse error leaked DSN: %v", err)
+	}
+}
+
+// The rewritten URL must mean to pgx what the original meant: only the TLS
+// settings may change. pgx parses query values like libpq, where "+" is a
+// literal plus, while net/url's form encoding reads and writes a space as "+".
+func TestEnforceTLS_URLKeepsItsMeaningForPgx(t *testing.T) {
+	t.Setenv("ALLOW_INSECURE_DB", "")
+	t.Setenv("PGSSLROOTCERT", "")
+	in := "postgresql://u:p%2Bw%40rd@db:5432/mctl-api?sslmode=disable" +
+		"&options=-c%20role%3Dmctl_api&application_name=a+b"
+	got, err := EnforceTLS(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := pgconn.ParseConfig(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := pgconn.ParseConfig(got)
+	if err != nil {
+		t.Fatalf("pgx cannot parse the rewritten URL %q: %v", got, err)
+	}
+	if cfg.TLSConfig == nil {
+		t.Fatalf("rewritten URL %q does not require TLS", got)
+	}
+	if cfg.RuntimeParams["options"] != "-c role=mctl_api" || cfg.RuntimeParams["application_name"] != "a+b" {
+		t.Fatalf("query values changed: options=%q application_name=%q (from %q)",
+			cfg.RuntimeParams["options"], cfg.RuntimeParams["application_name"], got)
+	}
+	if cfg.User != want.User || cfg.Password != want.Password || cfg.Host != want.Host ||
+		cfg.Port != want.Port || cfg.Database != want.Database || !maps.Equal(cfg.RuntimeParams, want.RuntimeParams) {
+		t.Fatalf("pgx reads the rewritten URL differently from the original:\n got %s@%s:%d/%s %v\nwant %s@%s:%d/%s %v",
+			cfg.User, cfg.Host, cfg.Port, cfg.Database, cfg.RuntimeParams,
+			want.User, want.Host, want.Port, want.Database, want.RuntimeParams)
 	}
 }
 
