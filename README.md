@@ -33,7 +33,7 @@ REST API (/api/v1/*)  ◄── Backstage / CLI / HTTP clients
 | HTTP Router | chi v5.2 |
 | MCP Server | mcp-go v0.31 (Streamable HTTP transport) |
 | Auth | OAuth 2.1 + PKCE (sign-in through ZITADEL), federated OIDC JWTs, static service tokens |
-| Database | PostgreSQL via pgx v5.9 (audit logs) |
+| Database | PostgreSQL via pgx v5.13 (audit logs) |
 | Kubernetes | client-go v0.32 (quota reader) |
 | Rate Limiting | httprate v0.15 (300 req/min authenticated including POST /mcp, loopback MCP-internal REST excluded from that cap, 20 req/min write) |
 | Container Registry | ghcr.io/mctlhq/mctl-api |
