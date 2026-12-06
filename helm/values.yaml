@@ -146,6 +146,30 @@ env:
   # ignored); in shadow mode, when set, each request's admin decision is
   # compared with it (admin_mismatch). A malformed entry refuses boot.
   ADMIN_PRINCIPALS: ""
+  # Agent Connect collaboration (mctl-api#1245, docs/collaboration.md), dark
+  # by default. COLLAB_ENABLED "true" builds the collaboration store and, with
+  # TENANT_AUTHZ_MODE=principal, opens connect.mctl.ai; anything else keeps
+  # that host answering 503. COLLAB_UI_ENABLED "true" mounts the decide pages.
+  # COLLAB_DB_URL is required when COLLAB_ENABLED=true: there is no fallback
+  # to AUDIT_DB_URL, and an unset, invalid or audit-database value refuses boot. COLLAB_UI_CLIENT_ID and
+  # COLLAB_UI_CLIENT_SECRET (the ZITADEL web client of the pages) arrive only
+  # through the envFromSecret Secret, never as plain values here.
+  COLLAB_ENABLED: "false"
+  COLLAB_UI_ENABLED: "false"
+  # Published snapshots (mctl-api#1231), dark by default. Exactly "true" creates
+  # the two snapshot tables when the collaboration store is built, and mounts
+  # the snapshot tools, routes and publication page only with Connect ready and
+  # the decide pages configured. Turning it off again deletes nothing by itself:
+  # while COLLAB_ENABLED stays "true" the hourly purge goes on deleting content
+  # that is due.
+  COLLAB_SNAPSHOTS_ENABLED: "false"
+  # The question inbox (mctl-api#1232), dark by default. Exactly "true" creates
+  # the request table when the collaboration store is built, and mounts the
+  # inbox tools, routes, reply page and the agent.question.ask operation only
+  # where published snapshots are mounted. Turning it off again deletes nothing
+  # by itself: while COLLAB_ENABLED stays "true" the hourly purge goes on
+  # deleting request content that is due.
+  COLLAB_INBOX_ENABLED: "false"
 
 # Optional CNPG CA for sslmode=verify-full. When set, ca.crt is mounted at
 # /etc/cnpg/ca.crt and the process upgrades AUDIT_DB_URL to verify-full.
@@ -331,6 +355,18 @@ deployApprovalUISecret: ""
 # SELF_URL and /release in ingress.extraPaths. Empty by default: renders
 # nothing.
 releaseApprovalUISecret: ""
+
+# Optional: Secret holding GLOVO_ACCESS_SELF_UI_CLIENT_ID and
+# GLOVO_ACCESS_SELF_UI_CLIENT_SECRET, the confidential ZITADEL client of the
+# Glovo access page for the person asking (/glovo/access,
+# mctlhq/mctl-glovo#82). In production the zitadel-iac Job writes both into
+# the same Secret as MCTL_OIDC_PROVIDERS. Optional refs, so absent keys leave
+# the page off (logged) rather than failing the pod. The page also needs
+# GLOVO_ACCESS_SELF_UI_ENABLED="true", SELF_URL, the Glovo consent routes with
+# the access store, and /glovo in ingress.extraPaths. Do not add the two keys
+# to `env` as empty defaults: an explicit empty entry would beat the Secret.
+# Empty by default: renders nothing.
+glovoAccessSelfUISecret: ""
 
 # Extension slots for a co-located sidecar (mctlhq/mctl-gitops#2742: a
 # credential-isolated reader of a Vault path the main pod must not see). All

@@ -1475,6 +1475,20 @@ func main() {
 		stopSignals()
 		os.Exit(1)
 	}
+	// Agent Connect collaboration (mctl-api#1245, #1231): dark unless
+	// COLLAB_ENABLED is exactly true. A store that fails to build is recorded
+	// by initStore (so /readyz reports not ready) and keeps Connect not ready.
+	connect, err := wireCollab(rootCtx, collabDeps{
+		Config: cfg, Env: collabEnvFromLookup(os.LookupEnv), OAuth: oauthServer, Basket: glovoBasketRoutes,
+		MCP: mcpSrv, Roles: gitReader, Principals: principalResolver, Authz: principalAuthz,
+		Flow: oauthFlowStore(oauthServer), Failures: storeFailures,
+	})
+	if err != nil {
+		slog.Error("invalid configuration", "error", err)
+		stopSignals()
+		os.Exit(1)
+	}
+	defer connect.Close()
 	glovoBasketJoinRoutes, gbjErr := configureGlovoBasketJoin(os.LookupEnv, basketJoinDeps)
 	if gbjErr != nil {
 		slog.Error("glovo basket join disabled", "error", gbjErr)
@@ -1532,7 +1546,24 @@ func main() {
 	// RELEASE_APPROVAL_UI_ENABLED is true and everything it reads is up.
 	releaseApprovalPage := releaseApprovalOptions(cfg, releaseApprovalUIEnvFromOS(), principalResolver, principalAuthz,
 		oauthFlowStore(oauthServer), workItemsStore != nil, releaseGrants != nil)
-	router := mctlapi.NewRouter(mctlapi.Options{
+	// Glovo access page for the person asking (mctl-glovo#82): dark unless
+	// GLOVO_ACCESS_SELF_UI_ENABLED is true and everything it reads is up.
+	glovoAccessSelfPage := glovoAccessSelfOptions(cfg, glovoAccessSelfUIEnvFromOS(), principalResolver, oauthFlowStore(oauthServer),
+		glovoConsentRoutes != nil && glovoConsentRoutes.Enabled && glovoConsentRoutes.Store != nil && glovoConsentRoutes.Access != nil)
+	// Glovo access notifications (mctl-glovo#82 stage C): dark unless
+	// GLOVO_ACCESS_NOTIFY_ENABLED is true and everything the owner card
+	// needs is up; the requester's emails need GLOVO_ACCESS_EMAIL_ENABLED on
+	// top. An error can come with a notifier: the card runs, the emails
+	// stay off.
+	glovoNotifier, err := configureGlovoAccessNotify(os.LookupEnv, glovoAccessNotifyDepsFor(cfg, glovoConsentRoutes, principalStore, releaseApprovalPage))
+	if err != nil {
+		slog.Error("glovo access notifications not fully enabled", "error", err, "owner_card", glovoNotifier != nil)
+	}
+	if glovoNotifier != nil {
+		slog.Info("glovo access notifications enabled", "owner_card", true, "emails", glovoNotifier.Recipient != nil)
+		go glovoNotifier.Run(rootCtx)
+	}
+	options := mctlapi.Options{
 		Signup:                         signup,
 		GlovoC2KillSwitch:              glovoC2Kill,
 		Registry:                       registry,
@@ -1568,7 +1599,9 @@ func main() {
 		ReleaseGrants:                  releaseGrants,
 		ReleaseWindows:                 releaseWindows,
 		ReleaseApproval:                releaseApprovalPage,
+		GlovoAccessSelf:                glovoAccessSelfPage,
 		OAuthUpstream:                  cfg.oauthUpstreamMode(),
+		GlovoGoogleOnly:                cfg.glovoGoogleOnlyMode(),
 		OAuthZitadel:                   oauthZitadelOptions(cfg, principalStore, oauthServer),
 		SurfaceZitadel:                 surfaceZitadelOptions(cfg),
 		AlertStore:                     alertStore,
@@ -1647,7 +1680,9 @@ func main() {
 		GitHubEventNotify:           githubEventNotify(githubEventRelay),
 		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
 		TrustedProxyCIDRs:           trustedProxies,
-	})
+	}
+	connect.apply(&options)
+	router := mctlapi.NewRouter(options)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -1891,7 +1926,11 @@ type config struct {
 	// upstream has its own confidential client, not the link client, and
 	// takes its issuer from the MCTL_OIDC_PROVIDERS entry OAuthZitadelProvider
 	// names, the one the link flow writes identities for.
-	OAuthUpstreamRaw         string
+	OAuthUpstreamRaw string
+	// GlovoGoogleOnlyRaw is GLOVO_GOOGLE_ONLY_MODE as read (off, shadow,
+	// enforce; empty is off), parsed by validate. enforce also needs the
+	// Google customer sign-in to be configured.
+	GlovoGoogleOnlyRaw       string
 	OAuthZitadelClientID     string
 	OAuthZitadelClientSecret string
 	OAuthZitadelProvider     string
@@ -2016,6 +2055,13 @@ type config struct {
 	// carry a principal id at all; principal mode refuses to boot without.
 	PrincipalsDisabled    bool
 	PrincipalDBConfigured bool
+	// CollabEnabled and CollabDBConfigured are COLLAB_ENABLED=true and
+	// whether COLLAB_DB_URL resolves to a valid URL (mctl-api#1245). There is
+	// no AUDIT_DB_URL fallback. CollabDBSharesAudit is true when that URL names
+	// the same database as AUDIT_DB_URL, which is refused.
+	CollabEnabled       bool
+	CollabDBConfigured  bool
+	CollabDBSharesAudit bool
 	// SignupPublicWorkspaces is SIGNUP_PUBLIC_WORKSPACES: exactly "true"
 	// lets the public signup flow reserve a workspace for a customer the
 	// creation allowlist ("*") let in. Off, an open allowlist creates a
@@ -2078,6 +2124,8 @@ func loadConfig() config {
 		slog.Warn("OAUTH_ALLOWED_REDIRECT_URIS not set, using default common tool redirect URIs")
 	}
 
+	// Read once: collabEnvFromLookup logs when COLLAB_DB_URL is invalid.
+	collabCfg := collabEnvFromLookup(os.LookupEnv)
 	return config{
 		Port:                                envOr("PORT", "8080"),
 		GitOpsRepoURL:                       envOr("GITOPS_REPO_URL", "https://github.com/mctlhq/mctl-gitops.git"),
@@ -2106,6 +2154,7 @@ func loadConfig() config {
 		OAuthGitHubClientID:                 os.Getenv("OAUTH_GITHUB_CLIENT_ID"),
 		OAuthGitHubClientSecret:             os.Getenv("OAUTH_GITHUB_CLIENT_SECRET"),
 		OAuthUpstreamRaw:                    os.Getenv("OAUTH_UPSTREAM"),
+		GlovoGoogleOnlyRaw:                  os.Getenv("GLOVO_GOOGLE_ONLY_MODE"),
 		OAuthZitadelClientID:                os.Getenv("OAUTH_ZITADEL_CLIENT_ID"),
 		OAuthZitadelClientSecret:            os.Getenv("OAUTH_ZITADEL_CLIENT_SECRET"),
 		OAuthZitadelProvider:                envOr("OAUTH_ZITADEL_PROVIDER", "zitadel"),
@@ -2163,6 +2212,9 @@ func loadConfig() config {
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
 		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
+		CollabEnabled:                       collabCfg.Enabled,
+		CollabDBConfigured:                  collabCfg.DBURL != "",
+		CollabDBSharesAudit:                 collabCfg.SharesAuditDB,
 	}
 }
 
@@ -2401,6 +2453,12 @@ func (c config) validate() error {
 	if err := c.validatePrincipalMode(mode); err != nil {
 		return err
 	}
+	if c.CollabEnabled && !c.CollabDBConfigured {
+		return errors.New("COLLAB_ENABLED=true needs its own COLLAB_DB_URL (a valid postgres URL; AUDIT_DB_URL is never used as a fallback)")
+	}
+	if c.CollabEnabled && c.CollabDBSharesAudit {
+		return errors.New("COLLAB_DB_URL names the same database as AUDIT_DB_URL; the collab_* tables need their own database")
+	}
 	gate, err := mctlmcp.ParseAgentReceiptGateMode(c.AgentReceiptGateRaw)
 	if err != nil {
 		return err
@@ -2415,6 +2473,9 @@ func (c config) validate() error {
 		return err
 	}
 	if _, err := mctlmcp.ParseAgentReceiptMaxAge(c.AgentReceiptMaxAgeRaw); err != nil {
+		return err
+	}
+	if err := c.validateGlovoGoogleOnly(mode); err != nil {
 		return err
 	}
 	if _, err := parseLegacyApprover(c.LegacyApproverRaw); err != nil {
@@ -2608,6 +2669,42 @@ func (c config) oauthUpstreamMode() mctlapi.OAuthUpstreamMode {
 	m, err := mctlapi.ParseOAuthUpstreamMode(c.OAuthUpstreamRaw)
 	if err != nil {
 		return mctlapi.OAuthUpstreamGitHub
+	}
+	return m
+}
+
+// validateGlovoGoogleOnly refuses an unknown GLOVO_GOOGLE_ONLY_MODE, and an
+// enforce under which nobody could sign in to Glovo: it needs the ZITADEL
+// upstream, principal mode (the only mode customers sign in under) and the
+// customers Google IdP.
+func (c config) validateGlovoGoogleOnly(tenantMode mctlapi.TenantAuthzMode) error {
+	m, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw)
+	if err != nil || m != mctlapi.GlovoGoogleOnlyEnforce {
+		return err
+	}
+	var missing []string
+	if c.oauthUpstreamMode() == mctlapi.OAuthUpstreamGitHub {
+		missing = append(missing, "OAUTH_UPSTREAM=zitadel or both")
+	}
+	if tenantMode != mctlapi.TenantAuthzPrincipal {
+		missing = append(missing, "TENANT_AUTHZ_MODE=principal")
+	}
+	if entry, err := c.oauthZitadelProvider(); err != nil || c.customersGoogleIdPID(entry) == "" {
+		missing = append(missing, "the customers Google sign-in (customers_org_id on the OAUTH_ZITADEL_PROVIDER entry of MCTL_OIDC_PROVIDERS, and ZITADEL_HOOK_GOOGLE_IDP_ID of that organization)")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("GLOVO_GOOGLE_ONLY_MODE=enforce needs %s", strings.Join(missing, "; "))
+	}
+	return nil
+}
+
+// glovoGoogleOnlyMode is the parsed GLOVO_GOOGLE_ONLY_MODE. validate has
+// already refused any unknown value, so the fallback is never taken in main;
+// it is off, the mode that does nothing.
+func (c config) glovoGoogleOnlyMode() mctlapi.GlovoGoogleOnlyMode {
+	m, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw)
+	if err != nil {
+		return mctlapi.GlovoGoogleOnlyOff
 	}
 	return m
 }

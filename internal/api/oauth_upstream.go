@@ -509,6 +509,9 @@ func (h *Handlers) handleOAuthZitadelCallback(w http.ResponseWriter, r *http.Req
 				return
 			}
 		}
+		// Shadow mode only: it records what the Google-only rule would
+		// decide on a Glovo resource and cannot stop the sign-in.
+		h.observeGlovoGoogleOnly(pending.Resource, zitadelSigninProviderKind(z.opts.CustomersOrgID, id.Customer), principalID)
 		result = h.finishAuthorization(w, r, authzCompletion{
 			Login: login, PrincipalID: principalID, Groups: groups,
 			ClientID: pending.ClientID, RedirectURI: pending.RedirectURI,
@@ -518,6 +521,7 @@ func (h *Handlers) handleOAuthZitadelCallback(w http.ResponseWriter, r *http.Req
 		slog.Info("oauth: ZITADEL sign-in", "principal_id", principalID, "login", login, "zitadel_subject", idt.Subject, "result", result)
 	}
 
+	var customer *auth.CustomerProof
 	if z.opts.CustomersOrgID != "" {
 		// Counted apart from the moment the verified token names the
 		// customers organization, before its proof is judged, so a
@@ -530,20 +534,29 @@ func (h *Handlers) handleOAuthZitadelCallback(w http.ResponseWriter, r *http.Req
 		if idt.Claims(&owner) == nil && owner[auth.ClaimResourceOwnerID] == z.opts.CustomersOrgID {
 			label = oauthUpstreamZitadelCustomer
 		}
-		customer, stopped := readSigninCustomer(w, idt, z.opts.CustomersOrgID, z.offersGoogleCustomers())
+		var stopped string
+		customer, stopped = readSigninCustomer(w, idt, z.opts.CustomersOrgID, z.offersGoogleCustomers())
 		if stopped != "" {
 			result = stopped
 			return
 		}
-		if customer != nil {
-			id.Customer = customer
-			var principalID string
-			if principalID, result = h.customerSigninPrincipal(w, r, id); result != "" {
-				return
-			}
-			issue("", principalID)
+	}
+
+	// Before any principal is resolved, so a refused sign-in creates and
+	// reads nothing.
+	if h.refuseGlovoNonGoogle(w, pending.Resource, zitadelSigninProviderKind(z.opts.CustomersOrgID, customer), pending.RedirectURI, pending.ClientState) {
+		result = glovoGoogleRequired
+		return
+	}
+
+	if customer != nil {
+		id.Customer = customer
+		var principalID string
+		if principalID, result = h.customerSigninPrincipal(w, r, id); result != "" {
 			return
 		}
+		issue("", principalID)
+		return
 	}
 
 	if z.opts.Store == nil {

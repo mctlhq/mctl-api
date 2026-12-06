@@ -1,0 +1,6 @@
+status: 401
+WWW-Authenticate: Bearer resource_metadata="https://glovo.mctl.ai/.well-known/oauth-protected-resource"
+Content-Type: application/json
+Cache-Control: 
+
+{"error":"unauthenticated"}

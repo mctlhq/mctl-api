@@ -46,7 +46,19 @@ type Server struct {
 	publicURL  string // caller-facing base URL shown to users; never loopback
 	apiToken   string
 	httpClient *http.Client
-	mcpServer  *server.MCPServer
+	// connectExtraTools is a test hook: tools the isolated Connect registry
+	// registers besides its production set (none in M1b). Never set in
+	// production.
+	connectExtraTools func() []server.ServerTool
+	// connectTimeout is the deadline of one Connect loopback call.
+	connectTimeout time.Duration
+	// The Connect feature switches. connectBuilt records that a Connect
+	// registry was built, after which they can no longer change.
+	connectMu        sync.Mutex
+	connectBuilt     bool
+	connectSnapshots bool
+	connectInbox     bool
+	mcpServer        *server.MCPServer
 
 	// ownerChecker answers the tools/list filter for owner-only tools. Unset
 	// (stdio) means no filtering; see ownerOnlyToolFilter.
@@ -87,9 +99,10 @@ type Server struct {
 func NewServer(apiURL, apiToken string) *Server {
 	trimmed := strings.TrimRight(apiURL, "/")
 	return &Server{
-		apiURL:    trimmed,
-		publicURL: trimmed,
-		apiToken:  apiToken,
+		apiURL:         trimmed,
+		publicURL:      trimmed,
+		apiToken:       apiToken,
+		connectTimeout: ConnectCallTimeout,
 		httpClient: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: tracingTransport{base: http.DefaultTransport},
@@ -318,6 +331,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolListSignupRequests())
 	srv.AddTool(s.toolDecideSignupRequest())
 	srv.AddTool(s.toolSignupCapacity())
+	srv.AddTool(s.toolStatsDashboard())
 
 	// Read tools (safe, always available).
 	srv.AddTool(s.toolListTenants())
@@ -446,6 +460,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 	srv.AddTool(s.toolListAgentAssets())
 	srv.AddTool(s.toolGetSyncWindows())
 	srv.AddTool(s.toolProposeReleaseWindow())
+	srv.AddTool(s.toolProposeWindowRemoval())
 	srv.AddTool(s.toolGetAgentPreflight())
 	srv.AddTool(s.toolPromoteAgent())
 	srv.AddTool(s.toolRollbackAgent())
@@ -3579,7 +3594,7 @@ func (s *Server) toolListRecentAgentRuns() (mcplib.Tool, server.ToolHandlerFunc)
 		mcplib.WithTitleAnnotation("Recent mctl-agents runs"),
 		mcplib.WithReadOnlyHintAnnotation(true),
 		mcplib.WithDestructiveHintAnnotation(false),
-		mcplib.WithDescription(`List the most recent mctl-agents triggers (up to 10): scheduled cron runs and operator-initiated submissions, merged and sorted newest-first. Each item includes operation, mode, service (for single-service runs), status, who triggered it (user id or "cron"), timestamp, and a "source" field of "cron" or "operator" so the caller can distinguish autonomous schedule firings from manual triggers. Admin-only.`),
+		mcplib.WithDescription(`List the most recent mctl-agents triggers (up to 10): scheduled cron runs and operator-initiated submissions, merged and sorted newest-first. Each item includes operation, mode, service (for single-service runs), status, who triggered it (user id or "cron"), timestamp, and a "source" field of "cron" or "operator" so the caller can distinguish autonomous schedule firings from manual triggers. If one of the two histories could not be read, the answer holds the other and names the missing one in "operatorHistoryError" or "cronHistoryError": the list is then not complete. Admin-only.`),
 	)
 	handler := func(ctx context.Context, req mcplib.CallToolRequest) (*mcplib.CallToolResult, error) {
 		body, err := s.apiGet(ctx, "/api/v1/agent-runs")
@@ -3726,7 +3741,7 @@ func (s *Server) toolGetSyncWindows() (mcplib.Tool, server.ToolHandlerFunc) {
 		mcplib.WithTitleAnnotation("Get Sync Windows"),
 		mcplib.WithReadOnlyHintAnnotation(true),
 		mcplib.WithDestructiveHintAnnotation(false),
-		mcplib.WithDescription(`Read-only Argo CD sync windows of one AppProject (kind allow or deny, schedule, duration, time zone, applications, namespaces, clusters, manualSync) and, when application is given, whether that application may sync right now (canSync) with its active and assigned windows. A project with no windows returns an empty list; a read Argo CD refused or could not answer is an error, never an empty list. Admin-only. Windows are changed only by a gitops pull request on the AppProject (spec.syncWindows); this tool cannot change them.`),
+		mcplib.WithDescription(`Read-only Argo CD sync windows CONFIGURED in one AppProject, its spec.syncWindows, whether open or closed right now (kind allow or deny, schedule, duration, time zone, applications, namespaces, clusters, manualSync) and, when application is given, whether that application may sync right now (canSync) with its active and assigned windows. A project whose spec has no syncWindows returns an empty list; a read Argo CD refused or could not answer is an error, never an empty list. Admin-only. Windows are changed only by a gitops pull request on the AppProject (spec.syncWindows); this tool cannot change them.`),
 		mcplib.WithString("project",
 			mcplib.Required(),
 			mcplib.Description("Argo CD AppProject name, e.g. default, admins, labs"),

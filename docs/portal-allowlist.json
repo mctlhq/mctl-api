@@ -310,6 +310,11 @@
       "reason": "Admin-only request and execution of one Argo CD deny sync window: the owner decides on an MFA page, the execute call opens a gitops pull request and queues it for merge, so a caller here can ask for a window but cannot approve it, and the owner's approval is the only review. Enabled on the shared portal by owner decision 2026-11-22: the owner is the only user of the portal, and the mctl API's own role check, MFA approval and receipt gate are the access control."
     },
     {
+      "name": "mctl_propose_window_removal",
+      "enabled": true,
+      "reason": "Admin-only request and execution of the removal of one Argo CD deny sync window: the owner decides on an MFA page, the execute call opens a gitops pull request that deletes the window and queues it for merge, so a caller here can ask for a removal but cannot approve it, and the owner's approval is the only review. Enabled on the shared portal by owner decision 2026-11-27: the owner is the only user of the portal, and the mctl API's own role check, MFA approval and receipt gate are the access control."
+    },
+    {
       "name": "mctl_list_agent_versions",
       "enabled": true,
       "reason": "Published versions of an mctl-agents agent with manifest, git SHA, image reference and prompt hash; release metadata, no tenant data."
@@ -463,6 +468,11 @@
       "name": "mctl_set_agent_version_lifecycle",
       "enabled": false,
       "reason": "Admin-only write: moves a published definition or profile version to deprecated or disabled; a disabled version can no longer be bound or restored. Destructive and not recorded readOnly, so it stays off the shared portal."
+    },
+    {
+      "name": "mctl_stats_dashboard",
+      "enabled": true,
+      "reason": "Read-only aggregate of the caller's own tenants: services, quotas, incidents and, for admins, already-recorded model-usage totals. It changes no platform state and does not call a model."
     },
     {
       "name": "mctl_sync_repos",

@@ -53,6 +53,7 @@ var (
 	ErrTooLarge      = errors.New("jcs: too_large")
 	ErrSyntax        = errors.New("jcs: syntax")
 	ErrInvalidUTF8   = errors.New("jcs: invalid_utf8")
+	ErrTooManyValues = errors.New("jcs: too_many_values")
 )
 
 // Precheck is the token-level raw-bytes pre-check that runs before any schema
@@ -94,6 +95,18 @@ func Canonicalize(raw []byte) ([]byte, error) {
 	return b.Bytes(), nil
 }
 
+// Validate gives the verdict of Canonicalize, nil exactly when Canonicalize
+// accepts raw, without building the node tree or the canonical output, which
+// for a large flat document cost about seventy times its size. What it still
+// allocates is the object keys, to find duplicates. A positive maxValues also
+// refuses a document with more JSON values (containers included, object keys
+// not) with ErrTooManyValues, which bounds what a later decoder builds from it.
+func Validate(raw []byte, maxValues int) error {
+	p := &parser{b: raw, discard: true, maxValues: maxValues}
+	_, err := p.root()
+	return err
+}
+
 type node struct {
 	kind  byte // 'o' object, 'a' array, 's' string, 'n' number, 'l' literal
 	str   string
@@ -112,6 +125,11 @@ type parser struct {
 	i        int
 	strict   bool
 	integers bool
+	// discard checks without keeping: no node is built and no string value is
+	// decoded into memory.
+	discard   bool
+	maxValues int // 0 is no limit
+	values    int
 }
 
 func parse(raw []byte, strict bool, opts ...option) (*node, error) {
@@ -121,11 +139,16 @@ func parse(raw []byte, strict bool, opts ...option) (*node, error) {
 			p.integers = true
 		}
 	}
-	if bytes.HasPrefix(raw, []byte{0xEF, 0xBB, 0xBF}) {
+	return p.root()
+}
+
+// root parses the whole input as one value.
+func (p *parser) root() (*node, error) {
+	if bytes.HasPrefix(p.b, []byte{0xEF, 0xBB, 0xBF}) {
 		return nil, ErrBOM
 	}
 	p.ws()
-	if strict && (p.i >= len(p.b) || p.b[p.i] != '{') {
+	if p.strict && (p.i >= len(p.b) || p.b[p.i] != '{') {
 		return nil, ErrNotObject
 	}
 	v, err := p.value(1)
@@ -157,6 +180,10 @@ func (p *parser) value(depth int) (*node, error) {
 	if p.i >= len(p.b) {
 		return nil, ErrSyntax
 	}
+	p.values++
+	if p.maxValues > 0 && p.values > p.maxValues {
+		return nil, ErrTooManyValues
+	}
 	switch c := p.b[p.i]; {
 	case c == '{':
 		return p.object(depth)
@@ -167,7 +194,7 @@ func (p *parser) value(depth int) (*node, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &node{kind: 's', str: s}, nil
+		return p.leaf(node{kind: 's', str: s}), nil
 	case c == '-' || (c >= '0' && c <= '9'):
 		return p.number()
 	case c == 'N' || c == 'I':
@@ -176,16 +203,25 @@ func (p *parser) value(depth int) (*node, error) {
 		for _, l := range []string{"true", "false", "null"} {
 			if bytes.HasPrefix(p.b[p.i:], []byte(l)) {
 				p.i += len(l)
-				return &node{kind: 'l', lit: l}, nil
+				return p.leaf(node{kind: 'l', lit: l}), nil
 			}
 		}
 		return nil, ErrSyntax
 	}
 }
 
+// leaf keeps a scalar, unless the parser only checks.
+func (p *parser) leaf(n node) *node {
+	if p.discard {
+		return nil
+	}
+	kept := n // only the kept copy escapes to the heap
+	return &kept
+}
+
 func (p *parser) object(depth int) (*node, error) {
 	p.i++ // {
-	n := &node{kind: 'o'}
+	n := p.leaf(node{kind: 'o'})
 	seen := map[string]bool{}
 	p.ws()
 	if p.i < len(p.b) && p.b[p.i] == '}' {
@@ -215,8 +251,10 @@ func (p *parser) object(depth int) (*node, error) {
 		if err != nil {
 			return nil, err
 		}
-		n.keys = append(n.keys, k)
-		n.items = append(n.items, v)
+		if !p.discard {
+			n.keys = append(n.keys, k)
+			n.items = append(n.items, v)
+		}
 		p.ws()
 		if p.i >= len(p.b) {
 			return nil, ErrSyntax
@@ -235,7 +273,7 @@ func (p *parser) object(depth int) (*node, error) {
 
 func (p *parser) array(depth int) (*node, error) {
 	p.i++ // [
-	n := &node{kind: 'a'}
+	n := p.leaf(node{kind: 'a'})
 	p.ws()
 	if p.i < len(p.b) && p.b[p.i] == ']' {
 		p.i++
@@ -247,7 +285,9 @@ func (p *parser) array(depth int) (*node, error) {
 		if err != nil {
 			return nil, err
 		}
-		n.items = append(n.items, v)
+		if !p.discard {
+			n.items = append(n.items, v)
+		}
 		p.ws()
 		if p.i >= len(p.b) {
 			return nil, ErrSyntax
@@ -263,6 +303,9 @@ func (p *parser) array(depth int) (*node, error) {
 		}
 	}
 }
+
+// shortEscapes maps the letter of a two-character escape to its byte.
+var shortEscapes = map[byte]byte{'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
 
 func hex4(b []byte) (rune, bool) {
 	if len(b) < 4 {
@@ -284,6 +327,7 @@ func hex4(b []byte) (rune, bool) {
 // is refused.
 func (p *parser) str(isKey bool) (string, error) {
 	p.i++ // opening quote
+	keep := isKey || !p.discard
 	var out strings.Builder
 	for {
 		if p.i >= len(p.b) {
@@ -307,17 +351,13 @@ func (p *parser) str(isKey bool) (string, error) {
 			p.i += 2
 			switch e {
 			case '"', '\\', '/':
-				out.WriteByte(e)
-			case 'b':
-				out.WriteByte('\b')
-			case 'f':
-				out.WriteByte('\f')
-			case 'n':
-				out.WriteByte('\n')
-			case 'r':
-				out.WriteByte('\r')
-			case 't':
-				out.WriteByte('\t')
+				if keep {
+					out.WriteByte(e)
+				}
+			case 'b', 'f', 'n', 'r', 't':
+				if keep {
+					out.WriteByte(shortEscapes[e])
+				}
 			case 'u':
 				r, ok := hex4(p.b[p.i:])
 				if !ok {
@@ -336,9 +376,13 @@ func (p *parser) str(isKey bool) (string, error) {
 						return "", ErrLoneSurrogate
 					}
 					p.i += 6
-					out.WriteRune(utf16.DecodeRune(r, lo))
+					if keep {
+						out.WriteRune(utf16.DecodeRune(r, lo))
+					}
 				default:
-					out.WriteRune(r)
+					if keep {
+						out.WriteRune(r)
+					}
 				}
 			default:
 				return "", ErrSyntax
@@ -348,7 +392,9 @@ func (p *parser) str(isKey bool) (string, error) {
 			if r == utf8.RuneError && size <= 1 {
 				return "", ErrInvalidUTF8
 			}
-			out.Write(p.b[p.i : p.i+size])
+			if keep {
+				out.Write(p.b[p.i : p.i+size])
+			}
 			p.i += size
 		}
 	}
@@ -411,7 +457,7 @@ func (p *parser) number() (*node, error) {
 			return nil, ErrNumberRange
 		}
 	}
-	return &node{kind: 'n', num: f}, nil
+	return p.leaf(node{kind: 'n', num: f}), nil
 }
 
 // formatNumber renders f with the ECMAScript Number::toString rules of

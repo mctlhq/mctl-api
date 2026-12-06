@@ -63,6 +63,13 @@ func (s *OAuthServer) ResolveResource(values []string) (string, error) {
 	if u.Scheme != "https" {
 		return "", ErrInvalidTarget
 	}
+	if n == normalizeIssuer(ConnectResource) {
+		// Admitted only while Connect is ready; nothing is minted otherwise.
+		if !s.ConnectReady {
+			return "", ErrConnectNotReady
+		}
+		return ConnectResource, nil
+	}
 	if s.SupportResource != "" && n == normalizeIssuer(s.SupportResource) {
 		return s.SupportResource, nil
 	}

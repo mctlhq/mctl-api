@@ -90,6 +90,8 @@ type Claims struct {
 	SupportAudience bool
 	// GlovoAudience: the aud is exactly the Glovo resource.
 	GlovoAudience bool
+	// ConnectAudience: the aud is exactly the Connect resource.
+	ConnectAudience bool
 	// TeamGrant and SelectedTenant are the tgr and stn claims of a
 	// Glovo-audience token; set only with GlovoAudience.
 	TeamGrant      string

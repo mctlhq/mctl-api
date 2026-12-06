@@ -234,7 +234,16 @@ func (h *Handlers) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	upstream, customerIdP, ok := h.pickOAuthUpstream(w, r)
+	var (
+		upstream, customerIdP string
+		ok                    bool
+	)
+	if h.glovoGoogleOnlyEnforced(resource) != "" {
+		upstream = auth.UpstreamZitadel
+		customerIdP, ok = h.startGlovoGoogleOnly(w, redirectURI, state)
+	} else {
+		upstream, customerIdP, ok = h.pickOAuthUpstream(w, r)
+	}
 	if !ok {
 		return
 	}
@@ -338,6 +347,13 @@ func (h *Handlers) handleOAuthGitHubCallback(w http.ResponseWriter, r *http.Requ
 		clientState = combinedState[idx+1:]
 	}
 
+	// This upstream is never Google. Under enforce no Glovo authorization is
+	// started here, but one started before the switch can still come back.
+	if h.refuseGlovoNonGoogle(w, pending.Resource, glovoSigninGitHubLegacy, pending.RedirectURI, clientState) {
+		oauthUpstreamSignins.WithLabelValues(auth.UpstreamGitHub, glovoGoogleRequired).Inc()
+		return
+	}
+
 	// Exchange GitHub code for access token.
 	ghToken, err := exchangeGitHubCode(r.Context(), o.GitHubClientID, o.GitHubClientSecret, code, o.BaseURL+"/oauth/github/callback")
 	if err != nil {
@@ -376,6 +392,7 @@ func (h *Handlers) handleOAuthGitHubCallback(w http.ResponseWriter, r *http.Requ
 
 	// Issue a mctl authorization code (or, for a CIMD client, ask the human
 	// first).
+	h.observeGlovoGoogleOnly(pending.Resource, glovoSigninGitHubLegacy, principalID)
 	res := h.finishAuthorization(w, r, authzCompletion{
 		Login: login, PrincipalID: principalID, Groups: groups,
 		ClientID: pending.ClientID, RedirectURI: pending.RedirectURI,

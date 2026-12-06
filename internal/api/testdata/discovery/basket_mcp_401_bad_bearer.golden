@@ -1,0 +1,6 @@
+status: 401
+WWW-Authenticate: Bearer realm="https://api.example", resource_metadata="https://api.example/.well-known/oauth-protected-resource/mcp"
+Content-Type: application/json
+Cache-Control: 
+
+{"error":"no provider claims this token"}
