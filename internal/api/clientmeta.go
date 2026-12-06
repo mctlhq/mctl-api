@@ -183,6 +183,24 @@ func (h *Handlers) logAuditCtx(ctx context.Context, entry audit.Entry) {
 	if h.opts.AuditLog == nil {
 		return
 	}
+	stampAudit(ctx, &entry)
+	h.opts.AuditLog.Log(entry)
+}
+
+// logAuditBatch is logAudit for the several rows of one request, written
+// together under one bound.
+func (h *Handlers) logAuditBatch(r *http.Request, entries []audit.Entry) {
+	if h.opts.AuditLog == nil {
+		return
+	}
+	for i := range entries {
+		stampAudit(r.Context(), &entries[i])
+	}
+	h.opts.AuditLog.LogBatch(r.Context(), entries)
+}
+
+// stampAudit adds to entry what ctx says about the request and its caller.
+func stampAudit(ctx context.Context, entry *audit.Entry) {
 	if m, ok := ClientMetaFromContext(ctx); ok {
 		entry.ClientIP = m.IP
 		entry.UserAgent = m.UserAgent
@@ -200,5 +218,4 @@ func (h *Handlers) logAuditCtx(ctx context.Context, entry audit.Entry) {
 			entry.ViaExecutionID = u.ExecutionID()
 		}
 	}
-	h.opts.AuditLog.Log(entry)
 }

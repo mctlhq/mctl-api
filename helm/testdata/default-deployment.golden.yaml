@@ -39,6 +39,14 @@ spec:
               value: "https://ops.mctl.me"
             - name: ARGO_WORKFLOWS_NAMESPACE
               value: "argo-workflows"
+            - name: COLLAB_ENABLED
+              value: "false"
+            - name: COLLAB_INBOX_ENABLED
+              value: "false"
+            - name: COLLAB_SNAPSHOTS_ENABLED
+              value: "false"
+            - name: COLLAB_UI_ENABLED
+              value: "false"
             - name: COMMERCE_ACCEPT_DISABLED
               value: ""
             - name: DEVLOOP_BEARER_APPROVE_ENABLED

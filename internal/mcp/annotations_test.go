@@ -101,6 +101,7 @@ var recordedHints = map[string]hints{
 	"mctl_list_agent_assets":                 {readOnly: true, destructive: false, idempotent: false},
 	"mctl_get_sync_windows":                  {readOnly: true, destructive: false, idempotent: false},
 	"mctl_propose_release_window":            {readOnly: false, destructive: false, idempotent: false},
+	"mctl_propose_window_removal":            {readOnly: false, destructive: false, idempotent: false},
 	"mctl_get_agent_preflight":               {readOnly: true, destructive: false, idempotent: false},
 	"mctl_list_domains":                      {readOnly: true, destructive: false, idempotent: false},
 	"mctl_list_incidents":                    {readOnly: true, destructive: false, idempotent: false},
@@ -131,6 +132,7 @@ var recordedHints = map[string]hints{
 	"mctl_rollback_service":                  {readOnly: false, destructive: true, idempotent: false},
 	"mctl_scale_service":                     {readOnly: false, destructive: false, idempotent: true},
 	"mctl_set_agent_version_lifecycle":       {readOnly: false, destructive: true, idempotent: false},
+	"mctl_stats_dashboard":                   {readOnly: true, destructive: false, idempotent: false},
 	"mctl_sync_repos":                        {readOnly: false, destructive: false, idempotent: true},
 	"mctl_trigger_agents_run":                {readOnly: false, destructive: false, idempotent: false},
 	"mctl_trigger_approve":                   {readOnly: false, destructive: true, idempotent: true},
@@ -241,7 +243,12 @@ func TestEveryToolDeclaresBothHintsInSource(t *testing.T) {
 		if m == nil {
 			t.Fatalf("a NewTool call without a literal name: %.60q", block)
 		}
-		seen++
+		// The Connect registry's collaboration tools (collab.go) are not in
+		// the main registry, so not in the record; their hints are still
+		// checked here.
+		if !strings.Contains(m[1], "_collab_") {
+			seen++
+		}
 		if !strings.Contains(block, "WithReadOnlyHintAnnotation(") {
 			missing = append(missing, m[1]+": no readOnlyHint")
 		}
@@ -282,7 +289,7 @@ func TestReadOnlyToolsAreTheRecordedSet(t *testing.T) {
 		"mctl_list_tenants", "mctl_list_work_item_execution_requests", "mctl_list_work_item_executions", "mctl_list_work_item_intents",
 		"mctl_list_work_item_snapshots", "mctl_list_workflows", "mctl_plan_epic_wave",
 		"mctl_read_platform_skill",
-		"mctl_get_agent_preflight", "mctl_resolve_agent", "mctl_whoami",
+		"mctl_get_agent_preflight", "mctl_resolve_agent", "mctl_stats_dashboard", "mctl_whoami",
 	}
 	var got []string
 	for name, h := range recordedHints {

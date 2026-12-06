@@ -38,12 +38,23 @@ func (f *fakeWindowHead) Head(context.Context) (string, error) {
 type windowArgo struct {
 	fakeArgoCD
 	known map[string]bool // "<project>/<app>"
-	err   error
-	calls []string
+	// windows is what Argo reports as configured in a project (spec.syncWindows).
+	windows      map[string][]argocd.SyncWindow
+	projectNil   bool
+	projectCalls []string
+	err          error
+	calls        []string
 }
 
-func (a *windowArgo) GetProjectSyncWindows(string) (*argocd.ProjectSyncWindows, error) {
-	return nil, errors.New("not used")
+func (a *windowArgo) GetProjectSyncWindows(project string) (*argocd.ProjectSyncWindows, error) {
+	a.projectCalls = append(a.projectCalls, project)
+	if a.err != nil {
+		return nil, a.err
+	}
+	if a.projectNil {
+		return nil, nil
+	}
+	return &argocd.ProjectSyncWindows{Project: project, Windows: a.windows[project]}, nil
 }
 
 func (a *windowArgo) GetAppSyncWindows(project, app string) (*argocd.AppSyncWindows, error) {
@@ -138,7 +149,8 @@ func newWindowFixtureWith(t *testing.T, fo windowFixtureOpts) *windowFixture {
 	}
 	clean := func() {
 		if pool, err := pgxpool.New(ctx, dsn); err == nil {
-			_, _ = pool.Exec(ctx, `DELETE FROM action_approval_requests WHERE action_kind = $1`, workitems.ActionKindReleaseWindow)
+			_, _ = pool.Exec(ctx, `DELETE FROM action_approval_requests WHERE action_kind = ANY($1)`,
+				[]string{workitems.ActionKindReleaseWindow, workitems.ActionKindReleaseWindowRemoval})
 			pool.Close()
 		}
 	}
@@ -146,6 +158,7 @@ func newWindowFixtureWith(t *testing.T, fo windowFixtureOpts) *windowFixture {
 	t.Cleanup(func() { clean(); wi.Close() })
 	f := &windowFixture{wi: wi, head: &fakeWindowHead{sha: rwTestBase}, argo: &windowArgo{known: map[string]bool{
 		"apps/labs-mctl-web": true, "apps/labs-mctl-telegram": true, "platform/admins-mctl-api": true,
+		"apps/labs-portfolio": true,
 	}}}
 	opts := mctlapi.Options{
 		Registry: operations.NewRegistry(), GitReader: &fakeGitReader{}, ArgoCD: f.argo,

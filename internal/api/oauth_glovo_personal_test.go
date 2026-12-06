@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -358,4 +359,80 @@ func TestGlovoPersonalGrantFlagOffIsUnchanged(t *testing.T) {
 	if token != "" || got.Code != want.Code || got.Header().Get("Location") != want.Header().Get("Location") || got.Body.String() != want.Body.String() {
 		t.Fatalf("flag off differs: %d %q vs %d %q", got.Code, got.Header().Get("Location"), want.Code, want.Header().Get("Location"))
 	}
+}
+
+// A person who may not hold a personal grant yet is told so and where to ask.
+// Only the wording differs: the error code, the redirect target, the state and
+// the absence of a code are what every refusal here has.
+func TestGlovoNotApprovedRefusalSaysWhereToGo(t *testing.T) {
+	const plain = "Glovo access is not approved for this account yet."
+	const withPage = plain + " Record your consent and request access at https://api.example/glovo/access , then connect again once it is approved."
+	mountPage := func(e *personalEnv) {
+		e.h.opts.TenantAuthzMode = TenantAuthzPrincipal
+		g := mountedConsent(e.consent, 10)
+		g.Access = newMemAccessStore()
+		e.h.opts.GlovoConsent = g
+		e.h.glovoAccessSelf = newGlovoAccessSelf(&GlovoAccessSelfPageOptions{
+			ProviderName: "customers", Issuer: "https://auth.example", ClientID: "c", ClientSecret: "s", BaseURL: "https://api.example",
+			Principals: &selfPagePrincipals{}, Flow: &memFlowStore{}, CustomersOrgID: "1", CustomersGoogleIdPID: "2",
+		})
+		if _, ok := e.h.glovoAccessSelfPage(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/glovo/access", nil)); !ok {
+			t.Fatal("the test did not mount the access page")
+		}
+	}
+	check := func(t *testing.T, rec *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		p := locationParams(t, rec)
+		wantQuery := url.Values{"error": {"access_denied"}, "error_description": {want}, "state": {"st"}}
+		if !reflect.DeepEqual(p, wantQuery) {
+			t.Fatalf("query = %v, want %v", p, wantQuery)
+		}
+		if loc := rec.Header().Get("Location"); !strings.HasPrefix(loc, glovoCB+"?") {
+			t.Fatalf("redirected to %q", loc)
+		}
+	}
+	for name, tc := range map[string]struct {
+		mount bool
+		want  string
+	}{"access page served": {true, withPage}, "no access page": {false, plain}} {
+		t.Run(name+", at sign-in", func(t *testing.T) {
+			e := newPersonalEnv(t)
+			if tc.mount {
+				mountPage(e)
+			}
+			if _, err := e.consent.Revoke(context.Background(), testPRN, testPRN); err != nil {
+				t.Fatal(err)
+			}
+			rec, token, _ := e.startConsent(t, glovoCompletion("client-1"))
+			if token != "" {
+				t.Fatal("a consent page was shown")
+			}
+			check(t, rec, tc.want)
+		})
+		t.Run(name+", at the decision", func(t *testing.T) {
+			e := newPersonalEnv(t)
+			if tc.mount {
+				mountPage(e)
+			}
+			_, token, cookie := e.startConsent(t, glovoCompletion("client-1"))
+			if _, err := e.consent.Revoke(context.Background(), testPRN, testPRN); err != nil {
+				t.Fatal(err)
+			}
+			check(t, e.decide(token, "approve", cookie), tc.want)
+		})
+	}
+	t.Run("another resource is not refused", func(t *testing.T) {
+		e := newPersonalEnv(t)
+		mountPage(e)
+		if _, err := e.consent.Revoke(context.Background(), testPRN, testPRN); err != nil {
+			t.Fatal(err)
+		}
+		c := glovoCompletion("client-1")
+		c.Resource = ""
+		rec, _, _ := e.startConsent(t, c)
+		p := locationParams(t, rec)
+		if p.Get("code") == "" || p.Get("error") != "" || p.Get("error_description") != "" {
+			t.Fatalf("%v", p)
+		}
+	})
 }

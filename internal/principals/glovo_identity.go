@@ -32,7 +32,7 @@ func (s *Store) IdentityFacts(ctx context.Context, principalID string) (glovocon
 	if err != nil {
 		return glovoconsent.IdentityFacts{}, err
 	}
-	f := glovoconsent.IdentityFacts{DisplayName: p.DisplayName}
+	f := glovoconsent.IdentityFacts{PrincipalID: p.ID, DisplayName: p.DisplayName}
 	for i := range ids {
 		x := &ids[i]
 		if x.RevokedAt == nil {

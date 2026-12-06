@@ -175,6 +175,10 @@ var governedAgentTools = toolSet(
 	// Requests one deny sync window, then spends the owner's approval to open
 	// a gitops pull request; an agent needs a receipt for either call.
 	"mctl_propose_release_window",
+	// Requests the removal of one deny sync window, then spends the owner's
+	// approval to open a gitops pull request; an agent needs a receipt for
+	// either call.
+	"mctl_propose_window_removal",
 	"mctl_add_custom_domain",
 	"mctl_approve_dev_loop",
 	"mctl_bind_agent_release",
@@ -220,6 +224,9 @@ var governedAgentTools = toolSet(
 	// A manual advisory review assertion is a write, not a read verb.
 	"mctl_submit_review_assertion",
 	"mctl_start_epic_wave",
+	// Read-only aggregate, but not a read verb, so mctl-agents' policy asks
+	// for approval.
+	"mctl_stats_dashboard",
 	"mctl_sync_repos",
 	"mctl_trigger_agents_run",
 	"mctl_trigger_approve",
