@@ -144,30 +144,62 @@ func tryRollback(ctx context.Context, tx pgx.Tx) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
 	err := tx.Rollback(ctx)
+	// Only a failure other than ErrTxClosed means the rollback ran on the
+	// connection: after a commit the connection is back in the pool, perhaps
+	// in use, and must not be touched.
 	if err != nil && !errors.Is(err, pgx.ErrTxClosed) {
-		closeSocket(tx.Conn())
+		closeSocket(pgConnOf(tx))
 	}
 	return err
 }
 
-// closeSocket closes the socket of a connection whose rollback failed. pgx has
-// already closed the connection then, but since v5.11.0 it keeps the socket
-// open after Terminate until the server closes it, for up to 15 seconds
-// (jackc/pgx#2584). When the rollback failed because the server stopped
-// getting the client's bytes, the server never gets Terminate either, so its
-// backend keeps the transaction, and the row locks, until the socket closes.
-// Closing it here ends them as soon as the rollback gives up, as pgx did
+// commit commits tx. A commit that failed in a way that made pgx close the
+// connection closes its socket too, for the reason closeSocket gives: a server
+// that never got the commit keeps the transaction and its locks until then.
+//
+// The connection is taken before the commit, because once Commit returns a
+// pool connection is back in the pool, perhaps in use by another call. A
+// failure the server answered, a *pgconn.PgError or ErrTxCommitRollback,
+// leaves the connection open and usable, and ErrTxClosed sent nothing: those
+// leave it alone. Every other failure closed it in pgx; IsClosed, read only
+// then, confirms that before the socket is touched.
+func commit(ctx context.Context, tx pgx.Tx) error {
+	pc := pgConnOf(tx)
+	err := tx.Commit(ctx)
+	if err != nil && !commitKeepsConn(err) && pc != nil && pc.IsClosed() {
+		closeSocket(pc)
+	}
+	return err
+}
+
+// commitKeepsConn reports a commit failure after which pgx keeps the
+// connection open.
+func commitKeepsConn(err error) bool {
+	var pe *pgconn.PgError
+	return errors.As(err, &pe) || errors.Is(err, pgx.ErrTxCommitRollback) || errors.Is(err, pgx.ErrTxClosed)
+}
+
+func pgConnOf(tx pgx.Tx) *pgconn.PgConn {
+	if c := tx.Conn(); c != nil {
+		return c.PgConn()
+	}
+	return nil
+}
+
+// closeSocket closes the socket of a connection whose rollback or commit
+// failed. pgx has already closed the connection then, but since v5.11.0 it
+// keeps the socket open after Terminate until the server closes it, for up to
+// 15 seconds (jackc/pgx#2584). When the statement failed because the server
+// stopped getting the client's bytes, the server never gets Terminate either,
+// so its backend keeps the transaction, and the row locks, until the socket
+// closes. Closing it here ends them as soon as the call gives up, as pgx did
 // before. A TLS connection is closed underneath, without the close_notify a
 // tls.Conn would first try to write to that same socket.
-//
-// Only a failure other than ErrTxClosed means the rollback ran on the
-// connection: after a commit the connection is back in the pool, perhaps in
-// use, and must not be touched.
-func closeSocket(c *pgx.Conn) {
-	if c == nil {
+func closeSocket(pc *pgconn.PgConn) {
+	if pc == nil {
 		return
 	}
-	nc := c.PgConn().Conn()
+	nc := pc.Conn()
 	if t, ok := nc.(*tls.Conn); ok {
 		nc = t.NetConn()
 	}
@@ -187,7 +219,7 @@ func (s *Store) run(ctx context.Context, lock func(context.Context, pgx.Tx) erro
 	if err := fn(ctx, tx); err != nil {
 		return err
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commit(ctx, tx); err != nil {
 		return fmt.Errorf("collab: commit: %w", err)
 	}
 	return nil

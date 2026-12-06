@@ -190,7 +190,7 @@ func applySchema(ctx context.Context, pool *pgxpool.Pool, lock, base string, fea
 			return fmt.Errorf("collab: create %s schema: %w", f.name, err)
 		}
 	}
-	if err := tx.Commit(ctx); err != nil {
+	if err := commit(ctx, tx); err != nil {
 		return fmt.Errorf("collab: commit schema: %w", err)
 	}
 	return nil
