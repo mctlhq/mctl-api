@@ -1,0 +1,117 @@
+package proposalreview
+
+import (
+	"context"
+	"net/url"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+func testStore(t *testing.T) *Store {
+	t.Helper()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	base, err := pgx.Connect(t.Context(), dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := pgx.Identifier{"proposal_review_" + uuid.NewString()}.Sanitize()
+	if _, err = base.Exec(t.Context(), "CREATE SCHEMA "+namespace); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		_, _ = base.Exec(ctx, "DROP SCHEMA "+namespace+" CASCADE")
+		_ = base.Close(ctx)
+	})
+	parsed, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := parsed.Query()
+	q.Set("search_path", namespace)
+	parsed.RawQuery = q.Encode()
+	store, err := NewStore(t.Context(), parsed.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	return store
+}
+func TestProposalReviewStoreConcurrencyAndSupersession(t *testing.T) {
+	s := testStore(t)
+	now := time.Now().UTC()
+	job := candidate{Approval: "first", Target: "repo/proposal", Digest: "digest", IssueHash: "hash", GrantAt: now}
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			if err := s.enqueue(t.Context(), job); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	var count int
+	if err := s.pool.QueryRow(t.Context(), "SELECT count(*) FROM proposal_review_jobs").Scan(&count); err != nil || count != 1 {
+		t.Fatalf("queued %d, error %v", count, err)
+	}
+	newer := job
+	newer.Approval = "second"
+	newer.GrantAt = now.Add(time.Second)
+	if err := s.enqueue(t.Context(), newer); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.panel(t.Context(), "first", job.Target, job.Digest)
+	if err != nil || first.Current == nil || first.Current.State != "closed" {
+		t.Fatalf("old queued job was not closed: %+v %v", first, err)
+	}
+	if _, err := s.pool.Exec(t.Context(), `UPDATE proposal_review_jobs SET state='completed',outcome='PASS',
+	  findings='[{"severity":"P3","message":"note"}]',reviewed_at=now() WHERE approval_ref='second'`); err != nil {
+		t.Fatal(err)
+	}
+	third := job
+	third.Approval = "third"
+	third.GrantAt = now.Add(2 * time.Second)
+	if err := s.enqueue(t.Context(), third); err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := s.panel(t.Context(), "third", job.Target, job.Digest)
+	if err != nil || duplicate.Check.Reason != "duplicate_content" || duplicate.Current == nil || len(duplicate.Current.Findings) != 1 {
+		t.Fatalf("duplicate did not resolve to completed job: %+v %v", duplicate, err)
+	}
+	if err := s.saveCheck(t.Context(), "fourth", Check{Reason: "initiator_unknown"}); err != nil {
+		t.Fatal(err)
+	}
+	refused, err := s.panel(t.Context(), "fourth", job.Target, job.Digest)
+	if err != nil || refused.Current != nil || refused.Previous == nil || refused.Check.Reason != "initiator_unknown" {
+		t.Fatalf("old job masked current refusal: %+v %v", refused, err)
+	}
+}
+func TestProposalReviewStoreFailedJobDoesNotBlockNewGrant(t *testing.T) {
+	s := testStore(t)
+	for _, state := range []string{"failed", "expired"} {
+		job := candidate{Approval: state, Target: "repo/proposal", Digest: state, IssueHash: "hash", GrantAt: time.Now().UTC()}
+		if err := s.enqueue(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.pool.Exec(t.Context(), "UPDATE proposal_review_jobs SET state=$1 WHERE approval_ref=$1", state); err != nil {
+			t.Fatal(err)
+		}
+		job.Approval += "-new"
+		job.GrantAt = job.GrantAt.Add(time.Second)
+		if err := s.enqueue(t.Context(), job); err != nil {
+			t.Fatal(err)
+		}
+		p, err := s.panel(t.Context(), job.Approval, job.Target, job.Digest)
+		if err != nil || p.Current == nil || p.Current.State != "queued" {
+			t.Fatalf("new job blocked by %s: %+v %v", state, p, err)
+		}
+	}
+}

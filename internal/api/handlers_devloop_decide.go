@@ -38,6 +38,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/workitems"
 )
 
@@ -162,9 +163,11 @@ type decideChallenge struct {
 	nonce    string
 	verifier string
 
-	identity auth.Identity
-	amr      []string
-	csrfHash [32]byte
+	identity    auth.Identity
+	amr         []string
+	csrfHash    [32]byte
+	reviewState string
+	reviewJobID string
 }
 
 type devLoopDecider struct {
@@ -307,13 +310,25 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 <input type="hidden" name="cd" value="{{.SignIn.CD}}">
 <input type="hidden" name="xd" value="{{.SignIn.XD}}">
 <button type="submit">Sign in to ZITADEL to decide</button></form>{{end}}
+{{with .Review}}<section aria-label="Advisory proposal review">
+<h2>{{.Title}}</h2>
+<p>{{.Reason}}</p>
+<p>Advisory. It does not change Approve or Reject. Claims about repository code were not verified.</p>
+{{if .Review}}{{if not .Current}}<p>Review shown below is not current.</p>{{end}}{{template "proposal-review-result" .Review}}{{end}}
+{{with .Previous}}<h3>Previous review (not current)</h3>{{template "proposal-review-result" .}}{{end}}
+</section>{{end}}
 {{if .Decide}}<form class="actions" method="post" action="{{.Decide.Action}}">
 <input type="hidden" name="challenge" value="{{.Decide.Challenge}}">
 <input type="hidden" name="csrf" value="{{.Decide.CSRF}}">
 <button type="submit" name="decision" value="approve">Approve</button>
-<button type="submit" name="decision" value="reject" class="secondary">Reject</button></form>{{end}}`)
+<button type="submit" name="decision" value="reject" class="secondary">Reject</button></form>{{end}}`, `
+{{define "proposal-review-result"}}<p>{{.Digest}} · {{.Model}} · {{.ReviewedAt}}</p>
+{{if .Criteria}}<ul>{{range .Criteria}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
+{{if .Findings}}<ul>{{range .Findings}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
+{{end}}`)
 
 type decidePageData struct {
+	Review *decideReviewPanel
 	Expiry time.Time
 	SignIn *struct{ Action, WorkflowID, Grant, CD, XD string }
 	Decide *struct{ Action, Challenge, CSRF string }
@@ -590,10 +605,14 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		d.failed(w, http.StatusInternalServerError, "Internal error.")
 		return
 	}
+	panel := h.opts.ProposalReview.Panel(r.Context(), c.bind.ApprovalRef, got.Context.Target, c.bind.ContentDigest, c.workflowID)
 	d.mu.Lock()
 	live := d.liveLocked(c, decideStarted, d.now())
 	if live {
 		c.identity, c.amr, c.csrfHash, c.phase = id, amr, sha256.Sum256([]byte(csrf)), decideSignedIn
+		if panel != nil {
+			c.reviewState, c.reviewJobID = panel.State, panel.JobID
+		}
 		advanced = true
 	}
 	d.mu.Unlock()
@@ -609,7 +628,7 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		"Risk: " + got.Context.RiskLevel + ", side effect: " + got.Context.SideEffect,
 		"Expires: " + expiryText(got.Context.ExpiresAt, d.now()),
 		"Approving lets this DevLoop implement its proposal. Rejecting denies the approval; the DevLoop does not proceed.",
-	}, decidePageData{Expiry: got.Context.ExpiresAt,
+	}, decidePageData{Expiry: got.Context.ExpiresAt, Review: renderDecideReview(panel),
 		Decide: &struct{ Action, Challenge, CSRF string }{Action: decideConfirmPath, Challenge: c.id, CSRF: csrf}})
 }
 
@@ -732,6 +751,9 @@ func (h *Handlers) auditDecidePage(r *http.Request, user *auth.User, id auth.Ide
 		actor = user.ID
 	}
 	params := map[string]string{"approval_ref": c.bind.ApprovalRef, "provider": id.Provider, "subject": id.Subject}
+	if c.reviewState != "" {
+		params["review_mode"], params["review_state"], params["review_job_id"] = "observe", c.reviewState, c.reviewJobID
+	}
 	if len(c.amr) > 0 {
 		params["amr"] = strings.Join(c.amr, ",")
 	}
@@ -751,4 +773,37 @@ func (h *Handlers) auditDecidePage(r *http.Request, user *auth.User, id auth.Ide
 		slog.Info("devloop decide: page outcome", "workflow", c.workflowID, "approval_ref", c.bind.ApprovalRef,
 			"status", status, "reason", msg)
 	}
+}
+
+type decideReviewResult struct {
+	Digest, Model, ReviewedAt string
+	Criteria, Findings        []collabPageBlock
+}
+type decideReviewPanel struct {
+	Title, Reason    string
+	Review, Previous *decideReviewResult
+	Current          bool
+}
+
+func renderDecideReview(p *proposalreview.Panel) *decideReviewPanel {
+	if p == nil {
+		return nil
+	}
+	format := func(j *proposalreview.Job) *decideReviewResult {
+		if j == nil {
+			return nil
+		}
+		r := &decideReviewResult{Digest: j.Digest, Model: j.Model}
+		if j.ReviewedAt != nil {
+			r.ReviewedAt = j.ReviewedAt.UTC().Format(time.RFC3339)
+		}
+		for _, c := range j.Criteria {
+			r.Criteria = append(r.Criteria, collabPageBlock{Heading: c.ID + " (" + c.Status + ")", Segments: collabSegments(c.Reason)})
+		}
+		for _, f := range j.Findings {
+			r.Findings = append(r.Findings, collabPageBlock{Heading: f.Severity, Segments: collabSegments(f.Message)})
+		}
+		return r
+	}
+	return &decideReviewPanel{Title: p.Title, Reason: p.Reason, Current: p.Current, Review: format(p.Review), Previous: format(p.Previous)}
 }

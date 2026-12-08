@@ -57,8 +57,8 @@ p{margin:0 0 .75rem;overflow-wrap:anywhere}
 
 // shellPage is a page drawn in pageShell; actions is its "actions"
 // template, executed with the page's own data.
-func shellPage(name, actions string) *template.Template {
-	return template.Must(template.Must(pageShell.Clone()).New(name).Parse(`{{define "actions"}}` + actions + `{{end}}`))
+func shellPage(name, actions string, partials ...string) *template.Template {
+	return template.Must(template.Must(pageShell.Clone()).New(name).Parse(`{{define "actions"}}` + actions + `{{end}}` + strings.Join(partials, "")))
 }
 
 type shellData struct {

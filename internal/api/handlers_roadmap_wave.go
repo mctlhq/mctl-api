@@ -425,7 +425,10 @@ func (h *Handlers) ExecuteRoadmapWave(w http.ResponseWriter, r *http.Request) {
 		call(func(ctx context.Context) { result = classifyDevLoop(ctx, h.opts.TemporalClient, it.WorkflowID) })
 		if result.Outcome == "" {
 			call(func(ctx context.Context) {
-				result = startDevLoopAfterNotFound(ctx, h.opts.TemporalClient, it.IssueURL, it.WorkflowID)
+				user := auth.UserFromContext(r.Context())
+				startCtx, marker := h.proposalReviewStartContext(ctx, user)
+				result = startDevLoopAfterNotFound(startCtx, h.opts.TemporalClient, it.IssueURL, it.WorkflowID)
+				h.recordProposalReviewStart(ctx, user, marker, it.WorkflowID, result)
 			})
 		}
 		o.Outcome, o.Status, o.RunID = result.Outcome, result.Status, result.RunID

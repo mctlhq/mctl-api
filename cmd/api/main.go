@@ -61,6 +61,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/ghactions"
 	"github.com/mctlhq/mctl-api/internal/ghtoken"
 	"github.com/mctlhq/mctl-api/internal/gitops"
+	"github.com/mctlhq/mctl-api/internal/gitopshead"
 	"github.com/mctlhq/mctl-api/internal/glovo"
 	"github.com/mctlhq/mctl-api/internal/glovo/scope"
 	"github.com/mctlhq/mctl-api/internal/glovobasket"
@@ -74,6 +75,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/operations"
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 	"github.com/mctlhq/mctl-api/internal/principals"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/reviewstore"
 	"github.com/mctlhq/mctl-api/internal/roadmap"
 	"github.com/mctlhq/mctl-api/internal/securityfindings"
@@ -1563,6 +1565,35 @@ func main() {
 		slog.Info("glovo access notifications enabled", "owner_card", true, "emails", glovoNotifier.Recipient != nil)
 		go glovoNotifier.Run(rootCtx)
 	}
+	proposalReviewConfig, proposalReviewConfigErr := proposalreview.ParseConfig(
+		os.Getenv("PROPOSAL_REVIEW_MODE"), os.Getenv("PROPOSAL_REVIEW_REPOS"), os.Getenv("PROPOSAL_REVIEW_LABEL"),
+		os.Getenv("PROPOSAL_REVIEW_INITIATOR_PRINCIPALS"), os.Getenv("PROPOSAL_REVIEW_INITIATOR_GITHUB_IDS"))
+	if proposalReviewConfigErr != nil {
+		slog.Error("proposal review mode disabled", "error", proposalReviewConfigErr)
+	}
+	var proposalReviewStore *proposalreview.Store
+	if evidenceDBURL != "" && workItemsStore != nil && devLoopClient != nil {
+		reviewCtx, cancel := context.WithTimeout(rootCtx, 5*time.Second)
+		ps, err := proposalreview.NewStore(reviewCtx, evidenceDBURL)
+		cancel()
+		if err != nil {
+			slog.Warn("proposal review store unavailable")
+		} else {
+			proposalReviewStore = ps
+			defer ps.Close()
+		}
+	}
+	var proposalReviewItems proposalreview.WorkItems
+	if workItemsStore != nil {
+		proposalReviewItems = workItemsStore
+	}
+	proposalReview := proposalreview.NewService(proposalReviewConfig, proposalReviewStore, proposalReviewItems, devLoopClient,
+		&gitopshead.Resolver{Token: gitOpsTokenSource(), Repository: "mctlhq/mctl-gitops", Branch: "main"},
+		proposalreview.NewGitHub(gitOpsTokenSource()))
+	if proposalReview.Observing() && proposalReviewStore != nil {
+		go proposalReview.Run(rootCtx)
+	}
+
 	options := mctlapi.Options{
 		Signup:                         signup,
 		GlovoC2KillSwitch:              glovoC2Kill,
@@ -1624,6 +1655,7 @@ func main() {
 		CodeScanningIngester:           codeScanningIngester,
 		Decisions:                      decisionStore,
 		ReviewStore:                    reviewStore,
+		ProposalReview:                 proposalReview,
 		ReviewWorkerIngestEnabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("REVIEW_WORKER_INGEST_ENABLED")), "true"),
 		DomainStore:                    domainStore,
 		DomainVerifier:                 domainVerifier,

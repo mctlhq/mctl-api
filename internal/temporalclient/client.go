@@ -33,6 +33,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 )
 
 // ErrInvalidIssueURL marks a caller-input validation failure (malformed
@@ -193,17 +194,29 @@ func (c *Client) RestartAbandonedDevLoopWorkflow(ctx context.Context, issueURL s
 	return c.startDevLoop(ctx, issueURL, enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE)
 }
 
+type devLoopStartMarkerKey struct{}
+
+const devLoopStartMarkerMemo = "mctl_api_proposal_review_start"
+
+func WithDevLoopStartMarker(ctx context.Context, marker string) context.Context {
+	return context.WithValue(ctx, devLoopStartMarkerKey{}, marker)
+}
+
 func (c *Client) startDevLoop(ctx context.Context, issueURL string, reuse enumspb.WorkflowIdReusePolicy) (workflowID, runID string, err error) {
 	workflowID, err = WorkflowIDForIssueURL(issueURL)
 	if err != nil {
 		return "", "", err
 	}
-	run, err := c.temporal.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+	options := client.StartWorkflowOptions{
 		ID:                       workflowID,
 		TaskQueue:                TaskQueue,
 		WorkflowIDReusePolicy:    reuse,
 		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
-	}, DevLoopWorkflowType, issueRef{IssueURL: issueURL})
+	}
+	if marker, ok := ctx.Value(devLoopStartMarkerKey{}).(string); ok && marker != "" {
+		options.Memo = map[string]interface{}{devLoopStartMarkerMemo: marker}
+	}
+	run, err := c.temporal.ExecuteWorkflow(ctx, options, DevLoopWorkflowType, issueRef{IssueURL: issueURL})
 	if err != nil {
 		return "", "", fmt.Errorf("temporalclient: start workflow: %w", err)
 	}
@@ -339,9 +352,10 @@ func statusName(status enumspb.WorkflowExecutionStatus) string {
 // already-existing execution's identity instead of stamping a fresh "started"
 // message on it (issue #287).
 type DevLoopExecution struct {
-	Status    string
-	RunID     string
-	StartTime time.Time
+	StartMarker string
+	Status      string
+	RunID       string
+	StartTime   time.Time
 }
 
 // DescribeDevLoopExecution returns the status, run id and start time of the
@@ -376,10 +390,17 @@ func (c *Client) DescribeDevLoopRun(ctx context.Context, workflowID, runID strin
 		return nil, fmt.Errorf("temporalclient: describe %s run %q: %w", workflowID, runID, err)
 	}
 	info := resp.GetWorkflowExecutionInfo()
+	var marker string
+	if p := info.GetMemo().GetFields()[devLoopStartMarkerMemo]; p != nil {
+		if err := converter.GetDefaultDataConverter().FromPayload(p, &marker); err != nil {
+			marker = ""
+		}
+	}
 	return &DevLoopExecution{
-		Status:    statusName(info.GetStatus()),
-		RunID:     info.GetExecution().GetRunId(),
-		StartTime: info.GetStartTime().AsTime(),
+		StartMarker: marker,
+		Status:      statusName(info.GetStatus()),
+		RunID:       info.GetExecution().GetRunId(),
+		StartTime:   info.GetStartTime().AsTime(),
 	}, nil
 }
 

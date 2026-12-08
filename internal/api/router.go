@@ -42,6 +42,7 @@ import (
 	mctlmcp "github.com/mctlhq/mctl-api/internal/mcp"
 	"github.com/mctlhq/mctl-api/internal/openapi"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/reviewstore"
 	"github.com/mctlhq/mctl-api/internal/roadmap"
 	"github.com/mctlhq/mctl-api/internal/securityfindings"
@@ -429,7 +430,8 @@ type Options struct {
 	Decisions *decisions.Store
 	// ReviewStore is the durable review-receipt store (mctl-api#897).
 	// Optional — nil makes every /api/v1/review-* route answer 503.
-	ReviewStore *reviewstore.Store
+	ReviewStore    *reviewstore.Store
+	ProposalReview *proposalreview.Service
 	// ReviewWorkerIngestEnabled opens POST /api/v1/review-receipts to
 	// review-scoped agent run tokens (mctl-api#917). Default false: the route
 	// answers 501 and reads no body.

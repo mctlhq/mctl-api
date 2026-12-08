@@ -69,3 +69,22 @@ The agent receipt gate (mctl-api#723) guards governed MCP tool calls of agent
 principals. This principal is not an agent and never reaches `/mcp`, so the
 receipt gate does not apply to it; the route gate above is the whole decision,
 and `TestOrchestratorDevLoop_GateRefusals` pins `/mcp` as refused.
+
+## Advisory proposal review eligibility
+
+`PROPOSAL_REVIEW_MODE` defaults to `off`. Slice 1 adds an `observe` planner and
+an advisory panel on the MFA decide page. The planner pins public issue
+evidence and proposal files before staging a job in the evidence database.
+No route hands these jobs to an external reviewer in this slice.
+
+The planner uses `PROPOSAL_REVIEW_REPOS` or `PROPOSAL_REVIEW_LABEL`, together
+with `PROPOSAL_REVIEW_INITIATOR_PRINCIPALS` and
+`PROPOSAL_REVIEW_INITIATOR_GITHUB_IDS`. Populate initiator lists through
+secrets. A start that was not proven by an API-generated Temporal memo, an
+incomplete read, or an issue that cannot be read anonymously cannot stage a
+job. The issue and label history calls are anonymous. The pinned GitOps
+proposal is read from GitHub and checked against the grant's artifact hash.
+
+The panel appears only after MFA. Its verdict is advisory, and approve and
+reject proceed through the existing decision handlers. A separate rollout
+decision is required before setting `observe` in deployment configuration.
