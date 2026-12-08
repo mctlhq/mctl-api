@@ -17,6 +17,7 @@ package api
 import (
 	"context"
 	"crypto/hmac"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,7 +61,7 @@ type OAuthMeta struct {
 	JWKSURI string `json:"jwks_uri,omitempty"`
 }
 
-// oauthScope is the only OAuth scope this server issues or advertises.
+// oauthScope is the legacy scope advertised for the general API and existing clients.
 const oauthScope = "mctl"
 
 // maxOAuthFormBytes caps the request body size for OAuth form-encoded endpoints
@@ -92,6 +93,9 @@ func (h *Handlers) handleOAuthMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, ok := h.opts.OAuthServer.PublicJWKS(); ok {
 		meta.JWKSURI = base + "/.well-known/jwks.json"
+	}
+	if h.opts.OAuthServer.BridgeReadEnabled() {
+		meta.ScopesSupported = append(meta.ScopesSupported, auth.BridgeReadScope)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(meta)
@@ -216,6 +220,14 @@ func (h *Handlers) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) 
 		oauthInvalidTarget.WithLabelValues("authorize").Inc()
 		slog.Info("oauth: invalid_target", "endpoint", "authorize", "client_id", truncateEchoedValue(clientID))
 		oauthError(w, redirectURI, state, "invalid_target", "the resource is not one this server issues tokens for")
+		return
+	}
+	if err := o.CheckBridgeReadRequest(resource, clientID, q["scope"]); err != nil {
+		if errors.Is(err, auth.ErrInvalidScope) {
+			oauthError(w, redirectURI, state, "invalid_scope", "scope is not valid for this resource")
+		} else {
+			oauthError(w, redirectURI, state, "unauthorized_client", "client is not authorized for this resource")
+		}
 		return
 	}
 
@@ -489,14 +501,14 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			tokenError(w, "invalid_request", "code, code_verifier, client_id and redirect_uri are required")
 			return
 		}
-		accessToken, refreshToken, err = o.ExchangeCodeForResource(r.Context(), code, codeVerifier, clientID, redirectURI, ca, r.Form["resource"])
+		accessToken, refreshToken, err = o.ExchangeCodeForResource(r.Context(), code, codeVerifier, clientID, redirectURI, ca, r.Form["resource"], r.Form["scope"]...)
 	case "refresh_token":
 		refreshGrant := r.FormValue("refresh_token")
 		if refreshGrant == "" || clientID == "" {
 			tokenError(w, "invalid_request", "refresh_token and client_id are required")
 			return
 		}
-		accessToken, refreshToken, err = o.RefreshAccessTokenForResource(r.Context(), refreshGrant, clientID, ca, r.Form["resource"])
+		accessToken, refreshToken, err = o.RefreshAccessTokenForResource(r.Context(), refreshGrant, clientID, ca, r.Form["resource"], r.Form["scope"]...)
 	default:
 		tokenError(w, "unsupported_grant_type", "supported grant_type values are authorization_code and refresh_token")
 		return
@@ -589,6 +601,10 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 			tokenError(w, "invalid_target", "the resource is not valid for this grant")
 			return
 		}
+		if errors.Is(err, auth.ErrInvalidScope) {
+			tokenError(w, "invalid_scope", "scope is not valid for this grant")
+			return
+		}
 		tokenError(w, "invalid_grant", "invalid or expired token")
 		return
 	}
@@ -598,13 +614,22 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		ttl = time.Hour
 	}
 
+	scope := oauthScope
+	if o.BridgeReadEnabled() {
+		scope, err = scopeFromIssuedOAuthToken(accessToken)
+		if err != nil {
+			slog.Error("OAuth issuer returned an unreadable token scope", "error", err)
+			writeError(w, http.StatusInternalServerError, "could not determine issued token scope")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	resp := map[string]any{
 		"access_token": accessToken,
 		"token_type":   "Bearer",
 		"expires_in":   int(ttl.Seconds()),
-		"scope":        oauthScope,
+		"scope":        scope,
 	}
 	// The Glovo link resource has no refresh token: omit the member rather
 	// than send an empty one.
@@ -612,6 +637,34 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		resp["refresh_token"] = refreshToken
 	}
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// scopeFromIssuedOAuthToken reads a token just minted by the local issuer to
+// report the actual grant, even on a refresh which omitted resource. It is
+// not a verifier and must never be called with a bearer token from a request.
+func scopeFromIssuedOAuthToken(token string) (string, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return "", errors.New("malformed issued token")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return "", err
+	}
+	var claims struct {
+		Scope string `json:"scope"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return "", err
+	}
+	switch claims.Scope {
+	case "":
+		return oauthScope, nil
+	case auth.BridgeReadScope:
+		return claims.Scope, nil
+	default:
+		return "", errors.New("unexpected issued scope")
+	}
 }
 
 // handleOAuthRevoke accepts a token revocation request.

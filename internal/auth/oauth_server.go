@@ -1594,6 +1594,9 @@ func (s *OAuthServer) issueCodeAt(ctx context.Context, login, principalID, clien
 	}
 	// Refused before a code exists, so a non-admin is told at sign-in rather
 	// than by the token endpoint.
+	if err := s.checkBridgeReadGrant(resource, principalID, clientID, authMethod, nil); err != nil {
+		return "", err
+	}
 	if _, err := s.checkDownstreamPrincipal(resource, principalID); err != nil {
 		return "", err
 	}
@@ -1703,7 +1706,7 @@ func (s *OAuthServer) ExchangeCodeWithClientAuth(ctx context.Context, code, code
 // the code is taken, so it does not burn it; one that differs from the
 // resource the code was issued for is refused with ErrInvalidTarget and
 // mints nothing.
-func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string) (string, string, error) {
+func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, scopes ...string) (string, string, error) {
 	method, err := s.authenticateClient(ctx, clientID, ca)
 	if err != nil {
 		return "", "", err
@@ -1712,6 +1715,12 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	if len(requested) > 0 {
 		if wantResource, err = s.FlowResource(requested); err != nil {
 			return "", "", err
+		}
+		if err := s.CheckBridgeReadRequest(wantResource, clientID, scopes); err != nil {
+			return "", "", err
+		}
+		if s.bridgeReadPolicy(wantResource) != nil && method != cimd.AuthMethodPrivateKeyJWT {
+			return "", "", ErrInvalidClient
 		}
 	}
 	entry, ok, err := s.takeCode(ctx, code)
@@ -1735,6 +1744,9 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	}
 	if len(requested) > 0 && wantResource != entry.Resource {
 		return "", "", fmt.Errorf("%w: the code was issued for a different resource", ErrInvalidTarget)
+	}
+	if err := s.checkBridgeReadGrant(entry.Resource, entry.PrincipalID, clientID, method, scopes); err != nil {
+		return "", "", err
 	}
 	// The session remembers a private_key_jwt client's method, so it can
 	// only be refreshed with it, whatever the document says later.
@@ -1854,6 +1866,12 @@ func (s *OAuthServer) issueJWTAt(login, principalID string, groups []string, aud
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(ttl).Unix(),
 	}
+	if p := s.bridgeReadPolicy(aud); p != nil {
+		if principalID != p.OwnerPrincipal || clientID != p.ClientID {
+			return "", ErrDownstreamPrincipal
+		}
+		payload.Scope = BridgeReadScope
+	}
 	if s.isGlovoFlow(aud) {
 		payload.TeamGrant, payload.SelectedTenant = teamGrantID, selectedTenant
 		if personal {
@@ -1961,7 +1979,7 @@ func (s *OAuthServer) RefreshAccessTokenWithClientAuth(ctx context.Context, refr
 // session's client authentication is checked first, so a private_key_jwt
 // token presented without its assertion is treated as a downgrade whatever
 // resource the request names.
-func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string) (string, string, error) {
+func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, scopes ...string) (string, string, error) {
 	method, err := s.authenticateClient(ctx, clientID, ca)
 	if err != nil {
 		return "", "", err
@@ -2017,6 +2035,10 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 				return err
 			}
 			if _, err := s.checkDownstreamPrincipal(a, sess.PrincipalID); err != nil {
+				refused = err
+				return err
+			}
+			if err := s.checkBridgeReadGrant(a, sess.PrincipalID, clientID, method, scopes); err != nil {
 				refused = err
 				return err
 			}
@@ -2115,6 +2137,9 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		if _, err := s.checkDownstreamPrincipal(aud, peeked.PrincipalID); err != nil {
 			return "", "", err
 		}
+		if err := s.checkBridgeReadGrant(aud, peeked.PrincipalID, clientID, method, scopes); err != nil {
+			return "", "", err
+		}
 	}
 	entry, ok := s.refreshTokens.loadAndDelete(refreshToken)
 	if !ok {
@@ -2151,6 +2176,9 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	}
 	aud, err := s.sessionAudience(entry.Resource)
 	if err != nil {
+		return "", "", err
+	}
+	if err := s.checkBridgeReadGrant(aud, entry.PrincipalID, clientID, method, scopes); err != nil {
 		return "", "", err
 	}
 	accessToken, err := s.issueJWTFor(entry.Login, entry.PrincipalID, groups, aud, clientID)
@@ -2370,6 +2398,7 @@ type jwtPayload struct {
 	Issuer   string   `json:"iss"`
 	Subject  string   `json:"sub"`
 	Audience audience `json:"aud,omitempty"`
+	Scope    string   `json:"scope,omitempty"`
 	// PID is the canonical principal the token was minted for
 	// (mctl-api#377). Subject is the GitHub login, or the principal id
 	// itself for a principal with no GitHub login.

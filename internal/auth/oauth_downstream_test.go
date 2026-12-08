@@ -23,6 +23,9 @@ import (
 	"testing"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/mctlhq/mctl-api/internal/auth/cimd"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
 )
 
@@ -170,6 +173,69 @@ func TestResolveDownstreamResource(t *testing.T) {
 	o.DownstreamResources = nil
 	if _, err := o.ResolveResource([]string{testTGRes}); !errors.Is(err, ErrInvalidTarget) {
 		t.Fatalf("removed entry still resolves: %v", err)
+	}
+}
+
+func TestBridgeReadResourceValidation(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const client = "https://chatgpt.com/oauth/client.json"
+	entry := DownstreamResource{
+		Resource:   "https://bridge.fixture.invalid/mcp",
+		BridgeRead: &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client},
+	}
+	o.DownstreamResources = append(o.DownstreamResources, entry)
+	if err := o.ValidateDownstreamResources(); err == nil {
+		t.Fatal("Bridge policy without CIMD accepted")
+	}
+	o.CIMD = cimd.NewResolver(cimd.Options{AllowedHosts: []string{"chatgpt.com"}})
+	o.CIMDAdvertise = true
+	if err := o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	entry.Resource = ConnectResource
+	o.DownstreamResources[len(o.DownstreamResources)-1] = entry
+	if err := o.ValidateDownstreamResources(); err == nil {
+		t.Fatal("Bridge policy accepted on the existing Connect audience")
+	}
+}
+
+func TestBridgeReadSignedScopeOnlyForConfiguredOwnerAndClient(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const client = "https://chatgpt.com/oauth/client.json"
+	const resource = "https://bridge.fixture.invalid/mcp"
+	o.CIMD = cimd.NewResolver(cimd.Options{AllowedHosts: []string{"chatgpt.com"}})
+	o.CIMDAdvertise = true
+	o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{
+		Resource:   resource,
+		BridgeRead: &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client},
+	})
+	for _, bad := range [][2]string{{testAdminPID, client}, {testUserPID, client + "/other"}} {
+		if _, err := o.issueJWTFor("alice", bad[0], nil, resource, bad[1]); !errors.Is(err, ErrDownstreamPrincipal) {
+			t.Fatalf("expected exact Bridge owner and client: %v", err)
+		}
+	}
+	token, err := o.issueJWTFor("alice", testUserPID, nil, resource, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.EdDSA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := jws.Verify(o.keys.active.public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims jwtPayload
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if len(claims.Audience) != 1 || claims.Audience[0] != resource || claims.Scope != BridgeReadScope ||
+		claims.Subject != testUserPID || claims.ClientID != client {
+		t.Fatal("missing exact signed Bridge bindings")
+	}
+	if _, err := o.ValidateJWT(token); err == nil {
+		t.Fatal("general API accepted a Bridge JWT")
 	}
 }
 

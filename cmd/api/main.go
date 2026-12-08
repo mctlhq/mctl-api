@@ -236,13 +236,6 @@ func main() {
 			stopSignals()
 			os.Exit(1)
 		}
-		// Downstream MCP servers that trust this server's tokens
-		// (mctl-api#1062). Empty: none, exactly as before.
-		if err := configureDownstreamResources(oauthServer, os.Getenv("OAUTH_MCP_RESOURCES"), cfg.adminPrincipals()); err != nil {
-			slog.Error("invalid configuration", "error", err)
-			stopSignals()
-			os.Exit(1)
-		}
 		// Unset/0 = strict mode off: a stale checkout is used and alerted on
 		// via the gauge above, not failed (mctl-api#411, README.md
 		// "Authorization group freshness"). GroupsDegradedGrace is
@@ -273,6 +266,13 @@ func main() {
 		// validate has already refused bad CIMD settings; this exit is only
 		// a backstop.
 		if err := cfg.configureCIMD(oauthServer); err != nil {
+			slog.Error("invalid configuration", "error", err)
+			stopSignals()
+			os.Exit(1)
+		}
+		// Opt-in downstream Bridge resources are validated after both client
+		// registries are configured, so static clients cannot masquerade as CIMD.
+		if err := configureDownstreamResources(oauthServer, os.Getenv("OAUTH_MCP_RESOURCES"), cfg.adminPrincipals()); err != nil {
 			slog.Error("invalid configuration", "error", err)
 			stopSignals()
 			os.Exit(1)

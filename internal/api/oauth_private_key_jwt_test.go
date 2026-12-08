@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -23,6 +24,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
@@ -218,6 +220,139 @@ func TestPrivateKeyJWTCodeAndRefresh(t *testing.T) {
 	}, e.assertion(t, "https://api.mctl.ai/oauth/token")))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBridgeReadScopedGrant(t *testing.T) {
+	for _, mode := range []string{"memory", "store"} {
+		t.Run(mode, func(t *testing.T) {
+			const resource = "https://bridge.fixture.invalid/mcp"
+			ctx := context.Background()
+			env := newPKJWTEnv(t)
+			if mode == "store" {
+				env.o.RefreshStore = newPKJWTRefreshStore()
+			}
+			public, private, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			der, err := x509.MarshalPKCS8PrivateKey(private)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+			keys, err := json.Marshal(map[string]any{
+				"active": "fixture", "keys": []map[string]string{
+					{"kid": "fixture", "alg": auth.JWTAlgEdDSA, "private_key_pem": string(pemKey)},
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := env.o.ConfigureSigning(auth.JWTSigningConfig{Alg: auth.JWTAlgEdDSA, KeysJSON: string(keys)}); err != nil {
+				t.Fatal(err)
+			}
+			env.o.CIMDAdvertise = true
+			env.o.DownstreamResources = []auth.DownstreamResource{{
+				Resource:   resource,
+				BridgeRead: &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID},
+			}}
+			if err := env.o.ValidateDownstreamResources(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := env.o.FlowResource([]string{resource + "/"}); err == nil {
+				t.Fatal("Bridge accepted a resource alias")
+			}
+			verifier := sha256.Sum256([]byte(pkjwtVerifier))
+			issue := func(principal, client, method string) (string, error) {
+				return env.o.IssueCodeWithAuthMethod(ctx, "alice", principal, client, cbURL,
+					base64.RawURLEncoding.EncodeToString(verifier[:]), nil, method, resource)
+			}
+			for _, bad := range [][3]string{
+				{"prn_01JZZZZZZZZZZZZZZZZZZZZZZZ", cimdID, cimd.AuthMethodPrivateKeyJWT},
+				{testPRN, cimdID + "-other", cimd.AuthMethodPrivateKeyJWT},
+				{testPRN, cimdID, cimd.AuthMethodNone},
+			} {
+				if _, err := issue(bad[0], bad[1], bad[2]); err == nil {
+					t.Fatal("unauthorized Bridge code was issued")
+				}
+			}
+
+			code, err := issue(testPRN, cimdID, cimd.AuthMethodPrivateKeyJWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := codeGrant(code)
+			grant.Set("resource", resource)
+			grant.Set("scope", "mctl")
+			rec, body := tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || body["error"] != "invalid_scope" {
+				t.Fatalf("wrong exchange scope: %d %s", rec.Code, rec.Body.String())
+			}
+			grant.Set("scope", auth.BridgeReadScope)
+			rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+			check := func(rec *httptest.ResponseRecorder, body map[string]any) {
+				t.Helper()
+				if rec.Code != http.StatusOK || body["scope"] != auth.BridgeReadScope {
+					t.Fatalf("expected Bridge token response, got %d %s", rec.Code, rec.Body.String())
+				}
+				token := body["access_token"].(string)
+				jws, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.EdDSA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := jws.Verify(public)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var claims map[string]any
+				if err := json.Unmarshal(payload, &claims); err != nil {
+					t.Fatal(err)
+				}
+				if claims["aud"] != resource || claims["sub"] != testPRN ||
+					claims["client_id"] != cimdID || claims["scope"] != auth.BridgeReadScope {
+					t.Fatal("missing exact signed Bridge bindings")
+				}
+				if _, err := env.o.ValidateJWT(token); err == nil {
+					t.Fatal("general API accepted a Bridge token")
+				}
+			}
+			check(rec, body)
+			refresh := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {body["refresh_token"].(string)}, "client_id": {cimdID}}
+			refresh.Set("scope", "mctl")
+			rec, rejected := tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_scope" {
+				t.Fatalf("refresh requested wider scope: %d %s", rec.Code, rec.Body.String())
+			}
+			refresh.Del("scope")
+			refresh.Set("resource", "https://api.mctl.ai/mcp")
+			rec, rejected = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_target" {
+				t.Fatalf("refresh requested a different resource: %d %s", rec.Code, rec.Body.String())
+			}
+			refresh.Del("resource")
+			rec, body = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			check(rec, body)
+			refresh.Set("refresh_token", body["refresh_token"].(string))
+			general, generalBody := tokenRequest(env.h, withAssertion(codeGrant(env.code(t)), env.assertion(t, "https://api.mctl.ai")))
+			if general.Code != http.StatusOK || generalBody["scope"] != oauthScope {
+				t.Fatalf("general API behavior changed: %d %s", general.Code, general.Body.String())
+			}
+			if _, err := env.o.ValidateJWT(generalBody["access_token"].(string)); err != nil {
+				t.Fatalf("general API token refused: %v", err)
+			}
+			wrongScope := codeGrant(env.code(t))
+			wrongScope.Set("scope", auth.BridgeReadScope)
+			general, generalBody = tokenRequest(env.h, withAssertion(wrongScope, env.assertion(t, "https://api.mctl.ai")))
+			if general.Code != http.StatusBadRequest || generalBody["error"] != "invalid_scope" {
+				t.Fatalf("general API accepted bridge:read: %d %s", general.Code, general.Body.String())
+			}
+			env.o.DownstreamResources = nil
+			rec, rejected = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_target" {
+				t.Fatalf("refresh after resource removal: %d %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 

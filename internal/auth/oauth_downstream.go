@@ -20,7 +20,17 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/mctlhq/mctl-api/internal/auth/cimd"
 )
+
+const BridgeReadScope = "bridge:read"
+
+// BridgeReadPolicy restricts one downstream resource to a single owner and CIMD client.
+type BridgeReadPolicy struct {
+	OwnerPrincipal string `json:"owner_principal"`
+	ClientID       string `json:"client_id"`
+}
 
 // DownstreamResource is one MCP server that trusts this authorization
 // server (mctlhq/mctl-api#1062, line I of mctlhq/.github#236): clients ask
@@ -34,8 +44,12 @@ type DownstreamResource struct {
 	// (ADMIN_PRINCIPALS), checked at code issue and on every token, so a
 	// principal removed from the admins stops getting tokens at its next
 	// refresh.
-	AdminOnly bool `json:"admin_only,omitempty"`
+	AdminOnly  bool              `json:"admin_only,omitempty"`
+	BridgeRead *BridgeReadPolicy `json:"bridge_read,omitempty"`
 }
+
+// ErrInvalidScope is returned when a Bridge grant requests a different scope.
+var ErrInvalidScope = errors.New("invalid_scope")
 
 // ErrDownstreamPrincipal: a token for a downstream resource was requested
 // for a caller it may not be minted for (no principal, or not an admin for
@@ -54,7 +68,7 @@ func ParseDownstreamResources(raw string) ([]DownstreamResource, error) {
 	dec.DisallowUnknownFields()
 	var out []DownstreamResource
 	if err := dec.Decode(&out); err != nil {
-		return nil, fmt.Errorf("OAUTH_MCP_RESOURCES must be a JSON array of {resource, admin_only}: %w", err)
+		return nil, fmt.Errorf("OAUTH_MCP_RESOURCES must be a JSON array of downstream resources: %w", err)
 	}
 	if dec.More() {
 		return nil, errors.New("OAUTH_MCP_RESOURCES has trailing data after the JSON array")
@@ -80,6 +94,7 @@ func (s *OAuthServer) ValidateDownstreamResources() error {
 		return errors.New("OAUTH_MCP_RESOURCES needs asymmetric signing (OAUTH_JWT_SIGNING_ALG EdDSA or ES256): downstreams verify through the JWKS")
 	}
 	seen := map[string]bool{}
+	bridgeReadFound := false
 	for _, d := range s.DownstreamResources {
 		r := d.Resource
 		u, err := url.Parse(r)
@@ -103,6 +118,73 @@ func (s *OAuthServer) ValidateDownstreamResources() error {
 		if d.AdminOnly && s.IsAdminPrincipal == nil {
 			return fmt.Errorf("OAUTH_MCP_RESOURCES entry %q is admin_only but no admin principals are configured", r)
 		}
+		if d.BridgeRead != nil {
+			p := d.BridgeRead
+			if bridgeReadFound || d.AdminOnly || n == normalizeIssuer(ConnectResource) ||
+				u.RawQuery != "" || u.ForceQuery || u.User != nil ||
+				!ValidPrincipalID(p.OwnerPrincipal) || boundedClientID(p.ClientID) == "" ||
+				!s.CIMDAdvertised() || !s.IsCIMDClient(p.ClientID) {
+				return fmt.Errorf("OAUTH_MCP_RESOURCES entry %q has an invalid bridge_read policy", r)
+			}
+			bridgeReadFound = true
+		}
+	}
+	return nil
+}
+
+func (s *OAuthServer) bridgeReadPolicy(resource string) *BridgeReadPolicy {
+	d, _ := s.downstreamResource(normalizeIssuer(resource))
+	return d.BridgeRead
+}
+
+// BridgeReadEnabled reports whether OAuth discovery should advertise bridge:read.
+func (s *OAuthServer) BridgeReadEnabled() bool {
+	for _, resource := range s.DownstreamResources {
+		if resource.BridgeRead != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckBridgeReadRequest checks the optional resource-specific scope and exact client.
+// Other resources keep the legacy handling of requested scopes.
+func (s *OAuthServer) CheckBridgeReadRequest(resource, clientID string, scopes []string) error {
+	p := s.bridgeReadPolicy(resource)
+	if p == nil {
+		if s.BridgeReadEnabled() {
+			for _, value := range scopes {
+				for _, name := range strings.Fields(value) {
+					if name == BridgeReadScope {
+						return ErrInvalidScope
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if clientID != p.ClientID || !s.IsCIMDClient(clientID) {
+		return ErrInvalidClient
+	}
+	if len(scopes) > 0 && (len(scopes) != 1 || scopes[0] != BridgeReadScope) {
+		return ErrInvalidScope
+	}
+	return nil
+}
+
+func (s *OAuthServer) checkBridgeReadGrant(resource, principalID, clientID, method string, scopes []string) error {
+	if err := s.CheckBridgeReadRequest(resource, clientID, scopes); err != nil {
+		return err
+	}
+	p := s.bridgeReadPolicy(resource)
+	if p == nil {
+		return nil
+	}
+	if method != cimd.AuthMethodPrivateKeyJWT {
+		return ErrInvalidClient
+	}
+	if principalID != p.OwnerPrincipal {
+		return ErrDownstreamPrincipal
 	}
 	return nil
 }
