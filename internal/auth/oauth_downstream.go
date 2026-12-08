@@ -148,18 +148,15 @@ func (s *OAuthServer) BridgeReadEnabled() bool {
 }
 
 // CheckBridgeReadRequest checks the optional resource-specific scope and exact client.
-// Other resources keep the legacy handling of requested scopes.
+// Other resources keep the legacy handling of requested scopes, which ignores
+// them, with one exception: a request for nothing but bridge:read is refused.
+// bridge:read next to other names is ignored too, since a client may ask for
+// every scope in scopes_supported.
 func (s *OAuthServer) CheckBridgeReadRequest(resource, clientID string, scopes []string) error {
 	p := s.bridgeReadPolicy(resource)
 	if p == nil {
-		if s.BridgeReadEnabled() {
-			for _, value := range scopes {
-				for _, name := range strings.Fields(value) {
-					if name == BridgeReadScope {
-						return ErrInvalidScope
-					}
-				}
-			}
+		if s.BridgeReadEnabled() && onlyBridgeRead(scopes) {
+			return ErrInvalidScope
 		}
 		return nil
 	}
@@ -170,6 +167,17 @@ func (s *OAuthServer) CheckBridgeReadRequest(resource, clientID string, scopes [
 		return ErrInvalidScope
 	}
 	return nil
+}
+
+// onlyBridgeRead reports whether scopes name bridge:read and nothing else.
+func onlyBridgeRead(scopes []string) bool {
+	names := strings.Fields(strings.Join(scopes, " "))
+	for _, name := range names {
+		if name != BridgeReadScope {
+			return false
+		}
+	}
+	return len(names) > 0
 }
 
 func (s *OAuthServer) checkBridgeReadGrant(resource, principalID, clientID, method string, scopes []string) error {

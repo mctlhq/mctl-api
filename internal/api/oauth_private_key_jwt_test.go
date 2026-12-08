@@ -331,9 +331,32 @@ func TestBridgeReadScopedGrant(t *testing.T) {
 				t.Fatalf("refresh requested a different resource: %d %s", rec.Code, rec.Body.String())
 			}
 			refresh.Del("resource")
+			// Another client holding the token is refused and does not spend it.
+			stolen := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh.Get("refresh_token")}, "client_id": {"other-public-client"}}
+			if mode == "memory" { // the fake store does not compare clients; PostgresStore does
+				rec, rejected = tokenRequest(env.h, stolen)
+				if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_grant" {
+					t.Fatalf("refresh by another client: %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			// So is a session whose owner binding changed, until it changes back.
+			env.o.DownstreamResources[0].BridgeRead.OwnerPrincipal = "prn_01JZZZZZZZZZZZZZZZZZZZZZZZ"
+			rec, rejected = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_grant" {
+				t.Fatalf("refresh after owner change: %d %s", rec.Code, rec.Body.String())
+			}
+			env.o.DownstreamResources[0].BridgeRead.OwnerPrincipal = testPRN
 			rec, body = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
 			check(rec, body)
 			refresh.Set("refresh_token", body["refresh_token"].(string))
+			// A general client that asks for every advertised scope keeps the
+			// legacy answer: the extra name is ignored, not granted.
+			union := codeGrant(env.code(t))
+			union.Set("scope", oauthScope+" "+auth.BridgeReadScope)
+			rec, body = tokenRequest(env.h, withAssertion(union, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusOK || body["scope"] != oauthScope {
+				t.Fatalf("general API union scope: %d %s", rec.Code, rec.Body.String())
+			}
 			general, generalBody := tokenRequest(env.h, withAssertion(codeGrant(env.code(t)), env.assertion(t, "https://api.mctl.ai")))
 			if general.Code != http.StatusOK || generalBody["scope"] != oauthScope {
 				t.Fatalf("general API behavior changed: %d %s", general.Code, general.Body.String())

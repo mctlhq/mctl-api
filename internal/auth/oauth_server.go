@@ -1593,11 +1593,12 @@ func (s *OAuthServer) issueCodeAt(ctx context.Context, login, principalID, clien
 		return "", fmt.Errorf("malformed principal id %q", principalID)
 	}
 	// Refused before a code exists, so a non-admin is told at sign-in rather
-	// than by the token endpoint.
-	if err := s.checkBridgeReadGrant(resource, principalID, clientID, authMethod, nil); err != nil {
+	// than by the token endpoint. The same holds for a Bridge resource's
+	// owner, client and client authentication.
+	if _, err := s.checkDownstreamPrincipal(resource, principalID); err != nil {
 		return "", err
 	}
-	if _, err := s.checkDownstreamPrincipal(resource, principalID); err != nil {
+	if err := s.checkBridgeReadGrant(resource, principalID, clientID, authMethod, nil); err != nil {
 		return "", err
 	}
 	b := make([]byte, 24)
@@ -2121,6 +2122,12 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 
 	s.refreshTokens.rotation.RLock()
 	defer s.refreshTokens.rotation.RUnlock()
+	// Another client's attempt must not end a Bridge session: refused before
+	// the delete, as the persistent store does for every session.
+	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID != clientID &&
+		s.bridgeReadPolicy(peeked.Resource) != nil {
+		return "", "", errors.New("client_id mismatch")
+	}
 	// A refusal on the resource must not delete the token; a downgrade
 	// falls through and spends it below.
 	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID == clientID &&
