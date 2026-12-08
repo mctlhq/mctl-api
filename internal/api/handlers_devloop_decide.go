@@ -43,8 +43,10 @@ import (
 
 // DevLoop decide page (mctl-api#964). A DevLoop notification carries a link
 // to /devloop/decide/{workflow_id} with the binding the person is shown
-// (approval_ref, context_digest, content_digest). The link carries no
-// secret and grants nothing: the page asks the person to sign in to ZITADEL
+// (approval_ref, context_digest, content_digest). A surface that shows the
+// proposal itself, and knows no grant, links with the content digest alone
+// (xd): the page then takes the newest grant, only if it approves exactly
+// that content. The link carries no secret and grants nothing: the page asks the person to sign in to ZITADEL
 // in this browser, fresh (prompt=login, max_age=0), and only a human admin
 // so proven may approve or reject. The approve and the reject go through
 // the same handlers as the API routes, as that person, so every gate of
@@ -277,9 +279,13 @@ func setDecideCookie(w http.ResponseWriter, value string, maxAge int) {
 }
 
 // decideBindingFrom reads and checks the workflow id and the binding a
-// link or a form names. False when any of them is absent or malformed.
+// link or a form names: all of grant, cd and xd, or xd alone. False
+// otherwise, and when any value is malformed.
 func decideBindingFrom(workflowID string, v url.Values) (decisionBinding, bool) {
 	b := decisionBinding{ApprovalRef: v.Get("grant"), ContextDigest: v.Get("cd"), ContentDigest: v.Get("xd")}
+	if b.ApprovalRef == "" && b.ContextDigest == "" {
+		return b, decideWorkflowRe.MatchString(workflowID) && decideDigestRe.MatchString(b.ContentDigest)
+	}
 	return b, decideWorkflowRe.MatchString(workflowID) && len(b.missingFields()) == 0 &&
 		decideGrantRe.MatchString(b.ApprovalRef) &&
 		decideDigestRe.MatchString(b.ContextDigest) && decideDigestRe.MatchString(b.ContentDigest)
@@ -360,9 +366,13 @@ func (h *Handlers) handleDevLoopDecidePage(w http.ResponseWriter, r *http.Reques
 		d.failed(w, http.StatusBadRequest, "This decide link is incomplete or malformed.")
 		return
 	}
+	named := "Approval: " + b.ApprovalRef
+	if b.ApprovalRef == "" {
+		named = "Content: " + b.ContentDigest
+	}
 	d.renderPage(w, http.StatusOK, "Decide a DevLoop proposal", []string{
 		"DevLoop: " + workflowID,
-		"Approval: " + b.ApprovalRef,
+		named,
 		"Sign in to ZITADEL as yourself to see the proposal's decision context and approve or reject it. Only a platform admin can decide.",
 		"On the ZITADEL page, enter your ZITADEL login name, not your e-mail address or your GitHub login.",
 	}, decidePageData{SignIn: &struct{ Action, WorkflowID, Grant, CD, XD string }{
@@ -576,9 +586,19 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		d.failed(w, http.StatusBadGateway, "The DevLoop's approval could not be read.")
 		return
 	}
-	if got.Approval.ID != c.bind.ApprovalRef || got.Context.Digest != c.bind.ContextDigest || got.Context.ArtifactHash != c.bind.ContentDigest {
+	// A content-only link takes the newest grant's own reference and context,
+	// and from here on is bound exactly like a notification's link.
+	bind := c.bind
+	if bind.ApprovalRef == "" {
+		bind.ApprovalRef, bind.ContextDigest = got.Approval.ID, got.Context.Digest
+	}
+	if got.Approval.ID != bind.ApprovalRef || got.Context.Digest != bind.ContextDigest || got.Context.ArtifactHash != bind.ContentDigest {
 		h.auditDecidePage(r, user, id, c, "denied", "binding no longer matches the newest grant")
-		d.failed(w, http.StatusConflict, "This proposal changed since the notification was sent: open the newest notification for this DevLoop.")
+		d.failed(w, http.StatusConflict, "This proposal changed since the link was made: reload the proposal, or open the newest notification for this DevLoop.")
+		return
+	}
+	if len(bind.missingFields()) != 0 {
+		d.failed(w, http.StatusConflict, "This DevLoop's approval has no complete decision context; nothing can be decided here.")
 		return
 	}
 	if got.Approval.State != workitems.ApprovalPending {
@@ -593,6 +613,7 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 	d.mu.Lock()
 	live := d.liveLocked(c, decideStarted, d.now())
 	if live {
+		c.bind = bind
 		c.identity, c.amr, c.csrfHash, c.phase = id, amr, sha256.Sum256([]byte(csrf)), decideSignedIn
 		advanced = true
 	}
