@@ -314,6 +314,7 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 <button type="submit" name="decision" value="reject" class="secondary">Reject</button></form>{{end}}`)
 
 type decidePageData struct {
+	Expiry time.Time
 	SignIn *struct{ Action, WorkflowID, Grant, CD, XD string }
 	Decide *struct{ Action, Challenge, CSRF string }
 }
@@ -328,7 +329,7 @@ func (d *devLoopDecider) renderPage(w http.ResponseWriter, status int, title str
 		}
 	}
 	renderShellPage(w, status, "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'",
-		decidePage, shellData{Title: title, Lines: lines, Page: p})
+		decidePage, shellData{Title: title, Lines: lines, Expiry: p.Expiry, Page: p})
 }
 
 func (d *devLoopDecider) failed(w http.ResponseWriter, status int, msg string) {
@@ -606,9 +607,10 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		"Approval: " + got.Approval.ID + " (" + got.Approval.State + ")",
 		"Target: " + got.Context.Target,
 		"Risk: " + got.Context.RiskLevel + ", side effect: " + got.Context.SideEffect,
-		"Expires: " + got.Context.ExpiresAt.UTC().Format(time.RFC3339),
+		"Expires: " + expiryText(got.Context.ExpiresAt, d.now()),
 		"Approving lets this DevLoop implement its proposal. Rejecting denies the approval; the DevLoop does not proceed.",
-	}, decidePageData{Decide: &struct{ Action, Challenge, CSRF string }{Action: decideConfirmPath, Challenge: c.id, CSRF: csrf}})
+	}, decidePageData{Expiry: got.Context.ExpiresAt,
+		Decide: &struct{ Action, Challenge, CSRF string }{Action: decideConfirmPath, Challenge: c.id, CSRF: csrf}})
 }
 
 // handleDevLoopDecideConfirm: POST /devloop/decide/confirm.
