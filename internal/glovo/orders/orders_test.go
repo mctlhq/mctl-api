@@ -17,6 +17,7 @@ package orders
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
@@ -253,37 +254,83 @@ func TestCreateIdempotency(t *testing.T) {
 	wantCode(t, err, glovo.CodeInvalidRequest)
 }
 
-func TestConcurrentCreateOneRow(t *testing.T) {
-	e := newEnv(t)
-	in := e.input(scA, "same-key", 500)
+// createAtOnce runs one Create per input, all released together.
+func (e *env) createAtOnce(ins []CreateInput) ([]*Order, []bool, []error) {
+	orders := make([]*Order, len(ins))
+	replays := make([]bool, len(ins))
+	errs := make([]error, len(ins))
+	start := make(chan struct{})
 	var wg sync.WaitGroup
-	results := make([]string, 20)
-	errs := make([]error, 20)
-	for i := range results {
+	for i := range ins {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			c := in
-			c.OrderRef = NewOrderRef()
-			o, _, err := e.create(c)
-			errs[i] = err
-			if o != nil {
-				results[i] = o.OrderRef
-			}
+			<-start
+			orders[i], replays[i], errs[i] = e.create(ins[i])
 		}(i)
 	}
+	close(start)
 	wg.Wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Fatalf("create %d: %v", i, err)
+	return orders, replays, errs
+}
+
+// The losers of a same-key race also collide on orders_execution, so each must
+// still be answered with the stored order. The window is narrow: many rounds.
+func TestConcurrentCreateOneRow(t *testing.T) {
+	const rounds, callers = 50, 20
+	e := newEnv(t)
+	for round := range rounds {
+		in := e.input(scA, fmt.Sprintf("same-key-%d", round), 500)
+		ins := make([]CreateInput, callers)
+		for i := range ins {
+			ins[i] = in
+			ins[i].OrderRef = NewOrderRef()
 		}
-		if results[i] != results[0] {
-			t.Fatalf("two order refs: %s %s", results[i], results[0])
+		orders, replays, errs := e.createAtOnce(ins)
+		fresh := 0
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d, create %d: %v", round, i, err)
+			}
+			if orders[i].OrderRef != orders[0].OrderRef {
+				t.Fatalf("round %d: two order refs: %s %s", round, orders[i].OrderRef, orders[0].OrderRef)
+			}
+			if !replays[i] {
+				fresh++
+			}
+		}
+		if fresh != 1 {
+			t.Fatalf("round %d: %d callers were told they created the order", round, fresh)
 		}
 	}
 	var n int
-	if err := e.admin.QueryRow(context.Background(), `SELECT count(*) FROM glovo.orders`).Scan(&n); err != nil || n != 1 {
-		t.Fatalf("%d orders (%v)", n, err)
+	if err := e.admin.QueryRow(context.Background(), `SELECT count(*) FROM glovo.orders`).Scan(&n); err != nil || n != rounds {
+		t.Fatalf("%d orders, want %d (%v)", n, rounds, err)
+	}
+}
+
+// One execution binds one order: with different keys, one caller wins and the
+// rest are refused.
+func TestConcurrentCreateOneExecution(t *testing.T) {
+	e := newEnv(t)
+	first := e.input(scA, "key-0", 500)
+	ins := make([]CreateInput, 20)
+	for i := range ins {
+		ins[i] = first
+		ins[i].OrderRef = NewOrderRef()
+		ins[i].IdempotencyKey = fmt.Sprintf("key-%d", i)
+	}
+	_, _, errs := e.createAtOnce(ins)
+	won := 0
+	for _, err := range errs {
+		if err == nil {
+			won++
+			continue
+		}
+		wantCode(t, err, glovo.CodeInvalidTransition)
+	}
+	if won != 1 {
+		t.Fatalf("%d orders on one execution", won)
 	}
 }
 
@@ -314,6 +361,13 @@ func TestCreateRefusals(t *testing.T) {
 			t.Errorf("%s: got %v, want %s", name, err, c.want)
 		}
 	}
+
+	// an order_ref that is already taken is a malformed request
+	taken := e.mustCreate(scA, "ref-1", 500)
+	dup := e.input(scA, "ref-2", 500)
+	dup.OrderRef = taken.OrderRef
+	_, _, err = e.create(dup)
+	wantCode(t, err, glovo.CodeInvalidRequest)
 
 	// the same execution cannot bind a second order
 	a := e.input(scA, "x1", 500)

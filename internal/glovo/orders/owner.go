@@ -135,14 +135,20 @@ func (s *Store) Create(ctx context.Context, tx pgx.Tx, in CreateInput) (*Order, 
  (order_id, order_ref, tenant, owner_principal_id, connection_id, install_id, install_revision,
   execution_id, idempotency_key, request_hash, created_at, updated_at)
  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)
- ON CONFLICT (tenant, owner_principal_id, idempotency_key) DO NOTHING`,
+ ON CONFLICT DO NOTHING`,
 		orderID, in.OrderRef, in.Scope.Tenant, in.Scope.PrincipalID, in.ConnectionID, in.InstallID, in.ExpectedInstallRevision,
 		in.ExecutionID, in.IdempotencyKey, in.RequestHash, now)
 	if err != nil {
 		return nil, false, mapErr(err)
 	}
+	// No conflict target on purpose. A concurrent create with the same key also
+	// collides on orders_execution, and Postgres raises 23505 for a unique index
+	// that is not an arbiter even when the arbiter conflicts too.
 	if tag.RowsAffected() == 0 {
 		o, err := s.LookupByIdempotencyKey(ctx, tx, in.Scope, in.IdempotencyKey)
+		if errors.Is(err, glovo.ErrNotFound) {
+			return nil, false, refuseConflict(ctx, tx, in.OrderRef)
+		}
 		if err != nil {
 			return nil, false, err
 		}
@@ -163,6 +169,20 @@ func (s *Store) Create(ctx context.Context, tx pgx.Tx, in CreateInput) (*Order, 
 		return nil, false, err
 	}
 	return o, false, nil
+}
+
+// refuseConflict names the refusal of an insert that conflicted on something
+// other than the idempotency key: a taken order_ref is a malformed request,
+// anything else is an execution already bound to another order.
+func refuseConflict(ctx context.Context, q dbq.Querier, orderRef string) error {
+	var taken bool
+	if err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM glovo.orders WHERE order_ref = $1)`, orderRef).Scan(&taken); err != nil {
+		return mapErr(err)
+	}
+	if taken {
+		return glovo.Refuse(glovo.CodeInvalidRequest)
+	}
+	return glovo.Refuse(glovo.CodeInvalidTransition)
 }
 
 // LookupByIdempotencyKey is one read-only statement on (tenant, owner, key);
