@@ -287,6 +287,9 @@ func recoverToolPanic(next server.ToolHandlerFunc) server.ToolHandlerFunc {
 
 // NewMCPServer creates the mcp-go Server with all tool definitions.
 func (s *Server) NewMCPServer() *server.MCPServer {
+	hooks := &server.Hooks{}
+	hooks.AddAfterListResources(hideRetiredStatsApps)
+
 	srv := server.NewMCPServer(
 		"mctl",
 		"0.1.0",
@@ -296,6 +299,7 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 		// deliver notifications/resources/updated to, so the capability would
 		// be advertised and undeliverable.
 		server.WithResourceCapabilities(false, false),
+		server.WithHooks(hooks),
 		// mcp-go applies the filter to tools/list and again to tools/call, so
 		// a hidden tool is also not callable (it answers "not found").
 		server.WithToolFilter(s.ownerOnlyToolFilter),

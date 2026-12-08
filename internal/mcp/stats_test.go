@@ -20,6 +20,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -243,6 +244,37 @@ func TestStatsViewHasNoNetworkAndSpeaksTheBridge(t *testing.T) {
 	}
 	if strings.Contains(statsViewHTML, "ответ на ui/initialize") {
 		t.Error("view must send ui/initialize, not answer it")
+	}
+}
+
+// A connector set up before a URI bump still asks for the URI it learned then.
+func TestStatsRetiredViewURIsStayReadable(t *testing.T) {
+	srv := NewServer("http://localhost:8080", "").NewMCPServer()
+
+	if slices.Contains(statsRetiredAppURIs, statsAppURI) {
+		t.Fatal("the current URI is listed as retired")
+	}
+	for _, uri := range statsRetiredAppURIs {
+		read := mcpResult(t, srv, "resources/read", map[string]any{"uri": uri})
+		contents, _ := read["contents"].([]any)
+		if len(contents) != 1 {
+			t.Fatalf("%s: contents = %#v", uri, read["contents"])
+		}
+		body, _ := contents[0].(map[string]any)
+		if body["uri"] != uri || body["mimeType"] != statsAppMIME || body["text"] != statsViewHTML {
+			t.Errorf("%s: wrong uri, mimeType or text", uri)
+		}
+		assertEmptyList(t, mapField(t, metaUI(t, body["_meta"]), "csp")["connectDomains"])
+	}
+
+	list := mcpResult(t, srv, "resources/list", nil)
+	resources, _ := list["resources"].([]any)
+	for _, item := range resources {
+		res, _ := item.(map[string]any)
+		uri, _ := res["uri"].(string)
+		if slices.Contains(statsRetiredAppURIs, uri) {
+			t.Errorf("retired URI %s is advertised by resources/list", uri)
+		}
 	}
 }
 

@@ -24,6 +24,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +57,24 @@ const (
 //go:embed statsview/view.html
 var statsViewHTML string
 
+// statsRetiredAppURIs are earlier values of statsAppURI. A host keeps the tool
+// descriptor it read when the connector was set up, so it can ask for one of
+// them long after a release moved on. Each still answers resources/read with
+// the current view and is left out of resources/list. When statsAppURI changes,
+// add the old value here.
+var statsRetiredAppURIs = []string{
+	"ui://mctl-stats/view.html",
+	"ui://mctl-stats/view-2.html",
+	"ui://mctl-stats/view-3.html",
+}
+
+// hideRetiredStatsApps drops the retired view URIs from a resources/list page.
+func hideRetiredStatsApps(_ context.Context, _ any, _ *mcplib.ListResourcesRequest, result *mcplib.ListResourcesResult) {
+	result.Resources = slices.DeleteFunc(result.Resources, func(r mcplib.Resource) bool {
+		return slices.Contains(statsRetiredAppURIs, r.URI)
+	})
+}
+
 // registerStatsApp serves the embedded MCP App. CSP connectDomains is empty:
 // the iframe is not allowed to open network connections. Live data is pushed
 // in by the host as a tool result.
@@ -69,7 +88,7 @@ func (s *Server) registerStatsApp() {
 		mcplib.WithResourceSize(int64(len(statsViewHTML))),
 	)
 	res.Meta = statsAppMeta()
-	s.mcpServer.AddResource(res, func(ctx context.Context, req mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
+	read := func(ctx context.Context, req mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -85,7 +104,13 @@ func (s *Server) registerStatsApp() {
 				Meta:     statsAppMetaMap(),
 			},
 		}, nil
-	})
+	}
+	s.mcpServer.AddResource(res, read)
+	for _, uri := range statsRetiredAppURIs {
+		old := res
+		old.URI = uri
+		s.mcpServer.AddResource(old, read)
+	}
 }
 
 func statsAppMeta() *mcplib.Meta {
