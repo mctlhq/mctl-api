@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 )
 
 // pageShell is the one frame for every HTML page mctl-api renders itself
@@ -50,7 +51,7 @@ p{margin:0 0 .75rem;overflow-wrap:anywhere}
 </style></head>
 <body><main class="card{{if .Wide}} wide{{end}}{{if .Warn}} warn{{end}}" data-shell="mctl">
 <svg class="logo" role="img" aria-label="MCTL" xmlns="http://www.w3.org/2000/svg" width="110" height="32" viewBox="0 0 110 32" fill="none"><g transform="scale(0.0625)"><path d="M256 60L435.263 158V354L256 452L76.7372 354V158L256 60Z" stroke-width="48" stroke-linejoin="round"/><circle cx="256" cy="256" r="64"/></g><text x="40" y="22" font-family="system-ui, -apple-system, sans-serif" font-size="18" font-weight="700" letter-spacing="1.5">MCTL</text></svg>
-<h1>{{.Title}}</h1>{{range .Rows}}<p>{{.Before}}{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Text}}</a>{{end}}{{if .Apart}}<bdi>{{range .Apart}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi>{{end}}{{.After}}</p>{{end}}
+<h1>{{.Title}}</h1>{{range .Rows}}<p>{{.Before}}{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Text}}</a>{{end}}{{if .Apart}}<bdi>{{range .Apart}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi>{{end}}{{if .DateTime}}<time datetime="{{.DateTime}}">{{.Date}}</time>{{end}}{{.After}}</p>{{end}}
 {{template "actions" .Page}}
 </main></body></html>{{end}}`))
 
@@ -70,6 +71,9 @@ type shellData struct {
 	// Apart is drawn isolated in direction from the rest of its line, with
 	// markers for the characters a page would hide, reorder or alter.
 	Apart collabApart
+	// Expiry, if set, is the time whose pageDate text in the lines is marked
+	// up with its RFC 3339 value.
+	Expiry time.Time
 	// Wide gives a page that shows long hashes and a diff a wider card.
 	Wide bool
 	// Warn marks a refusal or failure, any status from 400 up.
@@ -106,6 +110,7 @@ func (a collabApart) Marked() bool {
 type shellRow struct {
 	Before, Text, URL string
 	Apart             []collabSegment
+	Date, DateTime    string
 	After             string
 }
 
@@ -130,6 +135,20 @@ func (d shellData) Rows() []shellRow {
 		for i := range rows {
 			if after, ok := strings.CutPrefix(rows[i].Before, a.Before+a.Text); ok && rows[i].URL == "" {
 				rows[i] = shellRow{Before: a.Before, Apart: collabSegments(a.Text), After: after}
+				break
+			}
+		}
+	}
+	if !d.Expiry.IsZero() {
+		date := pageDate(d.Expiry)
+		// From the end: the expiry line comes after the requester's, whose
+		// text could hold the same date.
+		for i := len(rows) - 1; i >= 0; i-- {
+			if rows[i].URL != "" || rows[i].Apart != nil {
+				continue
+			}
+			if before, after, ok := strings.Cut(rows[i].Before, date); ok {
+				rows[i] = shellRow{Before: before, Date: date, DateTime: d.Expiry.UTC().Format(time.RFC3339), After: after}
 				break
 			}
 		}
