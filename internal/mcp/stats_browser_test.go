@@ -31,11 +31,18 @@ func TestStatsViewHostHarness(t *testing.T) {
 
 	opts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+3)
 	opts = append(opts, chromedp.DefaultExecAllocatorOptions[:]...)
-	opts = append(opts, chromedp.ExecPath(bin), chromedp.NoSandbox, chromedp.Flag("disable-dev-shm-usage", true))
+	opts = append(opts, chromedp.ExecPath(bin), chromedp.NoSandbox, chromedp.Flag("disable-dev-shm-usage", true),
+		// A loaded CI runner can take longer than the 20 s default to start it.
+		chromedp.WSURLReadTimeout(90*time.Second))
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
 	defer allocCancel()
 	tabCtx, tabCancel := chromedp.NewContext(allocCtx)
 	defer tabCancel()
+	// Start the browser before the deadline below, so that a slow start does not
+	// use up the subtests' time and a failed one is reported once.
+	if err := chromedp.Run(tabCtx); err != nil {
+		t.Fatalf("start browser: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(tabCtx, 60*time.Second)
 	defer cancel()
 
@@ -234,11 +241,18 @@ func TestStatsViewShowsAnUnreadRunHistory(t *testing.T) {
 
 	opts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+3)
 	opts = append(opts, chromedp.DefaultExecAllocatorOptions[:]...)
-	opts = append(opts, chromedp.ExecPath(bin), chromedp.NoSandbox, chromedp.Flag("disable-dev-shm-usage", true))
+	opts = append(opts, chromedp.ExecPath(bin), chromedp.NoSandbox, chromedp.Flag("disable-dev-shm-usage", true),
+		// A loaded CI runner can take longer than the 20 s default to start it.
+		chromedp.WSURLReadTimeout(90*time.Second))
 	allocCtx, allocCancel := chromedp.NewExecAllocator(context.Background(), opts...)
 	defer allocCancel()
 	tabCtx, tabCancel := chromedp.NewContext(allocCtx)
 	defer tabCancel()
+	// Start the browser before the deadline below, so that a slow start does not
+	// use up the subtests' time and a failed one is reported once.
+	if err := chromedp.Run(tabCtx); err != nil {
+		t.Fatalf("start browser: %v", err)
+	}
 	ctx, cancel := context.WithTimeout(tabCtx, 60*time.Second)
 	defer cancel()
 
