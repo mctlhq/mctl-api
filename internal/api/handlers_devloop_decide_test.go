@@ -695,3 +695,53 @@ func TestDevLoopDecide_IDTokenMustBeIssuedToThisClient(t *testing.T) {
 		})
 	}
 }
+
+// A link with the content digest alone (a surface that shows the proposal and
+// knows no grant) decides the newest grant, and only for that content.
+func TestDevLoopDecide_ContentOnlyLinkTakesTheNewestGrant(t *testing.T) {
+	d := newDecideEnv(t)
+	run := d.run("content-only")
+	run.link = url.Values{"xd": {testContentDigest}}
+	ck, form := d.signedIn(run)
+
+	rec := d.confirm(ck, form, "approve")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Approved") {
+		t.Fatalf("confirm = %d %s", rec.Code, rec.Body.String())
+	}
+	if d.fake.lastApprovePayload["approval_ref"] != run.grant {
+		t.Fatalf("signalled %v, want %s", d.fake.lastApprovePayload, run.grant)
+	}
+	if st := d.approvalState(run.grant)["state"]; st != workitems.ApprovalApproved {
+		t.Fatalf("grant = %v", st)
+	}
+}
+
+func TestDevLoopDecide_ContentOnlyLinkForOtherContentOffersNoDecision(t *testing.T) {
+	d := newDecideEnv(t)
+	run := d.run("content-moved")
+	run.link = url.Values{"xd": {"sha256:" + strings.Repeat("0", 64)}}
+	ck, state := d.signIn(run)
+	rec, form := d.callback(ck, state)
+	if rec.Code != http.StatusConflict || form.Get("csrf") != "" {
+		t.Fatalf("callback = %d %s, want 409 and no form", rec.Code, rec.Body.String())
+	}
+	if st := d.approvalState(run.grant)["state"]; st != workitems.ApprovalPending {
+		t.Fatalf("grant = %v", st)
+	}
+}
+
+// Half a notification's binding is a cut link, not a content-only one.
+func TestDevLoopDecide_PartialBindingIsMalformed(t *testing.T) {
+	d := newDecideEnv(t)
+	run := d.run("partial")
+	for name, drop := range map[string]string{"no cd": "cd", "no grant": "grant"} {
+		link := url.Values{}
+		for k, v := range run.link {
+			link[k] = v
+		}
+		link.Del(drop)
+		if rec := d.do(http.MethodGet, decidePathPrefix+run.workflowID+"?"+link.Encode(), nil, nil); rec.Code != http.StatusBadRequest {
+			t.Errorf("%s = %d, want 400", name, rec.Code)
+		}
+	}
+}
