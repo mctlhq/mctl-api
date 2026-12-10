@@ -305,6 +305,11 @@
       "reason": "Admin-only read of Argo CD sync windows of one AppProject, and one application's canSync state. Read-only; exposes platform deploy scheduling, which a non-admin caller is refused by the API itself. Enabled on the shared portal by owner decision 2026-11-22: the owner is the only user of the portal, and the mctl API's own role check, not the portal switch, is the access control."
     },
     {
+      "name": "mctl_propose_allowlist_change",
+      "enabled": false,
+      "reason": "Admin-only proposal to change which tools the shared portal exposes: it opens a pull request for this file and an MFA grant that can dispatch cloudflare-apply. It stays off the portal; a caller uses the authenticated API, and enabling a mutating tool still needs a reviewed mutatingOnPortal entry."
+    },
+    {
       "name": "mctl_propose_release_window",
       "enabled": true,
       "reason": "Admin-only request and execution of one Argo CD deny sync window: the owner decides on an MFA page, the execute call opens a gitops pull request and queues it for merge, so a caller here can ask for a window but cannot approve it, and the owner's approval is the only review. Enabled on the shared portal by owner decision 2026-11-22: the owner is the only user of the portal, and the mctl API's own role check, MFA approval and receipt gate are the access control."

@@ -136,6 +136,15 @@ var Policies = PolicySet{
 		Reasons:    []string{workitems.ReleaseWindowRemovalPolicyRuleID},
 		SideEffect: "write",
 	},
+	// The owner grants one dispatch of cloudflare-apply.yml for the portal
+	// allowlist (root and allow_destroy pinned). Approving records the
+	// intent; the dispatch waits until gitops main carries the approved bytes.
+	workitems.CloudflareApplyPolicyRuleID: {
+		Version:    workitems.CloudflareApplyPolicyVersion,
+		Decision:   "require_approval",
+		Reasons:    []string{workitems.CloudflareApplyPolicyRuleID},
+		SideEffect: "write",
+	},
 }
 
 // Policy status values returned by Check.
