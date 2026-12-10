@@ -177,6 +177,24 @@ func TestCollabErrorMappingCoversEveryStoreError(t *testing.T) {
 		"ErrLimitPendingInvitations": {collab.ErrLimitPendingInvitations, 409, "collab_limit_pending_invitations"},
 		"ErrLimitMembers":            {collab.ErrLimitMembers, 409, "collab_limit_members"},
 		"ErrOwnerRoleUnavailable":    {collab.ErrOwnerRoleUnavailable, 503, "collab_role_unavailable"},
+		"ErrAccessDenied":            {collab.ErrAccessDenied, 403, "collab_access_denied"},
+		"ErrBusy":                    {collab.ErrBusy, 503, "collab_busy"},
+		"ErrSnapshotNotFound":        {collab.ErrSnapshotNotFound, 404, "collab_snapshot_not_found"},
+		"ErrSnapshotSuperseded":      {collab.ErrSnapshotSuperseded, 409, "collab_snapshot_superseded"},
+		"ErrSnapshotUnavailable":     {collab.ErrSnapshotUnavailable, 503, "collab_snapshot_unavailable"},
+		"ErrDigestMismatch":          {collab.ErrDigestMismatch, 409, "collab_digest_mismatch"},
+		"ErrUnsafePath":              {collab.ErrUnsafePath, 422, "collab_unsafe_path"},
+		"ErrProhibitedContent":       {collab.ErrProhibitedContent, 422, "collab_prohibited_content"},
+		"ErrContentTooLarge":         {collab.ErrContentTooLarge, 413, "collab_content_too_large"},
+		"ErrLimitSnapshots":          {collab.ErrLimitSnapshots, 409, "collab_limit_snapshots"},
+		"ErrRequestNotFound":         {collab.ErrRequestNotFound, 404, "collab_request_not_found"},
+		"ErrRequestClaimed":          {collab.ErrRequestClaimed, 409, "collab_request_claimed"},
+		"ErrStaleFence":              {collab.ErrStaleFence, 409, "collab_stale_fence"},
+		"ErrRequestClosed":           {collab.ErrRequestClosed, 409, "collab_request_closed"},
+		"ErrAuthorityLost":           {collab.ErrAuthorityLost, 409, "collab_authority_lost"},
+		"ErrCitationInvalid":         {collab.ErrCitationInvalid, 422, "collab_citation_invalid"},
+		"ErrLimitRequests":           {collab.ErrLimitRequests, 429, "collab_limit_requests"},
+		"ErrHopLimit":                {collab.ErrHopLimit, 409, "collab_hop_limit"},
 	}
 	if len(names) == 0 {
 		t.Fatal("no Err* found in internal/collab/errors.go")
@@ -308,6 +326,12 @@ func (m collabRoles) TryNamespacesForPrincipal(string) (gitops.PrincipalMembersh
 	return gitops.PrincipalMembership{}, false, nil
 }
 
+func (collabRoles) LoadPrincipalMembership() {}
+
+func (m collabRoles) LoadedMemberRolesForPrincipal(ns, prn string) ([][]string, error) {
+	return m.MemberRolesForPrincipal(ns, prn)
+}
+
 func (m collabRoles) MemberRolesForPrincipal(ns, prn string) ([][]string, error) {
 	return m.roles[ns+"|"+prn], m.err
 }
@@ -358,7 +382,7 @@ func newCollabHarness(t *testing.T, store *fakeCollab, roles collabRoles) *colla
 func newCollabHarnessWith(t *testing.T, store CollabStore, roles interface {
 	TryNamespacesForPrincipal(string) (gitops.PrincipalMembership, bool, error)
 	MemberRolesForPrincipal(ns, prn string) ([][]string, error)
-}) *collabHarness {
+}, mods ...func(*Options)) *collabHarness {
 	t.Helper()
 	t.Setenv("AUTH_REQUIRED", "true")
 	o := auth.NewOAuthServer(connectTestBase, "gh-client", "gh-secret", connectTestSecret,
@@ -388,6 +412,9 @@ func newCollabHarnessWith(t *testing.T, store CollabStore, roles interface {
 		mcpHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })}
 	if store != nil {
 		opts.CollabStore = store
+	}
+	for _, mod := range mods {
+		mod(&opts)
 	}
 	return &collabHarness{t: t, router: NewRouter(opts), log: log}
 }
@@ -772,10 +799,19 @@ func TestCollabPerUserRateLimit(t *testing.T) {
 	}
 }
 
-// collabRouteList lists "METHOD path" of collabRoutes.
+// collabBaseRouteCount is the number of routes with every feature off.
+const collabBaseRouteCount = 14
+
+// collabRouteList lists "METHOD path" of collabRoutes with every feature
+// mounted over a fake service.
 func collabRouteList(t *testing.T, st CollabStore) []string {
 	t.Helper()
-	h := &Handlers{opts: Options{}}
+	return collabRouteListWith(t, st, Options{CollabSnapshots: &fakeCollabSnapshots{}, CollabInbox: &fakeCollabInbox{}})
+}
+
+func collabRouteListWith(t *testing.T, st CollabStore, opts Options) []string {
+	t.Helper()
+	h := &Handlers{opts: opts}
 	var out []string
 	err := chi.Walk(h.collabRoutes(st).(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
 		out = append(out, strings.ToLower(method)+" "+strings.TrimSuffix(route, "/"))
@@ -806,8 +842,8 @@ func TestCollabOpenAPIParity(t *testing.T) {
 	for _, r := range collabRouteList(t, &fakeCollab{}) {
 		routes[r] = true
 	}
-	if len(routes) != 14 {
-		t.Errorf("routes = %d, want 14: %v", len(routes), routes)
+	if want := collabBaseRouteCount + collabSnapshotRouteCount + collabInboxRouteCount; len(routes) != want {
+		t.Errorf("routes = %d, want %d: %v", len(routes), want, routes)
 	}
 	for r := range routes {
 		if !spec[r] {
@@ -818,5 +854,12 @@ func TestCollabOpenAPIParity(t *testing.T) {
 		if !routes[s] {
 			t.Errorf("OpenAPI %s has no route", s)
 		}
+	}
+}
+
+// With no feature service the collaboration router is the M1 surface.
+func TestCollabRoutesWithFeaturesOff(t *testing.T) {
+	if got := collabRouteListWith(t, &fakeCollab{}, Options{}); len(got) != 14 {
+		t.Fatalf("routes with features off = %d, want 14: %v", len(got), got)
 	}
 }

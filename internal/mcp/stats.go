@@ -24,6 +24,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,7 +42,7 @@ import (
 // embedded and makes no network requests of its own; live numbers arrive as
 // the structuredContent of mctl_stats_dashboard.
 const (
-	statsAppURI         = "ui://mctl-stats/view-3.html"
+	statsAppURI         = "ui://mctl-stats/view-4.html"
 	statsAppMIME        = "text/html;profile=mcp-app"
 	statsCollectBudget  = 20 * time.Second
 	statsStatusCap      = 40
@@ -56,6 +57,24 @@ const (
 //go:embed statsview/view.html
 var statsViewHTML string
 
+// statsRetiredAppURIs are earlier values of statsAppURI. A host keeps the tool
+// descriptor it read when the connector was set up, so it can ask for one of
+// them long after a release moved on. Each still answers resources/read with
+// the current view and is left out of resources/list. When statsAppURI changes,
+// add the old value here.
+var statsRetiredAppURIs = []string{
+	"ui://mctl-stats/view.html",
+	"ui://mctl-stats/view-2.html",
+	"ui://mctl-stats/view-3.html",
+}
+
+// hideRetiredStatsApps drops the retired view URIs from a resources/list page.
+func hideRetiredStatsApps(_ context.Context, _ any, _ *mcplib.ListResourcesRequest, result *mcplib.ListResourcesResult) {
+	result.Resources = slices.DeleteFunc(result.Resources, func(r mcplib.Resource) bool {
+		return slices.Contains(statsRetiredAppURIs, r.URI)
+	})
+}
+
 // registerStatsApp serves the embedded MCP App. CSP connectDomains is empty:
 // the iframe is not allowed to open network connections. Live data is pushed
 // in by the host as a tool result.
@@ -69,7 +88,7 @@ func (s *Server) registerStatsApp() {
 		mcplib.WithResourceSize(int64(len(statsViewHTML))),
 	)
 	res.Meta = statsAppMeta()
-	s.mcpServer.AddResource(res, func(ctx context.Context, req mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
+	read := func(ctx context.Context, req mcplib.ReadResourceRequest) ([]mcplib.ResourceContents, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -85,7 +104,13 @@ func (s *Server) registerStatsApp() {
 				Meta:     statsAppMetaMap(),
 			},
 		}, nil
-	})
+	}
+	s.mcpServer.AddResource(res, read)
+	for _, uri := range statsRetiredAppURIs {
+		old := res
+		old.URI = uri
+		s.mcpServer.AddResource(old, read)
+	}
 }
 
 func statsAppMeta() *mcplib.Meta {
@@ -120,7 +145,7 @@ Read-only aggregate for the caller's own teams: tenants, services with ArgoCD sy
 
 Non-admins only receive their own teams. Pass team or namespace to narrow further; omit both (or pass "all") for every team the caller may see.
 
-The interactive console is the MCP App at ui://mctl-stats/view-3.html. structuredContent matches that view; the text is a short summary for clients without a UI.`),
+The interactive console is the MCP App at ui://mctl-stats/view-4.html. structuredContent matches that view; the text is a short summary for clients without a UI.`),
 		mcplib.WithString("team",
 			mcplib.Description("Optional team (tenant) filter. Omit or pass \"all\" for every team the caller may see."),
 		),
@@ -980,11 +1005,19 @@ func (s *Server) fetchAgents(ctx context.Context, loc *time.Location) (statsAgen
 		Items []struct {
 			Status string `json:"status"`
 		} `json:"items"`
+		OperatorHistoryError string `json:"operatorHistoryError"`
+		CronHistoryError     string `json:"cronHistoryError"`
 	}
-	if _, err := s.getJSON(ctx, "/api/v1/agent-runs", &runs); err != nil {
+	_, err := s.getJSON(ctx, "/api/v1/agent-runs", &runs)
+	if missed := strings.TrimSpace(runs.OperatorHistoryError + " " + runs.CronHistoryError); err == nil && missed != "" {
+		// Counts over one of the two histories would pass for totals.
+		err = errors.New(missed)
+	}
+	if err != nil {
 		gaps = append(gaps, "Недавние запуски агентов недоступны: "+s.redactUpstream(err))
 	} else {
 		anyOK = true
+		a.RecentRuns.Available = true
 		a.RecentRuns.Total = len(runs.Items)
 		for _, item := range runs.Items {
 			switch strings.ToLower(item.Status) {
@@ -1870,9 +1903,12 @@ type statsStuck struct {
 }
 
 type statsRecentRuns struct {
-	Total     int `json:"total"`
-	Succeeded int `json:"succeeded"`
-	Failed    int `json:"failed"`
+	// Available is false if the run histories were not read in full; the
+	// counts then say nothing.
+	Available bool `json:"available"`
+	Total     int  `json:"total"`
+	Succeeded int  `json:"succeeded"`
+	Failed    int  `json:"failed"`
 }
 
 type statsEpic struct {

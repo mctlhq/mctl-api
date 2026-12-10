@@ -156,7 +156,7 @@ func (d *windowDecider) renderPageFor(w http.ResponseWriter, status int, title s
 		tpl = releaseWindowRemovalPage
 	}
 	renderShellPage(w, status, "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'",
-		tpl, shellData{Title: title, Lines: lines, Links: p.Links, Wide: true, Page: p})
+		tpl, shellData{Title: title, Lines: lines, Links: p.Links, Expiry: p.Expiry, Wide: true, Page: p})
 }
 
 func (d *windowDecider) failed(w http.ResponseWriter, status int, msg string) {
@@ -305,16 +305,8 @@ func yesNo(b bool) string {
 	return "no"
 }
 
-func (s *windowShown) lines(display string) []string {
+func (s *windowShown) lines(display string, now time.Time) []string {
 	a, w := s.approval, s.window
-	requester := a.RequestedBy
-	if a.ActorKind != "" {
-		requester += " (" + a.ActorKind
-		if a.ActorName != "" {
-			requester += " " + a.ActorName
-		}
-		requester += ")"
-	}
 	windowLine, idLine, hashLine := "Window: ", "Window id: ", "Window hash: "
 	if s.removal {
 		windowLine, idLine, hashLine = "Window to REMOVE: ", "Removal id: ", "Removal hash: "
@@ -334,10 +326,8 @@ func (s *windowShown) lines(display string) []string {
 			out = append(out, "  "+p.Name+": exists, can sync now "+yesNo(p.CanSync)+", active windows "+strconv.Itoa(p.ActiveNow))
 		}
 	}
-	return append(out,
-		"Requested by: "+requester,
-		"Approval: "+a.ID+" ("+basketStateWord(a.State)+"), expires "+a.ExpiresAt.UTC().Format(time.RFC3339),
-	)
+	return append(append(out, requesterLines(a)...),
+		"Approval: "+a.ID+" ("+basketStateWord(a.State)+"), expires "+expiryText(a.ExpiresAt, now))
 }
 
 func (s *windowShown) links() []shellLink {
@@ -531,7 +521,7 @@ func (h *Handlers) handleReleaseWindowApprovalCallback(w http.ResponseWriter, r 
 		if shown.approval.State == workitems.ApprovalPending {
 			title = "This " + shown.noun() + " approval has expired"
 		}
-		d.renderPageFor(w, http.StatusOK, title, append(shown.lines(display), "There is nothing to decide here."), releasePageData{Links: shown.links()}, shown.removal)
+		d.renderPageFor(w, http.StatusOK, title, append(shown.lines(display, d.now()), "There is nothing to decide here."), releasePageData{Links: shown.links(), Expiry: shown.approval.ExpiresAt}, shown.removal)
 		return
 	}
 	evidence := workitems.ReleaseEvidence{Schema: workitems.ReleaseEvidenceSchema, ArgsDigest: shown.approval.ArgsDigest,
@@ -562,8 +552,8 @@ func (h *Handlers) handleReleaseWindowApprovalCallback(w http.ResponseWriter, r 
 		title = "Approve or reject removing this release window"
 		consent = "Approving is your decision that this exact window is removed from main and from Argo CD. When the requester makes the second call, a pull request that deletes it is opened and queued for merge, and no person reviews or merges it after you. Once it has merged and Argo CD has synced it, the listed Applications may sync during that time again. Until that call, nothing is changed in Git and nothing is synced."
 	}
-	d.renderPageFor(w, http.StatusOK, title, append(shown.lines(display), consent),
-		releasePageData{Links: shown.links(), Decide: &struct{ Action, Challenge, CSRF string }{Action: releaseWindowConfirmPath, Challenge: challenge, CSRF: csrf}}, shown.removal)
+	d.renderPageFor(w, http.StatusOK, title, append(shown.lines(display, d.now()), consent),
+		releasePageData{Links: shown.links(), Expiry: shown.approval.ExpiresAt, Decide: &struct{ Action, Challenge, CSRF string }{Action: releaseWindowConfirmPath, Challenge: challenge, CSRF: csrf}}, shown.removal)
 }
 
 // handleReleaseWindowApprovalConfirm: POST /release/window-approvals/confirm.
@@ -662,7 +652,7 @@ func (h *Handlers) handleReleaseWindowApprovalConfirm(w http.ResponseWriter, r *
 		}
 	}
 	shown.approval = decided
-	d.renderPageFor(w, http.StatusOK, title, append(shown.lines(id.Display), outcome), releasePageData{Links: shown.links()}, shown.removal)
+	d.renderPageFor(w, http.StatusOK, title, append(shown.lines(id.Display, d.now()), outcome), releasePageData{Links: shown.links(), Expiry: shown.approval.ExpiresAt}, shown.removal)
 }
 
 // auditReleaseWindowPage records what the page itself decided. Ids only.

@@ -1,0 +1,17 @@
+{
+  "content_digest": "sha256:846b9ad312c48c859cf5b15821463d4621850eff3b94611995c6210243baf0bd",
+  "evidence": "{\"files\":{\"design.md\":null,\"proposed-content.md\":null,\"requirements.md\":\"# Test\\r\\nTab\\t\\u003cscript\\u003e\u202e\\n\",\"tasks.md\":\"- task\\n\"},\"issue\":{\"title\":\"Title\\u003cb\\u003e\",\"body\":\"One\\nTwo\\u0026 \\u003ctext\\u003e\"}}",
+  "files": {
+    ".status.yaml": "source:\n  type: github_issue\n  repo: mctlhq/example\n  issue: 42\n",
+    "requirements.md": "# Test\r\nTab\t\u003cscript\u003e\u202e\n",
+    "tasks.md": "- task\n"
+  },
+  "issue_hash": "sha256:4cbb7562c63f5f9b7ccdb582d42e04d91a8c0e892e884e29db02bfad03ba8ae9",
+  "raw_issue": {
+    "body": "One\r\nTwo\t\u2028\u0026 \u003ctext\u003e\u200f",
+    "title": "Title\t\u003cb\u003e\u202e",
+    "user": {
+      "id": 7
+    }
+  }
+}

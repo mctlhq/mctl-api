@@ -32,6 +32,7 @@ func (s *Store) scanInvitation(row pgx.Row, now time.Time) (Invitation, error) {
 		return Invitation{}, err
 	}
 	i.ExpiresAt, i.CreatedAt = i.ExpiresAt.UTC(), i.CreatedAt.UTC()
+	i.DecidedAt, i.AcceptedAt = utcTime(i.DecidedAt), utcTime(i.AcceptedAt)
 	i.EffectiveState = effective(i.State, i.ExpiresAt, now, StatePendingOwner, StatePendingRecipient)
 	return i, nil
 }

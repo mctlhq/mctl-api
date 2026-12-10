@@ -233,7 +233,7 @@ func TestDeployApprovalPage_OwnerApprovesWhatWasShown(t *testing.T) {
 	}
 	cd := e.h.decisionContext(e.approval(id)).ContextDigest
 	for _, want := range []string{"Team: " + e.tenant + ", service: web, environment: preview", "Source revision: ", deployRev,
-		"https://web-abc123.mctl.ai", p.ID, p.Digest, deployGitopsSHA, id, cd, "(agent claude-code)",
+		"https://web-abc123.mctl.ai", p.ID, p.Digest, deployGitopsSHA, id, cd, "Requested by: claude-code · agent",
 		deployDiffMarker, "Approve this deploy", "to the preview above. It deploys nothing by itself.", `class="card wide"`} {
 		if !strings.Contains(html.UnescapeString(body), want) {
 			t.Errorf("the page does not show %q", want)

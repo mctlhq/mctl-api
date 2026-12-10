@@ -599,7 +599,7 @@ func TestReleaseShown_LinksOnlyValidValues(t *testing.T) {
 		s := &releaseShown{approval: &workitems.ActionApprovalRequest{ID: "aar_x", ExpiresAt: time.Now()}, artifact: art}
 		rec := httptest.NewRecorder()
 		var d *releaseDecider
-		d.renderPage(rec, http.StatusOK, "t", s.lines("owner"), releasePageData{Links: s.links()})
+		d.renderPage(rec, http.StatusOK, "t", s.lines("owner", time.Now()), releasePageData{Links: s.links()})
 		return rec.Body.String()
 	}
 	body := render(good)

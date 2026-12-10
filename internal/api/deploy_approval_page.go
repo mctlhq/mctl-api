@@ -199,6 +199,7 @@ var deployPage = shellPage("deploy-approval", `{{with .Diff}}<pre style="white-s
 <button type="submit" name="decision" value="reject" class="secondary">Reject</button></form>{{end}}`)
 
 type deployPageData struct {
+	Expiry time.Time
 	Diff   string
 	Links  []shellLink
 	SignIn *struct{ Action, ApprovalRef string }
@@ -215,7 +216,7 @@ func (d *deployDecider) renderPage(w http.ResponseWriter, status int, title stri
 		}
 	}
 	renderShellPage(w, status, "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'; base-uri 'none'",
-		deployPage, shellData{Title: title, Lines: lines, Links: p.Links, Wide: true, Page: p})
+		deployPage, shellData{Title: title, Lines: lines, Links: p.Links, Expiry: p.Expiry, Wide: true, Page: p})
 }
 
 func (d *deployDecider) failed(w http.ResponseWriter, status int, msg string) {
@@ -321,28 +322,22 @@ func (s *deployShown) binding() decisionBinding {
 	return decisionBinding{ApprovalRef: s.approval.ID, ContextDigest: s.context.ContextDigest, ContentDigest: s.plan.Digest}
 }
 
-func (s *deployShown) lines(display string) []string {
+func (s *deployShown) lines(display string, now time.Time) []string {
 	a, p := s.approval, s.plan
-	requester := a.RequestedBy
-	if a.ActorKind != "" {
-		requester += " (" + a.ActorKind
-		if a.ActorName != "" {
-			requester += " " + a.ActorName
-		}
-		requester += ")"
-	}
 	out := []string{
 		"Signed in as " + display + ".",
 		"Team: " + p.Tenant + ", service: " + p.Service + ", environment: " + p.Environment,
 		"Source revision: " + p.Revision,
 		hostLine(p),
-		"Requested by: " + requester,
-		"Plan: " + p.ID,
-		"Plan digest: " + p.Digest,
-		"GitOps commit: " + p.GitopsBaseSHA,
-		"Approval: " + a.ID + " (" + basketStateWord(a.State) + "), expires " + a.ExpiresAt.UTC().Format(time.RFC3339),
-		"Context digest: " + s.context.ContextDigest,
 	}
+	out = append(out, requesterLines(a)...)
+	out = append(out,
+		"Plan: "+p.ID,
+		"Plan digest: "+p.Digest,
+		"GitOps commit: "+p.GitopsBaseSHA,
+		"Approval: "+a.ID+" ("+basketStateWord(a.State)+"), expires "+expiryText(a.ExpiresAt, now),
+		"Context digest: "+s.context.ContextDigest,
+	)
 	if s.unapplicable != nil {
 		out = append(out, "This plan cannot be applied: "+s.unapplicable.msg+".")
 	}
@@ -516,7 +511,7 @@ func (h *Handlers) handleDeployApprovalCallback(w http.ResponseWriter, r *http.R
 		d.failed(w, ref.status, ref.msg)
 		return
 	}
-	page := deployPageData{Diff: shown.plan.Diff, Links: shown.links()}
+	page := deployPageData{Diff: shown.plan.Diff, Links: shown.links(), Expiry: shown.approval.ExpiresAt}
 	if !shown.decidable(d.now()) {
 		title, status := "This deploy approval is "+basketStateWord(shown.approval.State), http.StatusOK
 		switch {
@@ -527,7 +522,7 @@ func (h *Handlers) handleDeployApprovalCallback(w http.ResponseWriter, r *http.R
 		case shown.approval.State == workitems.ApprovalPending:
 			title = "This deploy approval has expired"
 		}
-		d.renderPage(w, status, title, append(shown.lines(display), "There is nothing to decide here."), page)
+		d.renderPage(w, status, title, append(shown.lines(display, d.now()), "There is nothing to decide here."), page)
 		return
 	}
 	left := d.remaining(c.StartedAt)
@@ -547,7 +542,7 @@ func (h *Handlers) handleDeployApprovalCallback(w http.ResponseWriter, r *http.R
 		return
 	}
 	page.Decide = &struct{ Action, Challenge, CSRF string }{Action: deployConfirmPath, Challenge: challenge, CSRF: csrf}
-	d.renderPage(w, http.StatusOK, "Approve or reject this deploy", append(shown.lines(display),
+	d.renderPage(w, http.StatusOK, "Approve or reject this deploy", append(shown.lines(display, d.now()),
 		"Approving lets the requester apply exactly this plan, once, to "+approvalTarget(shown.plan)+". It deploys nothing by itself."), page)
 }
 
@@ -643,7 +638,7 @@ func (h *Handlers) handleDeployApprovalConfirm(w http.ResponseWriter, r *http.Re
 		title, outcome = "Deploy rejected", "The assistant that asked cannot apply this plan. Nothing was deployed."
 	}
 	shown.approval = decided
-	d.renderPage(w, http.StatusOK, title, append(shown.lines(id.Display), outcome, "You can close this tab."), deployPageData{Diff: shown.plan.Diff, Links: shown.links()})
+	d.renderPage(w, http.StatusOK, title, append(shown.lines(id.Display, d.now()), outcome, "You can close this tab."), deployPageData{Diff: shown.plan.Diff, Links: shown.links(), Expiry: shown.approval.ExpiresAt})
 }
 
 // auditDeployPage records what the page itself decided. Ids only.

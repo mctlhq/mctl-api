@@ -32,6 +32,7 @@ func (s *Store) scanGrant(row pgx.Row, now time.Time) (Grant, error) {
 		return Grant{}, err
 	}
 	g.ExpiresAt, g.CreatedAt = g.ExpiresAt.UTC(), g.CreatedAt.UTC()
+	g.ActivatedAt, g.RevokedAt = utcTime(g.ActivatedAt), utcTime(g.RevokedAt)
 	g.EffectiveState = effective(g.State, g.ExpiresAt, now, StatePendingOwner, StateActive)
 	return g, nil
 }
@@ -59,7 +60,7 @@ func (s *Store) RequestGrant(ctx context.Context, projectID, actor, grantee, ope
 	if !projectRe.MatchString(projectID) || !validPrincipal(actor) || !validPrincipal(grantee) || !validKey(key) {
 		return Grant{}, ErrInvalid
 	}
-	if !IsAllowedOperation(operation) {
+	if !s.operationAllowed(operation) {
 		return Grant{}, ErrOperationNotAllowed
 	}
 	expiresAt = expiresAt.UTC().Truncate(time.Microsecond)
@@ -151,7 +152,8 @@ func (s *Store) RequestGrant(ctx context.Context, projectID, actor, grantee, ope
 }
 
 // ConfirmGrant activates a pending_owner grant; only the project owner may
-// sign, and the grantee must still be an active member.
+// sign, the operation must still be allowed by this store and the grantee must
+// still be an active member.
 func (s *Store) ConfirmGrant(ctx context.Context, id, signer string) (Grant, error) {
 	if !validPrincipal(signer) {
 		return Grant{}, ErrInvalid
@@ -188,6 +190,9 @@ func (s *Store) ConfirmGrant(ctx context.Context, id, signer string) (Grant, err
 		}
 		if err != nil {
 			return fmt.Errorf("collab: confirm grant: %w", err)
+		}
+		if !s.operationAllowed(g.Operation) {
+			return ErrOperationNotAllowed // rolls back the activation
 		}
 		var member bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM collab_memberships

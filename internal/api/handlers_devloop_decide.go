@@ -38,13 +38,16 @@ import (
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/workitems"
 )
 
 // DevLoop decide page (mctl-api#964). A DevLoop notification carries a link
 // to /devloop/decide/{workflow_id} with the binding the person is shown
-// (approval_ref, context_digest, content_digest). The link carries no
-// secret and grants nothing: the page asks the person to sign in to ZITADEL
+// (approval_ref, context_digest, content_digest). A surface that shows the
+// proposal itself, and knows no grant, links with the content digest alone
+// (xd): the page then takes the newest grant, only if it approves exactly
+// that content. The link carries no secret and grants nothing: the page asks the person to sign in to ZITADEL
 // in this browser, fresh (prompt=login, max_age=0), and only a human admin
 // so proven may approve or reject. The approve and the reject go through
 // the same handlers as the API routes, as that person, so every gate of
@@ -162,9 +165,11 @@ type decideChallenge struct {
 	nonce    string
 	verifier string
 
-	identity auth.Identity
-	amr      []string
-	csrfHash [32]byte
+	identity    auth.Identity
+	amr         []string
+	csrfHash    [32]byte
+	reviewState string
+	reviewJobID string
 }
 
 type devLoopDecider struct {
@@ -277,9 +282,13 @@ func setDecideCookie(w http.ResponseWriter, value string, maxAge int) {
 }
 
 // decideBindingFrom reads and checks the workflow id and the binding a
-// link or a form names. False when any of them is absent or malformed.
+// link or a form names: all of grant, cd and xd, or xd alone. False
+// otherwise, and when any value is malformed.
 func decideBindingFrom(workflowID string, v url.Values) (decisionBinding, bool) {
 	b := decisionBinding{ApprovalRef: v.Get("grant"), ContextDigest: v.Get("cd"), ContentDigest: v.Get("xd")}
+	if b.ApprovalRef == "" && b.ContextDigest == "" {
+		return b, decideWorkflowRe.MatchString(workflowID) && decideDigestRe.MatchString(b.ContentDigest)
+	}
 	return b, decideWorkflowRe.MatchString(workflowID) && len(b.missingFields()) == 0 &&
 		decideGrantRe.MatchString(b.ApprovalRef) &&
 		decideDigestRe.MatchString(b.ContextDigest) && decideDigestRe.MatchString(b.ContentDigest)
@@ -307,13 +316,26 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 <input type="hidden" name="cd" value="{{.SignIn.CD}}">
 <input type="hidden" name="xd" value="{{.SignIn.XD}}">
 <button type="submit">Sign in to ZITADEL to decide</button></form>{{end}}
+{{with .Review}}<section aria-label="Advisory proposal review">
+<h2>{{.Title}}</h2>
+<p>{{.Reason}}</p>
+<p>Advisory. It does not change Approve or Reject. Claims about repository code were not verified.</p>
+{{if .Review}}{{if not .Current}}<p>Review shown below is not current.</p>{{end}}{{template "proposal-review-result" .Review}}{{end}}
+{{with .Previous}}<h3>Previous review (not current)</h3>{{template "proposal-review-result" .}}{{end}}
+</section>{{end}}
 {{if .Decide}}<form class="actions" method="post" action="{{.Decide.Action}}">
 <input type="hidden" name="challenge" value="{{.Decide.Challenge}}">
 <input type="hidden" name="csrf" value="{{.Decide.CSRF}}">
 <button type="submit" name="decision" value="approve">Approve</button>
-<button type="submit" name="decision" value="reject" class="secondary">Reject</button></form>{{end}}`)
+<button type="submit" name="decision" value="reject" class="secondary">Reject</button></form>{{end}}`, `
+{{define "proposal-review-result"}}<p>{{.Digest}} · {{.Model}} · {{.ReviewedAt}}</p>
+{{if .Criteria}}<ul>{{range .Criteria}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
+{{if .Findings}}<ul>{{range .Findings}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
+{{end}}`)
 
 type decidePageData struct {
+	Review *decideReviewPanel
+	Expiry time.Time
 	SignIn *struct{ Action, WorkflowID, Grant, CD, XD string }
 	Decide *struct{ Action, Challenge, CSRF string }
 }
@@ -328,7 +350,7 @@ func (d *devLoopDecider) renderPage(w http.ResponseWriter, status int, title str
 		}
 	}
 	renderShellPage(w, status, "default-src 'none'; style-src 'unsafe-inline'; form-action "+formAction+"; frame-ancestors 'none'",
-		decidePage, shellData{Title: title, Lines: lines, Page: p})
+		decidePage, shellData{Title: title, Lines: lines, Expiry: p.Expiry, Page: p})
 }
 
 func (d *devLoopDecider) failed(w http.ResponseWriter, status int, msg string) {
@@ -359,9 +381,13 @@ func (h *Handlers) handleDevLoopDecidePage(w http.ResponseWriter, r *http.Reques
 		d.failed(w, http.StatusBadRequest, "This decide link is incomplete or malformed.")
 		return
 	}
+	named := "Approval: " + b.ApprovalRef
+	if b.ApprovalRef == "" {
+		named = "Content: " + b.ContentDigest
+	}
 	d.renderPage(w, http.StatusOK, "Decide a DevLoop proposal", []string{
 		"DevLoop: " + workflowID,
-		"Approval: " + b.ApprovalRef,
+		named,
 		"Sign in to ZITADEL as yourself to see the proposal's decision context and approve or reject it. Only a platform admin can decide.",
 		"On the ZITADEL page, enter your ZITADEL login name, not your e-mail address or your GitHub login.",
 	}, decidePageData{SignIn: &struct{ Action, WorkflowID, Grant, CD, XD string }{
@@ -575,9 +601,19 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		d.failed(w, http.StatusBadGateway, "The DevLoop's approval could not be read.")
 		return
 	}
-	if got.Approval.ID != c.bind.ApprovalRef || got.Context.Digest != c.bind.ContextDigest || got.Context.ArtifactHash != c.bind.ContentDigest {
+	// A content-only link takes the newest grant's own reference and context,
+	// and from here on is bound exactly like a notification's link.
+	bind := c.bind
+	if bind.ApprovalRef == "" {
+		bind.ApprovalRef, bind.ContextDigest = got.Approval.ID, got.Context.Digest
+	}
+	if got.Approval.ID != bind.ApprovalRef || got.Context.Digest != bind.ContextDigest || got.Context.ArtifactHash != bind.ContentDigest {
 		h.auditDecidePage(r, user, id, c, "denied", "binding no longer matches the newest grant")
-		d.failed(w, http.StatusConflict, "This proposal changed since the notification was sent: open the newest notification for this DevLoop.")
+		d.failed(w, http.StatusConflict, "This proposal changed since the link was made: reload the proposal, or open the newest notification for this DevLoop.")
+		return
+	}
+	if len(bind.missingFields()) != 0 {
+		d.failed(w, http.StatusConflict, "This DevLoop's approval has no complete decision context; nothing can be decided here.")
 		return
 	}
 	if got.Approval.State != workitems.ApprovalPending {
@@ -589,10 +625,15 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		d.failed(w, http.StatusInternalServerError, "Internal error.")
 		return
 	}
+	panel := h.opts.ProposalReview.Panel(r.Context(), c.bind.ApprovalRef, got.Context.Target, c.bind.ContentDigest, c.workflowID)
 	d.mu.Lock()
 	live := d.liveLocked(c, decideStarted, d.now())
 	if live {
+		c.bind = bind
 		c.identity, c.amr, c.csrfHash, c.phase = id, amr, sha256.Sum256([]byte(csrf)), decideSignedIn
+		if panel != nil {
+			c.reviewState, c.reviewJobID = panel.State, panel.JobID
+		}
 		advanced = true
 	}
 	d.mu.Unlock()
@@ -606,9 +647,10 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		"Approval: " + got.Approval.ID + " (" + got.Approval.State + ")",
 		"Target: " + got.Context.Target,
 		"Risk: " + got.Context.RiskLevel + ", side effect: " + got.Context.SideEffect,
-		"Expires: " + got.Context.ExpiresAt.UTC().Format(time.RFC3339),
+		"Expires: " + expiryText(got.Context.ExpiresAt, d.now()),
 		"Approving lets this DevLoop implement its proposal. Rejecting denies the approval; the DevLoop does not proceed.",
-	}, decidePageData{Decide: &struct{ Action, Challenge, CSRF string }{Action: decideConfirmPath, Challenge: c.id, CSRF: csrf}})
+	}, decidePageData{Expiry: got.Context.ExpiresAt, Review: renderDecideReview(panel),
+		Decide: &struct{ Action, Challenge, CSRF string }{Action: decideConfirmPath, Challenge: c.id, CSRF: csrf}})
 }
 
 // handleDevLoopDecideConfirm: POST /devloop/decide/confirm.
@@ -730,6 +772,9 @@ func (h *Handlers) auditDecidePage(r *http.Request, user *auth.User, id auth.Ide
 		actor = user.ID
 	}
 	params := map[string]string{"approval_ref": c.bind.ApprovalRef, "provider": id.Provider, "subject": id.Subject}
+	if c.reviewState != "" {
+		params["review_mode"], params["review_state"], params["review_job_id"] = "observe", c.reviewState, c.reviewJobID
+	}
 	if len(c.amr) > 0 {
 		params["amr"] = strings.Join(c.amr, ",")
 	}
@@ -749,4 +794,37 @@ func (h *Handlers) auditDecidePage(r *http.Request, user *auth.User, id auth.Ide
 		slog.Info("devloop decide: page outcome", "workflow", c.workflowID, "approval_ref", c.bind.ApprovalRef,
 			"status", status, "reason", msg)
 	}
+}
+
+type decideReviewResult struct {
+	Digest, Model, ReviewedAt string
+	Criteria, Findings        []collabPageBlock
+}
+type decideReviewPanel struct {
+	Title, Reason    string
+	Review, Previous *decideReviewResult
+	Current          bool
+}
+
+func renderDecideReview(p *proposalreview.Panel) *decideReviewPanel {
+	if p == nil {
+		return nil
+	}
+	format := func(j *proposalreview.Job) *decideReviewResult {
+		if j == nil {
+			return nil
+		}
+		r := &decideReviewResult{Digest: j.Digest, Model: j.Model}
+		if j.ReviewedAt != nil {
+			r.ReviewedAt = j.ReviewedAt.UTC().Format(time.RFC3339)
+		}
+		for _, c := range j.Criteria {
+			r.Criteria = append(r.Criteria, collabPageBlock{Heading: c.ID + " (" + c.Status + ")", Segments: collabSegments(c.Reason)})
+		}
+		for _, f := range j.Findings {
+			r.Findings = append(r.Findings, collabPageBlock{Heading: f.Severity, Segments: collabSegments(f.Message)})
+		}
+		return r
+	}
+	return &decideReviewPanel{Title: p.Title, Reason: p.Reason, Current: p.Current, Review: format(p.Review), Previous: format(p.Previous)}
 }

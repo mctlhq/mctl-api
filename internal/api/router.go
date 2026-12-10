@@ -29,6 +29,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/agentregistry"
 	"github.com/mctlhq/mctl-api/internal/alerts"
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/decisions"
 	"github.com/mctlhq/mctl-api/internal/delegation"
@@ -41,6 +42,7 @@ import (
 	mctlmcp "github.com/mctlhq/mctl-api/internal/mcp"
 	"github.com/mctlhq/mctl-api/internal/openapi"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/reviewstore"
 	"github.com/mctlhq/mctl-api/internal/roadmap"
 	"github.com/mctlhq/mctl-api/internal/securityfindings"
@@ -344,6 +346,18 @@ type Options struct {
 	// set and Connect.Collab nil, the collaboration REST handler is mounted
 	// into the Connect router's Collab slot. Nil mounts nothing.
 	CollabStore CollabStore
+	// CollabSnapshots serves the published-snapshot routes of the
+	// collaboration surface (mctl-api#1231). Nil mounts none. It has no effect
+	// without CollabStore.
+	CollabSnapshots collab.SnapshotService
+	// CollabInbox serves the question-inbox routes of the collaboration
+	// surface (mctl-api#1232). Nil mounts none. It has no effect without
+	// CollabStore.
+	CollabInbox collab.InboxService
+	// CollabPages configures the trusted decide pages of Agent Connect
+	// (mctl-api#1238). With Connect set and Connect.Pages nil, and every
+	// field complete, the pages are mounted into the Connect router.
+	CollabPages *CollabPagesOptions
 	// IssueWorkItemTenant is the tenant whose work item a submitted
 	// issue-investigator run is recorded on when the caller names none. ""
 	// means DefaultIssueWorkItemTenant.
@@ -421,7 +435,8 @@ type Options struct {
 	Decisions *decisions.Store
 	// ReviewStore is the durable review-receipt store (mctl-api#897).
 	// Optional — nil makes every /api/v1/review-* route answer 503.
-	ReviewStore *reviewstore.Store
+	ReviewStore    *reviewstore.Store
+	ProposalReview *proposalreview.Service
 	// ReviewWorkerIngestEnabled opens POST /api/v1/review-receipts to
 	// review-scoped agent run tokens (mctl-api#917). Default false: the route
 	// answers 501 and reads no body.
@@ -525,6 +540,12 @@ func NewRouter(opts Options) http.Handler {
 		// Copy, so the caller's ConnectRoutes is not mutated.
 		c := *opts.Connect
 		c.Collab = h.collabRoutes(opts.CollabStore)
+		opts.Connect = &c
+		h.opts = opts
+	}
+	if opts.Connect != nil && opts.Connect.Pages == nil && opts.CollabPages.enabled() {
+		c := *opts.Connect
+		c.Pages = h.collabPageRoutes()
 		opts.Connect = &c
 		h.opts = opts
 	}

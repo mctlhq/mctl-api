@@ -15,7 +15,10 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -25,7 +28,34 @@ import (
 	"github.com/go-chi/httprate"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/jcs"
+	mctlmcp "github.com/mctlhq/mctl-api/internal/mcp"
 )
+
+// ConnectRequestTimeout is the context deadline of an authenticated Connect
+// request. The Connect tools' loopback deadline stays below it.
+const ConnectRequestTimeout = 30 * time.Second
+
+// Bounds of one POST /mcp on the Connect host. A caller's body is held and
+// decoded several times on its way to the REST route, so its size alone does
+// not bound what it costs: the number of JSON values is bounded too, and only a
+// few large bodies are worked on at once.
+const (
+	connectMCPBodyLimit = 2 << 20
+	// connectMCPMaxValues is far above any tool call (the largest, a stage of
+	// 20 documents or a reply with 20 citations, has a few hundred values).
+	connectMCPMaxValues = 10_000
+	// A body over connectMCPLargeBody needs one of connectMCPLargeSlots,
+	// which the whole process shares, until it has been answered.
+	connectMCPLargeBody  = 128 << 10
+	connectMCPLargeSlots = 2
+)
+
+// connectAnswerBudget is how long after the request reached the Connect router
+// a tool's loopback call must have ended. The server's WriteTimeout runs from
+// the end of the request headers, so authentication and a slow upload use the
+// same time; the rest of ServerWriteTimeout is left for writing the answer.
+const connectAnswerBudget = ServerWriteTimeout - 3*time.Second
 
 // ConnectRoutes is the Agent Connect surface (mctl-api#1230, slice #1236). It
 // is dark: the reserved host connect.mctl.ai is always served by the Connect
@@ -44,6 +74,8 @@ type ConnectRoutes struct {
 	Collab http.Handler
 	// Pages serves /collab/*; nil answers 404.
 	Pages http.Handler
+	// AnswerBudget replaces connectAnswerBudget when positive (tests).
+	AnswerBudget time.Duration
 }
 
 // connectHostRouter serves through the Connect host wrapper and still exposes
@@ -98,7 +130,13 @@ func connectUnavailable(w http.ResponseWriter) {
 func (h *Handlers) connectRouter() http.Handler {
 	opts := h.opts
 	c := opts.Connect
+	budget := c.AnswerBudget
+	if budget <= 0 {
+		budget = connectAnswerBudget
+	}
 	r := chi.NewRouter()
+	// First, so that the time the other middleware takes counts.
+	r.Use(connectAnswerBy(budget))
 	r.Use(middleware.RequestID)
 	r.Use(clientMetaMiddleware(opts.TrustedProxyCIDRs))
 	r.Use(middleware.Recoverer)
@@ -122,15 +160,18 @@ func (h *Handlers) connectRouter() http.Handler {
 			r.Use(opts.AuthMiddleware)
 		}
 		r.Use(connectHostAudienceGate)
-		r.Use(middleware.Timeout(30 * time.Second))
+		r.Use(middleware.Timeout(ConnectRequestTimeout))
 	}
 	r.Group(func(r chi.Router) {
 		authed(r)
-		mcpH := c.MCP
-		if mcpH == nil {
+		var mcpH, mcpPost http.Handler
+		if c.MCP == nil {
 			mcpH = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { connectUnavailable(w) })
+			mcpPost = mcpH
+		} else {
+			mcpH, mcpPost = c.MCP, connectMCPRawInput(c.MCP)
 		}
-		r.Post("/mcp", mcpH.ServeHTTP)
+		r.Post("/mcp", mcpPost.ServeHTTP)
 		r.Get("/mcp", mcpH.ServeHTTP)
 		r.Delete("/mcp", mcpH.ServeHTTP)
 		collab := c.Collab
@@ -150,6 +191,79 @@ func (h *Handlers) connectRouter() http.Handler {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 	})
 	return r
+}
+
+// connectAnswerBy records until when the Connect tools of this request may wait
+// for their loopback call. It is not a deadline of the request itself, so the
+// answer that reports a missed one can still be written.
+func connectAnswerBy(budget time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(mctlmcp.WithConnectAnswerBy(r.Context(), time.Now().Add(budget))))
+		})
+	}
+}
+
+// connectMCPRawInput checks the raw bytes of a POST /mcp before any decoder
+// sees them. mcp-go decodes with encoding/json, which silently replaces
+// invalid UTF-8 and lone surrogates with U+FFFD, and the Connect tools then
+// re-marshal the altered text; it also reports a failed body read as a JSON-RPC
+// parse error. So the body is read here under its limit, refused unless it is
+// strict JSON, and handed on byte for byte.
+//
+// The check is jcs.Validate: the verdict of jcs.Canonicalize without its tree
+// and output. A large body is read past connectMCPLargeBody, checked and
+// served only while it holds a slot; with none free it is 503 collab_busy and
+// nothing of it has been applied.
+func connectMCPRawInput(next http.Handler) http.Handler {
+	slots := make(chan struct{}, connectMCPLargeSlots)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := http.MaxBytesReader(w, r.Body, connectMCPBodyLimit)
+		var buf bytes.Buffer
+		_, err := buf.ReadFrom(io.LimitReader(body, connectMCPLargeBody+1))
+		if err == nil && buf.Len() > connectMCPLargeBody {
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			default:
+				w.Header().Set("Retry-After", "1")
+				writeErrorCode(w, http.StatusServiceUnavailable, collabCodeBusy,
+					"too many large requests are in progress; this one was not applied, retry shortly", nil)
+				return
+			}
+			// Sized once for the limit: growing by doubling allocates the
+			// body several times over.
+			buf.Grow(connectMCPBodyLimit - buf.Len() + bytes.MinRead)
+			_, err = buf.ReadFrom(body)
+		}
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErrorCode(w, http.StatusRequestEntityTooLarge, "collab_content_too_large",
+				"the request body exceeds 2 MiB", nil)
+			return
+		}
+		if err != nil {
+			// A partial body is not a shorter body.
+			writeErrorCode(w, http.StatusBadRequest, collabCodeInvalid, "the request body could not be read", nil)
+			return
+		}
+		raw := buf.Bytes()
+		// The jcs errors are fixed reasons and carry none of the input.
+		err = jcs.Validate(raw, connectMCPMaxValues)
+		if errors.Is(err, jcs.ErrTooManyValues) {
+			writeErrorCode(w, http.StatusRequestEntityTooLarge, "collab_content_too_large",
+				"the request body has more than 10000 JSON values", nil)
+			return
+		}
+		if err != nil {
+			writeErrorCode(w, http.StatusBadRequest, collabCodeInvalid,
+				"the request body is not strict JSON: "+err.Error(), nil)
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		r.ContentLength = int64(len(raw))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // handleConnectResourceMeta is the RFC 9728 document of the Connect host,

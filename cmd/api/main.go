@@ -61,6 +61,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/ghactions"
 	"github.com/mctlhq/mctl-api/internal/ghtoken"
 	"github.com/mctlhq/mctl-api/internal/gitops"
+	"github.com/mctlhq/mctl-api/internal/gitopshead"
 	"github.com/mctlhq/mctl-api/internal/glovo"
 	"github.com/mctlhq/mctl-api/internal/glovo/scope"
 	"github.com/mctlhq/mctl-api/internal/glovobasket"
@@ -74,6 +75,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/operations"
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 	"github.com/mctlhq/mctl-api/internal/principals"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/reviewstore"
 	"github.com/mctlhq/mctl-api/internal/roadmap"
 	"github.com/mctlhq/mctl-api/internal/securityfindings"
@@ -1475,12 +1477,20 @@ func main() {
 		stopSignals()
 		os.Exit(1)
 	}
-	connectRoutes, err := configureConnect(oauthServer, glovoBasketRoutes, mcpSrv.NewConnectStreamableHTTPHandler())
+	// Agent Connect collaboration (mctl-api#1245, #1231): dark unless
+	// COLLAB_ENABLED is exactly true. A store that fails to build is recorded
+	// by initStore (so /readyz reports not ready) and keeps Connect not ready.
+	connect, err := wireCollab(rootCtx, collabDeps{
+		Config: cfg, Env: collabEnvFromLookup(os.LookupEnv), OAuth: oauthServer, Basket: glovoBasketRoutes,
+		MCP: mcpSrv, Roles: gitReader, Principals: principalResolver, Authz: principalAuthz,
+		Flow: oauthFlowStore(oauthServer), Failures: storeFailures,
+	})
 	if err != nil {
 		slog.Error("invalid configuration", "error", err)
 		stopSignals()
 		os.Exit(1)
 	}
+	defer connect.Close()
 	glovoBasketJoinRoutes, gbjErr := configureGlovoBasketJoin(os.LookupEnv, basketJoinDeps)
 	if gbjErr != nil {
 		slog.Error("glovo basket join disabled", "error", gbjErr)
@@ -1561,7 +1571,36 @@ func main() {
 		slog.Info("glovo access notifications enabled", "owner_card", true, "emails", glovoNotifier.Recipient != nil)
 		go glovoNotifier.Run(rootCtx)
 	}
-	router := mctlapi.NewRouter(mctlapi.Options{
+	proposalReviewConfig, proposalReviewConfigErr := proposalreview.ParseConfig(
+		os.Getenv("PROPOSAL_REVIEW_MODE"), os.Getenv("PROPOSAL_REVIEW_REPOS"), os.Getenv("PROPOSAL_REVIEW_LABEL"),
+		os.Getenv("PROPOSAL_REVIEW_INITIATOR_PRINCIPALS"), os.Getenv("PROPOSAL_REVIEW_INITIATOR_GITHUB_IDS"))
+	if proposalReviewConfigErr != nil {
+		slog.Error("proposal review mode disabled", "error", proposalReviewConfigErr)
+	}
+	var proposalReviewStore *proposalreview.Store
+	if evidenceDBURL != "" && workItemsStore != nil && devLoopClient != nil {
+		reviewCtx, cancel := context.WithTimeout(rootCtx, 5*time.Second)
+		ps, err := proposalreview.NewStore(reviewCtx, evidenceDBURL)
+		cancel()
+		if err != nil {
+			slog.Warn("proposal review store unavailable", "error", err)
+		} else {
+			proposalReviewStore = ps
+			defer ps.Close()
+		}
+	}
+	var proposalReviewItems proposalreview.WorkItems
+	if workItemsStore != nil {
+		proposalReviewItems = workItemsStore
+	}
+	proposalReview := proposalreview.NewService(proposalReviewConfig, proposalReviewStore, proposalReviewItems, devLoopClient,
+		&gitopshead.Resolver{Token: gitOpsTokenSource(), Repository: "mctlhq/mctl-gitops", Branch: "main"},
+		proposalreview.NewGitHub(gitOpsTokenSource()))
+	if proposalReview.Observing() && proposalReviewStore != nil {
+		go proposalReview.Run(rootCtx)
+	}
+
+	options := mctlapi.Options{
 		Signup:                         signup,
 		GlovoC2KillSwitch:              glovoC2Kill,
 		Registry:                       registry,
@@ -1623,6 +1662,7 @@ func main() {
 		CodeScanningIngester:           codeScanningIngester,
 		Decisions:                      decisionStore,
 		ReviewStore:                    reviewStore,
+		ProposalReview:                 proposalReview,
 		ReviewWorkerIngestEnabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("REVIEW_WORKER_INGEST_ENABLED")), "true"),
 		DomainStore:                    domainStore,
 		DomainVerifier:                 domainVerifier,
@@ -1651,7 +1691,6 @@ func main() {
 		GlovoAllowlist:              glovoAllowlist(glovoStore),
 		Glovo:                       glovoRoutes,
 		GlovoBasket:                 glovoBasketRoutes,
-		Connect:                     connectRoutes,
 		GlovoControl:                glovoControlRoutes,
 		GlovoJoin:                   glovoJoinRoutes,
 		GlovoBasketJoin:             glovoBasketJoinRoutes,
@@ -1680,7 +1719,9 @@ func main() {
 		GitHubEventNotify:           githubEventNotify(githubEventRelay),
 		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
 		TrustedProxyCIDRs:           trustedProxies,
-	})
+	}
+	connect.apply(&options)
+	router := mctlapi.NewRouter(options)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -2053,6 +2094,13 @@ type config struct {
 	// carry a principal id at all; principal mode refuses to boot without.
 	PrincipalsDisabled    bool
 	PrincipalDBConfigured bool
+	// CollabEnabled and CollabDBConfigured are COLLAB_ENABLED=true and
+	// whether COLLAB_DB_URL resolves to a valid URL (mctl-api#1245). There is
+	// no AUDIT_DB_URL fallback. CollabDBSharesAudit is true when that URL names
+	// the same database as AUDIT_DB_URL, which is refused.
+	CollabEnabled       bool
+	CollabDBConfigured  bool
+	CollabDBSharesAudit bool
 	// SignupPublicWorkspaces is SIGNUP_PUBLIC_WORKSPACES: exactly "true"
 	// lets the public signup flow reserve a workspace for a customer the
 	// creation allowlist ("*") let in. Off, an open allowlist creates a
@@ -2115,6 +2163,8 @@ func loadConfig() config {
 		slog.Warn("OAUTH_ALLOWED_REDIRECT_URIS not set, using default common tool redirect URIs")
 	}
 
+	// Read once: collabEnvFromLookup logs when COLLAB_DB_URL is invalid.
+	collabCfg := collabEnvFromLookup(os.LookupEnv)
 	return config{
 		Port:                                envOr("PORT", "8080"),
 		GitOpsRepoURL:                       envOr("GITOPS_REPO_URL", "https://github.com/mctlhq/mctl-gitops.git"),
@@ -2201,6 +2251,9 @@ func loadConfig() config {
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
 		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
+		CollabEnabled:                       collabCfg.Enabled,
+		CollabDBConfigured:                  collabCfg.DBURL != "",
+		CollabDBSharesAudit:                 collabCfg.SharesAuditDB,
 	}
 }
 
@@ -2438,6 +2491,12 @@ func (c config) validate() error {
 	}
 	if err := c.validatePrincipalMode(mode); err != nil {
 		return err
+	}
+	if c.CollabEnabled && !c.CollabDBConfigured {
+		return errors.New("COLLAB_ENABLED=true needs its own COLLAB_DB_URL (a valid postgres URL; AUDIT_DB_URL is never used as a fallback)")
+	}
+	if c.CollabEnabled && c.CollabDBSharesAudit {
+		return errors.New("COLLAB_DB_URL names the same database as AUDIT_DB_URL; the collab_* tables need their own database")
 	}
 	gate, err := mctlmcp.ParseAgentReceiptGateMode(c.AgentReceiptGateRaw)
 	if err != nil {

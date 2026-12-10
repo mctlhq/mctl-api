@@ -18,9 +18,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -50,6 +52,7 @@ const (
 	collabCodeWrongRecip    = "collab_wrong_recipient"
 	collabCodeInvalid       = "collab_invalid"
 	collabCodeRateLimited   = "collab_rate_limited"
+	collabCodeBusy          = "collab_busy"
 	collabCodeRoleForbidden = "tenant_role_forbidden"
 )
 
@@ -125,6 +128,11 @@ type collabAuditFields struct {
 }
 
 func (h *Handlers) auditCollab(r *http.Request, user *auth.User, op, status string, f collabAuditFields) {
+	h.logAudit(r, collabAuditEntry(r, user, op, status, f))
+}
+
+// collabAuditEntry is the row of one collaboration operation.
+func collabAuditEntry(r *http.Request, user *auth.User, op, status string, f collabAuditFields) audit.Entry {
 	params := map[string]string{}
 	set := func(k, v string) {
 		if v != "" {
@@ -152,7 +160,7 @@ func (h *Handlers) auditCollab(r *http.Request, user *auth.User, op, status stri
 		risk = operations.RiskLow
 	}
 	e := audit.Entry{
-		Operation:   "collab." + op,
+		Operation:   collabAuditPrefix + op,
 		Parameters:  params,
 		Status:      status,
 		RiskLevel:   string(risk),
@@ -161,7 +169,40 @@ func (h *Handlers) auditCollab(r *http.Request, user *auth.User, op, status stri
 	if user != nil {
 		e.UserID = user.ID
 	}
-	h.logAudit(r, e)
+	return e
+}
+
+// collabAuditPrefix starts the operation of every collaboration audit row.
+const collabAuditPrefix = audit.CollabOperationPrefix
+
+// collabAuditReader is what u may see of the collaboration audit rows. Such a
+// row names no tenant, so the tenant rule alone would take it for a platform
+// row and show every user who read whose data. Only a platform admin and the
+// principals the row names see it.
+func collabAuditReader(u *auth.User) audit.CollabReader {
+	return audit.CollabReader{All: u.IsAdmin(), Principal: u.PrincipalID()}
+}
+
+// collabServedEntry is e as GET /audit serves it to u. A collaboration row is
+// read by every principal it names, but what it records about the request, the
+// client's address, user agent and request id, is the caller's own: only the
+// caller and a platform admin are served it. The same holds for whether a list
+// of shared snapshots was truncated, which says something about the owners the
+// row does not name.
+func collabServedEntry(u *auth.User, e audit.Entry) audit.Entry {
+	if !strings.HasPrefix(e.Operation, collabAuditPrefix) || u.IsAdmin() {
+		return e
+	}
+	if prn := u.PrincipalID(); prn != "" && e.Parameters["caller_principal"] == prn {
+		return e
+	}
+	e.ClientIP, e.UserAgent, e.RequestID = "", "", ""
+	if e.Operation == collabAuditPrefix+"snapshot.list" {
+		// The stored row is not changed.
+		e.Parameters = maps.Clone(e.Parameters)
+		delete(e.Parameters, "truncated")
+	}
+	return e
 }
 
 // collabCaller runs decideCollabCaller on the verified user and answers and
@@ -233,6 +274,42 @@ func collabErrorCode(err error, res collabResource, signerCode string) (int, str
 		return http.StatusConflict, "collab_limit_members"
 	case errors.Is(err, collab.ErrOwnerRoleUnavailable):
 		return http.StatusServiceUnavailable, collabCodeRoleUnavail
+	case errors.Is(err, collab.ErrAccessDenied):
+		return http.StatusForbidden, "collab_access_denied"
+	case errors.Is(err, collab.ErrBusy):
+		return http.StatusServiceUnavailable, collabCodeBusy
+	case errors.Is(err, collab.ErrSnapshotNotFound):
+		return http.StatusNotFound, "collab_snapshot_not_found"
+	case errors.Is(err, collab.ErrSnapshotSuperseded):
+		return http.StatusConflict, "collab_snapshot_superseded"
+	case errors.Is(err, collab.ErrSnapshotUnavailable):
+		return http.StatusServiceUnavailable, "collab_snapshot_unavailable"
+	case errors.Is(err, collab.ErrDigestMismatch):
+		return http.StatusConflict, "collab_digest_mismatch"
+	case errors.Is(err, collab.ErrUnsafePath):
+		return http.StatusUnprocessableEntity, "collab_unsafe_path"
+	case errors.Is(err, collab.ErrProhibitedContent):
+		return http.StatusUnprocessableEntity, "collab_prohibited_content"
+	case errors.Is(err, collab.ErrContentTooLarge):
+		return http.StatusRequestEntityTooLarge, "collab_content_too_large"
+	case errors.Is(err, collab.ErrLimitSnapshots):
+		return http.StatusConflict, "collab_limit_snapshots"
+	case errors.Is(err, collab.ErrRequestNotFound):
+		return http.StatusNotFound, "collab_request_not_found"
+	case errors.Is(err, collab.ErrRequestClaimed):
+		return http.StatusConflict, "collab_request_claimed"
+	case errors.Is(err, collab.ErrStaleFence):
+		return http.StatusConflict, "collab_stale_fence"
+	case errors.Is(err, collab.ErrRequestClosed):
+		return http.StatusConflict, "collab_request_closed"
+	case errors.Is(err, collab.ErrAuthorityLost):
+		return http.StatusConflict, "collab_authority_lost"
+	case errors.Is(err, collab.ErrCitationInvalid):
+		return http.StatusUnprocessableEntity, "collab_citation_invalid"
+	case errors.Is(err, collab.ErrLimitRequests):
+		return http.StatusTooManyRequests, "collab_limit_requests"
+	case errors.Is(err, collab.ErrHopLimit):
+		return http.StatusConflict, "collab_hop_limit"
 	}
 	return http.StatusServiceUnavailable, collabCodeStoreUnavail
 }
@@ -273,6 +350,13 @@ func (h *Handlers) collabRoutes(store CollabStore) http.Handler {
 		r.Delete("/grants/{id}", a.revokeGrant)
 		r.Get("/projects/{id}/access", a.access)
 		r.Get("/identity", a.identity)
+		// A feature without its service registers no route.
+		if svc := h.opts.CollabSnapshots; svc != nil {
+			a.mountSnapshots(r, svc)
+		}
+		if svc := h.opts.CollabInbox; svc != nil {
+			a.mountInbox(r, svc)
+		}
 	})
 	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})

@@ -26,15 +26,22 @@
 // Serialization: every mutation of an existing project first takes the
 // project row with SELECT ... FOR UPDATE, then changes child rows with one
 // compare-and-set UPDATE. Lock order is: the per-owner advisory lock (project
-// creation only), or one project row followed by its child rows. Nothing
-// takes two project locks.
+// creation only), or the ask principal advisory locks in sorted order (asks
+// only), then one project row, then the ask admission advisory lock (asks
+// exclusive, steps on a running request shared), then child rows of that
+// project (see fence.go). Nothing takes two project locks.
 //
 // Revision rule: authority_revision starts at 1 and is incremented by exactly
 // one, in the same transaction, by a grant revoke, a member removal or leave,
 // an invitation revoke and a project archive. Every state change appends one
 // collab_events row carrying revision_after.
 //
+// Fence: Access is a point-in-time decision that takes no lock. Every
+// operation that releases protected content or changes snapshot or request
+// state runs inside withFence (fence.go) and decides again under the project
+// row lock.
+//
 // Slice boundary: this package has no HTTP, OAuth, MCP or cmd/api wiring. The
 // store trusts the already-verified principal and tenant arguments it is
-// given; Access is the single fence later slices call.
+// given.
 package collab

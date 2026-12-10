@@ -48,6 +48,12 @@ func (f *fakeRoles) MemberRolesForPrincipal(tenant, principalID string) ([][]str
 	return f.roles, f.err
 }
 
+func (f *fakeRoles) LoadPrincipalMembership() {}
+
+func (f *fakeRoles) LoadedMemberRolesForPrincipal(tenant, principalID string) ([][]string, error) {
+	return f.MemberRolesForPrincipal(tenant, principalID)
+}
+
 func (f *fakeRoles) set(roles [][]string, err error) {
 	f.mu.Lock()
 	f.roles, f.err = roles, err
@@ -58,6 +64,9 @@ func newEnv(t *testing.T) *testEnv {
 	t.Helper()
 	conn := os.Getenv("TEST_DATABASE_URL")
 	if conn == "" {
+		if os.Getenv("COLLAB_E2E_REQUIRE_DB") == "1" {
+			t.Fatal("TEST_DATABASE_URL not set and COLLAB_E2E_REQUIRE_DB=1")
+		}
 		t.Skip("TEST_DATABASE_URL not set; skipping Postgres-backed collab test")
 	}
 	e := &testEnv{t: t, roles: &fakeRoles{roles: [][]string{{"owner"}}}}
