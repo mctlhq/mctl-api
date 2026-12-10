@@ -22,7 +22,7 @@ Go REST API + MCP server. Control plane for the mctl platform.
 
 ## Key Paths
 - `cmd/api/main.go` — entrypoint, env var defaults
-- `internal/mcp/server.go` — MCP tool definitions
+- `internal/mcp/server.go` — MCP server setup and tool registration (`NewMCPServer`); tool definitions live in `internal/mcp/tools_<domain>.go` and other files of the package, the upstream HTTP helpers in `internal/mcp/api_client.go`
 - `internal/api/router.go` — route definitions
 - `internal/auth/` — triple-token auth (GitHub, Dex, OAuth)
 - `helm/` — Helm chart for deployment
