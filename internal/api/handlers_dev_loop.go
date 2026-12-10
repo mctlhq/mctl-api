@@ -425,7 +425,9 @@ func (h *Handlers) StartDevLoopWorkflow(w http.ResponseWriter, r *http.Request) 
 	if user.IsOrchestratorDevLoop() {
 		start = startDevLoopWithoutRestart
 	}
-	result := start(r.Context(), h.opts.TemporalClient, body.IssueURL, workflowID)
+	startCtx, marker := h.proposalReviewStartContext(r.Context(), user)
+	result := start(startCtx, h.opts.TemporalClient, body.IssueURL, workflowID)
+	h.recordProposalReviewStart(r.Context(), user, marker, workflowID, result)
 	auditParams["outcome"] = result.Outcome
 
 	switch result.Outcome {
