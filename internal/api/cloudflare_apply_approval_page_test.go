@@ -35,7 +35,17 @@ func (g *pageApplyGit) OpenPullRequest(context.Context, portalallowlist.Snapshot
 	return "", portalallowlist.ErrGitUnavailable
 }
 
-func (g *pageApplyGit) Vendored(context.Context) ([]byte, error) {
+func (g *pageApplyGit) Vendored(context.Context) (portalallowlist.Vendored, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return portalallowlist.Vendored{
+		Commit: strings.Repeat("6", 40), Content: append([]byte(nil), g.vendored...),
+		Sources:  []byte(`{"servers":{"api":{"repo":"mctlhq/mctl-api","path":"docs/portal-allowlist.json","ref":"main","sha":"` + strings.Repeat("5", 40) + `"}}}`),
+		Baseline: []byte(`{"servers":{"api":{"tools_enabled":1,"enabled_tools":["mctl_list_tenants"]}}}`),
+	}, nil
+}
+
+func (g *pageApplyGit) SourceAt(context.Context, string) ([]byte, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return append([]byte(nil), g.vendored...), nil
@@ -92,7 +102,7 @@ func TestCloudflareApplyPageShowsTheDiffAndWaitsForGitops(t *testing.T) {
 
 func TestCloudflareApplyPageDispatchesWhenVendored(t *testing.T) {
 	e := newCloudflareApplyPageEnv(t)
-	raw := []byte("the approved allowlist bytes\n")
+	raw := []byte(`{"tools":[{"name":"mctl_list_tenants","enabled":true},{"name":"mctl_whoami","enabled":false}]}`)
 	e.git.vendored = raw
 	id := e.pendingApply(t, string(raw))
 	_, ck, form := e.signIn(id, deciderClaims())

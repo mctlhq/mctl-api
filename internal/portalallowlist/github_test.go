@@ -200,25 +200,6 @@ func TestOpenPullRequestNamesAMissingAppPermission(t *testing.T) {
 	}
 }
 
-func TestVendoredReadsTheGitOpsFile(t *testing.T) {
-	want := []byte("{}\n")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.Contains(r.URL.Path, "/mctl-gitops/contents/infrastructure/cloudflare/portal/allowlists/api.json") {
-			t.Errorf("path %s", r.URL.Path)
-		}
-		if r.URL.Query().Get("ref") != "main" {
-			t.Errorf("ref %q", r.URL.Query().Get("ref"))
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(want)})
-	}))
-	defer srv.Close()
-	c := &Client{Token: func() (string, error) { return "tok", nil }, BaseURL: srv.URL, HTTP: srv.Client()}
-	got, err := c.Vendored(context.Background())
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("vendored %q %v", got, err)
-	}
-}
-
 func TestCurrentReadsTheFileAtMain(t *testing.T) {
 	commit := strings.Repeat("a", 40)
 	tree := strings.Repeat("b", 40)

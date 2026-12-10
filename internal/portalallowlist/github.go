@@ -141,12 +141,6 @@ func (c *Client) Current(ctx context.Context) (Snapshot, error) {
 	return Snapshot{Content: content, Commit: head.SHA, Tree: head.Commit.Tree.SHA}, nil
 }
 
-// Vendored reads the copy on mctl-gitops main. A missing file is an error,
-// not an empty allowlist: dispatch must not treat "unreadable" as "matches".
-func (c *Client) Vendored(ctx context.Context) ([]byte, error) {
-	return c.fileAt(ctx, GitOpsRepository, VendoredPath, "main")
-}
-
 func (c *Client) fileAt(ctx context.Context, repo, path, ref string) ([]byte, error) {
 	if strings.Contains(path, "..") || strings.HasPrefix(path, "/") {
 		return nil, fmt.Errorf("%w: path %q", ErrGitUnavailable, path)

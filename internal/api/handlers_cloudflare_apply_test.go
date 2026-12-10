@@ -39,6 +39,9 @@ type fakeAllowlistGit struct {
 	opened   []byte
 	prURL    string
 	vendored []byte
+	sources  string            // empty: names sourceCommit
+	baseline string            // empty: names both fixture tools
+	sourceAt map[string][]byte // empty: the vendored bytes
 	opens    int
 	permErr  bool
 	branch   bool
@@ -67,10 +70,39 @@ func (f *fakeAllowlistGit) OpenPullRequest(_ context.Context, _ portalallowlist.
 	return f.prURL, nil
 }
 
-func (f *fakeAllowlistGit) Vendored(context.Context) ([]byte, error) {
+const (
+	sourceCommit  = "5555555555555555555555555555555555555555"
+	gitopsCommit  = "6666666666666666666666666666666666666666"
+	goodSources   = `{"servers":{"api":{"repo":"mctlhq/mctl-api","path":"docs/portal-allowlist.json","ref":"main","sha":"` + sourceCommit + `"}}}`
+	goodBaseline  = `{"servers":{"api":{"tools_enabled":2,"enabled_tools":["mctl_deploy_service","mctl_list_tenants"]}}}`
+	staleBaseline = `{"servers":{"api":{"tools_enabled":1,"enabled_tools":["mctl_deploy_service"]}}}`
+)
+
+func (f *fakeAllowlistGit) Vendored(context.Context) (portalallowlist.Vendored, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]byte(nil), f.vendored...), nil
+	v := portalallowlist.Vendored{Commit: gitopsCommit, Content: append([]byte(nil), f.vendored...),
+		Sources: []byte(goodSources), Baseline: []byte(goodBaseline)}
+	if f.sources != "" {
+		v.Sources = []byte(f.sources)
+	}
+	if f.baseline != "" {
+		v.Baseline = []byte(f.baseline)
+	}
+	return v, nil
+}
+
+func (f *fakeAllowlistGit) SourceAt(_ context.Context, commit string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.sourceAt == nil {
+		return append([]byte(nil), f.vendored...), nil
+	}
+	b, ok := f.sourceAt[commit]
+	if !ok {
+		return nil, portalallowlist.ErrGitUnavailable
+	}
+	return b, nil
 }
 
 func (f *fakeAllowlistGit) setVendored(b []byte) {
@@ -286,6 +318,83 @@ func TestCloudflareApplyFailedDispatchReturnsTheGrant(t *testing.T) {
 	assertStatus(t, w, http.StatusOK)
 	if f.dispatch.count() != 2 {
 		t.Fatalf("retry dispatches %d, want 2 (the failed one and the accepted one)", f.dispatch.count())
+	}
+}
+
+// The vendored bytes match, but gitops main does not stand behind them: the
+// decision is kept and nothing is dispatched until it does.
+func TestCloudflareApplyDispatchNeedsProvenanceAndBaseline(t *testing.T) {
+	f := newAllowlistFixture(t)
+	w := postAsRaw(t, f.router, "/api/v1/release/grants", allowlistBody(), adminUser)
+	assertStatus(t, w, http.StatusCreated)
+	id := decodeJSON(t, w)["grant_id"].(string)
+	a, err := f.wi.ActionApproval(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.wi.DecideCloudflareApplyApproval(context.Background(), workitems.ReleaseDecisionInput{
+		ID: id, DecidedBy: "oidc:owner", DecidedByPrincipalID: "prn_owner", Approve: true,
+		Evidence: workitems.ReleaseEvidence{Schema: workitems.ReleaseEvidenceSchema, ArgsDigest: a.ArgsDigest,
+			Issuer: "https://auth.example", Subject: "owner", ClientID: "release-page", AuthTime: 1_800_000_000, AMR: []string{"mfa"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	opened := f.git.openedBytes()
+	f.git.setVendored(opened)
+	for _, c := range []struct {
+		name, sources, baseline string
+		sourceAt                map[string][]byte
+		status                  int
+		code                    string
+	}{
+		{name: "no source entry", sources: `{"servers":{}}`, status: http.StatusConflict, code: "cloudflare_apply_provenance"},
+		{name: "source commit carries other bytes", sourceAt: map[string][]byte{sourceCommit: []byte(allowlistFixtureJSON)},
+			status: http.StatusConflict, code: "cloudflare_apply_provenance"},
+		{name: "source commit unreadable", sourceAt: map[string][]byte{}, status: http.StatusServiceUnavailable, code: "cloudflare_apply_unavailable"},
+		{name: "baseline not widened", baseline: staleBaseline, status: http.StatusConflict, code: "cloudflare_apply_baseline"},
+	} {
+		f.git.sources, f.git.baseline, f.git.sourceAt = c.sources, c.baseline, c.sourceAt
+		w := postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+		if w.Code != c.status || !strings.Contains(w.Body.String(), c.code) {
+			t.Errorf("%s: %d %s", c.name, w.Code, w.Body)
+		}
+		if n, st := f.dispatch.count(), allowlistState(t, f, id); n != 0 || st != workitems.ApprovalApproved {
+			t.Fatalf("%s: %d dispatches, state %s", c.name, n, st)
+		}
+	}
+	f.git.sources, f.git.baseline, f.git.sourceAt = "", "", map[string][]byte{sourceCommit: opened}
+	w = postAsRaw(t, f.router, "/api/v1/release/grants/"+id+"/execute", map[string]any{}, adminUser)
+	assertStatus(t, w, http.StatusOK)
+	if f.dispatch.count() != 1 || !strings.Contains(w.Body.String(), gitopsCommit) {
+		t.Fatalf("converged: %d dispatches %s", f.dispatch.count(), w.Body)
+	}
+}
+
+// Dark: without the options the execute route is not mounted, and the kind
+// is refused even where release grants keep the shared route mounted.
+func TestCloudflareApplyGrantIsDarkByDefault(t *testing.T) {
+	f := newAllowlistFixture(t)
+	opts := mctlapi.Options{
+		Registry: operations.NewRegistry(), GitReader: &fakeGitReader{}, AuditLog: audit.NewLogger(),
+		Executor: &fakeExecutor{}, WorkItems: f.wi, WorkflowDispatcher: f.dispatch,
+	}
+	const execute = "/api/v1/release/grants/aar_01J00000000000000000000000/execute"
+	dark := mctlapi.NewRouter(opts)
+	for _, path := range []string{"/api/v1/release/grants", execute} {
+		if w := postAsRaw(t, dark, path, allowlistBody(), adminUser); w.Code != http.StatusNotFound || strings.Contains(w.Body.String(), "cloudflare_apply") {
+			t.Fatalf("%s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	opts.ReleaseGrants = &mctlapi.ReleaseGrantOptions{Resolver: &fakeReleaseResolver{}, Repositories: []string{"mctlhq/mctl-api"}, ReaderRepository: "mctlhq/mctl-gitops"}
+	shared := mctlapi.NewRouter(opts)
+	if w := postAsRaw(t, shared, "/api/v1/release/grants", allowlistBody(), adminUser); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "cloudflare_apply_not_enabled") {
+		t.Fatalf("shared route: %d %s", w.Code, w.Body)
+	}
+	if w := postAsRaw(t, shared, execute, map[string]any{}, adminUser); w.Code != http.StatusNotFound {
+		t.Fatalf("shared execute: %d %s", w.Code, w.Body)
+	}
+	if f.dispatch.count() != 0 {
+		t.Fatal("a dark server dispatched")
 	}
 }
 

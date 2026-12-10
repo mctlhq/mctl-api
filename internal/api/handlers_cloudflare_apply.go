@@ -2,8 +2,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -40,9 +38,12 @@ import (
 // before the vendored file matches would apply the previous allowlist.
 // Approving the grant records the owner's intent. The dispatch runs only
 // when infrastructure/cloudflare/portal/allowlists/api.json on gitops main
-// hashes to the approved bytes. Until then execute answers
-// cloudflare_apply_not_vendored and the grant stays approved, so the same
-// decision is spent later without asking the owner again. There is no
+// hashes to the approved bytes, sources.json names an mctl-api commit that
+// carries those same bytes, and baseline.json accepts every tool they
+// enable. Until then execute answers cloudflare_apply_not_vendored,
+// cloudflare_apply_provenance or cloudflare_apply_baseline and the grant
+// stays approved, so the same decision is spent later without asking the
+// owner again. There is no
 // background poller: a poller would dispatch from a timer with no request
 // to attribute it to. The approval page tries once, and execute (the tool's
 // second call) tries again.
@@ -57,6 +58,8 @@ const (
 	codeCloudflareApplyUnavailable  = "cloudflare_apply_unavailable"
 	codeCloudflareApplyMutating     = "cloudflare_apply_mutating_tool"
 	codeCloudflareApplyNotVendored  = "cloudflare_apply_not_vendored"
+	codeCloudflareApplyProvenance   = "cloudflare_apply_provenance"
+	codeCloudflareApplyBaseline     = "cloudflare_apply_baseline"
 	codeCloudflareApplyNotDecided   = "cloudflare_apply_not_decided"
 	codeCloudflareApplyNotEnabled   = "cloudflare_apply_not_enabled"
 	codeCloudflareApplyDispatch     = "cloudflare_apply_dispatch_failed"
@@ -74,11 +77,12 @@ const (
 )
 
 // AllowlistGit reads the source allowlist, opens its pull request, and reads
-// the vendored copy. *portalallowlist.Client implements it.
+// the vendored copy with its provenance and baseline. *portalallowlist.Client implements it.
 type AllowlistGit interface {
 	Current(ctx context.Context) (portalallowlist.Snapshot, error)
 	OpenPullRequest(ctx context.Context, snap portalallowlist.Snapshot, content []byte, title, body string) (string, error)
-	Vendored(ctx context.Context) ([]byte, error)
+	Vendored(ctx context.Context) (portalallowlist.Vendored, error)
+	SourceAt(ctx context.Context, commit string) ([]byte, error)
 }
 
 // CloudflareApplyOptions configures the cloudflare-apply grant. Nil leaves
@@ -248,7 +252,7 @@ func (h *Handlers) writeCloudflareApplyGrant(w http.ResponseWriter, r *http.Requ
 		"decided_by":       "the owner, signed in fresh with a second factor on the cloudflare-apply approval page; a bearer token cannot decide it",
 		"ordering": "Approval records the decision. cloudflare-apply.yml is dispatched only when " +
 			portalallowlist.VendoredPath + " on " + portalallowlist.GitOpsRepository +
-			" main hashes to content_sha256. Until the vendor pull request has merged, the grant stays approved and nothing is dispatched. " +
+			" main hashes to content_sha256, sources.json names the mctl-api commit those bytes came from, and baseline.json accepts them. Until the vendor pull request has merged, the grant stays approved and nothing is dispatched. " +
 			"Call again with the grant id to dispatch once it matches. The apply job still waits for the cloudflare-apply environment reviewer.",
 	}
 	if h.cloudflareApplyApproval != nil {
@@ -412,10 +416,13 @@ func (h *Handlers) spendCloudflareApply(ctx context.Context, r *http.Request, us
 	// and can start a second run; the environment reviewer is the backstop.
 	// The dispatch API returns no run id, so a run is not correlated by
 	// request id. The trade-off is written up on the pull request.
-	sum := sha256.Sum256(vendored)
-	if hex.EncodeToString(sum[:]) != grant.ContentSHA256 {
+	if portalallowlist.ContentSHA256(vendored.Content) != grant.ContentSHA256 {
 		return fail(http.StatusConflict, codeCloudflareApplyNotVendored,
 			"gitops main does not yet carry this allowlist ("+portalallowlist.VendoredPath+" hash does not match "+grant.ContentSHA256+"). The grant stays approved; dispatch once the vendor pull request has merged")
+	}
+	params["gitops_commit"] = vendored.Commit
+	if status, code, msg := checkVendored(ctx, o.Git, vendored, grant.ContentSHA256); code != "" {
+		return fail(status, code, msg+". The grant stays approved")
 	}
 	claim, err := h.opts.WorkItems.ClaimCloudflareApplyApproval(ctx, id, caller, a.IntentHash, workitems.CloudflareApplyReclaimAfter)
 	if err != nil {
@@ -455,8 +462,34 @@ func (h *Handlers) spendCloudflareApply(ctx context.Context, r *http.Request, us
 		Message: "Dispatched " + portalServerAuthWorkflow + " on main for " + portalServerAuthRoot +
 			" with allow_destroy false. Nothing has been written to Cloudflare yet: the apply job waits for a required reviewer on the cloudflare-apply environment. " +
 			"The workflow only runs on main, so the reviewer should confirm that commit still carries allowlist sha256 " + grant.ContentSHA256 +
-			" — main can move while the job waits. The dispatch returns no run id; this is the workflow's run list, not a guess at the newest run.",
+			" (checked at mctl-gitops " + vendored.Commit + ") — main can move while the job waits. The dispatch returns no run id; this is the workflow's run list, not a guess at the newest run.",
 	}
+}
+
+// checkVendored holds gitops main, whose allowlist already hashes to want,
+// to the two other things the apply relies on: sources.json names an
+// mctl-api commit carrying the same bytes, and baseline.json accepts every
+// tool they enable. Current mctl-api main is not compared, so a later change
+// there does not strand an approved grant. An empty code means it holds.
+func checkVendored(ctx context.Context, git AllowlistGit, v portalallowlist.Vendored, want string) (status int, code, msg string) {
+	commit, err := v.ProducingCommit()
+	if err != nil {
+		return http.StatusConflict, codeCloudflareApplyProvenance, err.Error()
+	}
+	source, err := git.SourceAt(ctx, commit)
+	if err != nil {
+		slog.Warn("cloudflare apply: source allowlist unreadable", "commit", commit, "error", err)
+		return http.StatusServiceUnavailable, codeCloudflareApplyUnavailable,
+			"the allowlist at mctl-api " + commit + ", which sources.json names, could not be read"
+	}
+	if portalallowlist.ContentSHA256(source) != want {
+		return http.StatusConflict, codeCloudflareApplyProvenance,
+			"sources.json names mctl-api " + commit + ", whose allowlist is not the vendored one"
+	}
+	if err := v.CheckBaseline(); err != nil {
+		return http.StatusConflict, codeCloudflareApplyBaseline, err.Error()
+	}
+	return 0, "", ""
 }
 
 // compile-time check that the concrete client is the interface.
