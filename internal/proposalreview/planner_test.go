@@ -29,6 +29,8 @@ type fakePlanning struct {
 	queued                                                                      []candidate
 	checks                                                                      []Check
 	calls                                                                       int
+	temporalCalls                                                               int
+	budgetExhausted                                                             bool
 }
 
 func newPlanningFixture() (*Service, *fakePlanning) {
@@ -64,6 +66,7 @@ func (f *fakePlanning) OpenExecutionsOfEngineRun(context.Context, string, string
 	return []workitems.Execution{f.execution}, f.executionErr
 }
 func (f *fakePlanning) DescribeDevLoopExecution(context.Context, string) (*temporalclient.DevLoopExecution, error) {
+	f.temporalCalls++
 	return &f.run, nil
 }
 func (f *fakePlanning) Head(context.Context) (string, error) {
@@ -86,6 +89,9 @@ func (f *fakePlanning) matched(context.Context, string) error        { f.mark = 
 func (f *fakePlanning) marked(context.Context, string) (bool, error) { return f.mark, nil }
 func (f *fakePlanning) needsCheck(context.Context, string) (bool, error) {
 	return len(f.queued) == 0, nil
+}
+func (f *fakePlanning) anonymousBudgetAvailable(context.Context) (bool, error) {
+	return !f.budgetExhausted, nil
 }
 func (f *fakePlanning) enqueue(_ context.Context, c candidate) error {
 	f.queued = append(f.queued, c)
@@ -234,5 +240,23 @@ func TestPlannerLeavesGrantEligibleWhenAnonymousBudgetRunsOut(t *testing.T) {
 	f.issueErr = nil
 	if err := s.sweep(t.Context()); err != nil || len(f.queued) != 1 {
 		t.Fatalf("grant should be checked after budget recovery: jobs=%d err=%v", len(f.queued), err)
+	}
+}
+
+func TestPlannerSkipsTemporalWhileAnonymousBudgetIsExhausted(t *testing.T) {
+	s, f := newPlanningFixture()
+	f.budgetExhausted = true
+	for range 3 {
+		if err := s.sweep(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if f.temporalCalls != 0 || len(f.checks) != 0 || len(f.queued) != 0 {
+		t.Fatalf("spent budget: Temporal calls=%d checks=%v jobs=%d", f.temporalCalls, f.checks, len(f.queued))
+	}
+
+	f.budgetExhausted = false
+	if err := s.sweep(t.Context()); err != nil || f.temporalCalls == 0 || len(f.queued) != 1 {
+		t.Fatalf("renewed budget: Temporal calls=%d jobs=%d err=%v", f.temporalCalls, len(f.queued), err)
 	}
 }
