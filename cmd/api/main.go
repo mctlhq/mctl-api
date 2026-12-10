@@ -1548,7 +1548,7 @@ func main() {
 	// RELEASE_APPROVAL_UI_ENABLED is true and everything it reads is up.
 	releaseApprovalPage := releaseApprovalOptions(cfg, releaseApprovalUIEnvFromOS(), principalResolver, principalAuthz,
 		oauthFlowStore(oauthServer), workItemsStore != nil, releaseGrants != nil)
-	cloudflareApply := cloudflareApplyOptions(cfg.GitOpsActionsToken, workItemsStore != nil)
+	cloudflareApply := cloudflareApplyOptions(workItemsStore != nil)
 	if releaseApprovalPage != nil && cloudflareApply != nil {
 		slog.Info("cloudflare-apply approval callback",
 			"redirect_uri", strings.TrimRight(releaseApprovalPage.BaseURL, "/")+mctlapi.CloudflareApplyCallbackPath,
