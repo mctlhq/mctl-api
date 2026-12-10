@@ -75,7 +75,9 @@ and `TestOrchestratorDevLoop_GateRefusals` pins `/mcp` as refused.
 `PROPOSAL_REVIEW_MODE` defaults to `off`. Slice 1 adds an `observe` planner and
 an advisory panel on the MFA decide page. The planner pins public issue
 evidence and proposal files before staging a job in the evidence database.
-No route hands these jobs to an external reviewer in this slice.
+No route hands these jobs to an external reviewer in this slice. When the
+evidence store is configured, `off` still records verified DevLoop starts
+for later eligibility checks.
 
 The planner uses `PROPOSAL_REVIEW_REPOS` or `PROPOSAL_REVIEW_LABEL`, together
 with `PROPOSAL_REVIEW_INITIATOR_PRINCIPALS` and
@@ -84,6 +86,14 @@ secrets. A start that was not proven by an API-generated Temporal memo, an
 incomplete read, or an issue that cannot be read anonymously cannot stage a
 job. The issue and label history calls are anonymous. The pinned GitOps
 proposal is read from GitHub and checked against the grant's artifact hash.
+Label matching is case-insensitive. A grant first checked without an
+eligibility match stays ineligible if a label is added later.
+
+Failed or duplicate grant checks are retried no sooner than 15 minutes.
+The planner shares a budget of 20 anonymous GitHub requests per UTC hour
+across replicas. When the budget runs out it stops that sweep, leaving
+unchecked grants eligible. MFA reads have independent access to the
+remaining upstream quota.
 
 The panel appears only after MFA. Its verdict is advisory, and approve and
 reject proceed through the existing decision handlers. A separate rollout

@@ -2,9 +2,11 @@ package proposalreview
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,6 +114,56 @@ func TestProposalReviewStoreFailedJobDoesNotBlockNewGrant(t *testing.T) {
 		p, err := s.panel(t.Context(), job.Approval, job.Target, job.Digest)
 		if err != nil || p.Current == nil || p.Current.State != "queued" {
 			t.Fatalf("new job blocked by %s: %+v %v", state, p, err)
+		}
+	}
+}
+
+func TestAnonymousPlannerBudgetAcrossConcurrentCallers(t *testing.T) {
+	s := testStore(t)
+	var admitted atomic.Int32
+	var group sync.WaitGroup
+	for range 40 {
+		group.Go(func() {
+			switch err := s.reserveAnonymousRequest(t.Context()); {
+			case err == nil:
+				admitted.Add(1)
+			case !errors.Is(err, errAnonymousBudget):
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	if got := admitted.Load(); got != 20 {
+		t.Fatalf("admitted %d requests, want 20", got)
+	}
+	if _, err := s.pool.Exec(t.Context(), `UPDATE proposal_review_anonymous_budget SET
+	 window_start=date_trunc('hour',now(),'UTC')-interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.reserveAnonymousRequest(t.Context()); err != nil {
+		t.Fatalf("new budget window rejected first request: %v", err)
+	}
+}
+
+func TestGrantRetryBackoff(t *testing.T) {
+	s := testStore(t)
+	for _, reason := range []string{"duplicate_content", "read_failed:issue", "proposal_digest_mismatch", "execution_ambiguous", "not_required"} {
+		if err := s.saveCheck(t.Context(), reason, Check{Reason: reason}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.pool.Exec(t.Context(), `UPDATE proposal_review_checks SET updated_at=now()-interval '2 minutes' WHERE approval_ref=$1`, reason); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if needed, err := s.needsCheck(t.Context(), reason); err != nil || needed {
+				t.Fatalf("%s scheduled prematurely: %v, %v", reason, needed, err)
+			}
+		}
+		if _, err := s.pool.Exec(t.Context(), `UPDATE proposal_review_checks SET updated_at=now()-interval '16 minutes' WHERE approval_ref=$1`, reason); err != nil {
+			t.Fatal(err)
+		}
+		if needed, err := s.needsCheck(t.Context(), reason); err != nil || needed != (reason != "not_required") {
+			t.Fatalf("%s after backoff: %v, %v", reason, needed, err)
 		}
 	}
 }

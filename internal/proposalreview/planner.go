@@ -18,6 +18,7 @@ import (
 )
 
 const actionKind = "mctl-agents-approve"
+const anonymousBudgetReason = "github_budget_exhausted"
 
 var workflowPattern = regexp.MustCompile(`^dev-loop-mctlhq-([a-z0-9_.-]+)-([1-9][0-9]*)$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
@@ -102,14 +103,17 @@ type Service struct {
 	temporal      Temporal
 	head          Head
 	github        githubSource
+	panelGitHub   githubSource
 	plannerFailed atomic.Bool
 }
 
 func NewService(config Config, store *Store, items WorkItems, temporal Temporal, head Head, github GitHub) *Service {
-	s := &Service{config: config, items: items, temporal: temporal, head: head, github: github}
+	s := &Service{config: config, items: items, temporal: temporal, head: head, panelGitHub: github}
 	if store != nil {
 		s.store = store
+		github.reserveAnonymous = store.reserveAnonymousRequest
 	}
+	s.github = github
 	return s
 }
 func (s *Service) Observing() bool     { return s != nil && s.config.Observe }
@@ -130,7 +134,7 @@ func (s *Service) Run(ctx context.Context) {
 		cancel()
 		s.plannerFailed.Store(err != nil)
 		if err != nil && ctx.Err() == nil {
-			slog.Warn("proposal review planner could not complete a sweep")
+			slog.Warn("proposal review planner could not complete a sweep", "error", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -170,6 +174,10 @@ func (s *Service) sweep(ctx context.Context) error {
 		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		c, reason := s.evaluate(checkCtx, *grant)
 		cancel()
+		if reason == anonymousBudgetReason {
+			// No grant was adjudicated. Leave it eligible for the next budget window.
+			return result
+		}
 		if reason != "" {
 			err = s.store.saveCheck(ctx, grant.ID, Check{Reason: reason})
 		} else {
@@ -241,6 +249,8 @@ func (s *Service) evaluate(ctx context.Context, grant workitems.ActionApprovalRe
 	path := issuePath(workflow)
 	issue, err := s.github.Issue(ctx, path)
 	switch {
+	case errors.Is(err, errAnonymousBudget):
+		return c, anonymousBudgetReason
 	case errors.Is(err, errIssueUnavailable):
 		return c, "issue_not_publicly_readable"
 	case errors.Is(err, errEvidenceTooLarge):
@@ -253,6 +263,9 @@ func (s *Service) evaluate(ctx context.Context, grant workitems.ActionApprovalRe
 	var hasLabel bool
 	if !listed && s.config.Label != "" {
 		hasLabel, err = s.github.HasLabel(ctx, path, s.config.Label)
+		if errors.Is(err, errAnonymousBudget) {
+			return c, anonymousBudgetReason
+		}
 		if err != nil {
 			return c, "read_failed:labels"
 		}
@@ -272,6 +285,9 @@ func (s *Service) evaluate(ctx context.Context, grant workitems.ActionApprovalRe
 	}
 	if !listed {
 		actor, err := s.github.LabelActor(ctx, path, s.config.Label)
+		if errors.Is(err, errAnonymousBudget) {
+			return c, anonymousBudgetReason
+		}
 		if err != nil || actor == 0 {
 			return c, "read_failed:label_events"
 		}
@@ -297,6 +313,9 @@ func (s *Service) evaluate(ctx context.Context, grant workitems.ActionApprovalRe
 		return c, "read_failed:gitops_head"
 	}
 	files, err := s.github.proposal(ctx, grant.Target, commit)
+	if errors.Is(err, errAnonymousBudget) {
+		return c, anonymousBudgetReason
+	}
 	if errors.Is(err, errEvidenceTooLarge) {
 		return c, "evidence_too_large"
 	}

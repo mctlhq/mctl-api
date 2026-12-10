@@ -15,7 +15,7 @@ func (h *Handlers) proposalReviewStartContext(ctx context.Context, user *auth.Us
 	}
 	marker, err := randomLinkToken()
 	if err != nil {
-		slog.Warn("proposal review start marker unavailable")
+		slog.Warn("proposal review start marker unavailable", "error", err)
 		return ctx, ""
 	}
 	return temporalclient.WithDevLoopStartMarker(ctx, marker), marker
@@ -29,7 +29,7 @@ func (h *Handlers) recordProposalReviewStart(ctx context.Context, user *auth.Use
 	defer cancel()
 	run, err := h.opts.TemporalClient.DescribeDevLoopRun(bounded, workflow, result.RunID)
 	if err != nil || run == nil {
-		slog.Warn("proposal review could not verify DevLoop start")
+		slog.Warn("proposal review could not verify DevLoop start", "error", err)
 		return
 	}
 	// A call absorbed by USE_EXISTING can return "started" but its marker
@@ -38,6 +38,6 @@ func (h *Handlers) recordProposalReviewStart(ctx context.Context, user *auth.Use
 		return
 	}
 	if err := h.opts.ProposalReview.RecordStart(bounded, workflow, result.RunID, user.PrincipalID(), run.StartTime); err != nil {
-		slog.Warn("proposal review could not record DevLoop start")
+		slog.Warn("proposal review could not record DevLoop start", "error", err)
 	}
 }

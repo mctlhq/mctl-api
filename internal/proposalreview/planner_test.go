@@ -224,3 +224,15 @@ func TestProposalReviewPanelRecoversFromPanic(t *testing.T) {
 		t.Fatalf("panel panic should have produced an advisory error: %+v", p)
 	}
 }
+
+func TestPlannerLeavesGrantEligibleWhenAnonymousBudgetRunsOut(t *testing.T) {
+	s, f := newPlanningFixture()
+	f.issueErr = errAnonymousBudget
+	if err := s.sweep(t.Context()); err != nil || len(f.checks) != 0 || len(f.queued) != 0 {
+		t.Fatalf("budget exhaustion must not adjudicate the grant: checks=%v jobs=%d err=%v", f.checks, len(f.queued), err)
+	}
+	f.issueErr = nil
+	if err := s.sweep(t.Context()); err != nil || len(f.queued) != 1 {
+		t.Fatalf("grant should be checked after budget recovery: jobs=%d err=%v", len(f.queued), err)
+	}
+}

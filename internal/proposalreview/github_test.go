@@ -3,6 +3,7 @@ package proposalreview
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,7 +65,7 @@ func TestProposalReviewAnonymousPagination(t *testing.T) {
 		wantActor int64
 		fail      bool
 	}{
-		{"events", 8, false}, {"events", 0, true}, {"labels", 0, true},
+		{"events", 8, false}, {"events", 0, true}, {"labels", 0, true}, {"labels", 0, false},
 	} {
 		t.Run(fmt.Sprintf("%s/%v", tc.name, tc.fail), func(t *testing.T) {
 			requests := 0
@@ -78,6 +79,9 @@ func TestProposalReviewAnonymousPagination(t *testing.T) {
 				}
 				response := &http.Response{StatusCode: 200, Header: make(http.Header)}
 				body := event(8)
+				if tc.name == "labels" {
+					body = `[{"name":"other"}]`
+				}
 				if requests == 1 {
 					body = event(7)
 					if tc.name == "labels" {
@@ -91,19 +95,39 @@ func TestProposalReviewAnonymousPagination(t *testing.T) {
 				return response, nil
 			})}, token: func() (string, error) { t.Fatal("anonymous read resolved a credential"); return "", nil }}
 			if tc.name == "events" {
-				id, err := g.LabelActor(context.Background(), issuePath(testWorkflow), "review")
+				id, err := g.LabelActor(context.Background(), issuePath(testWorkflow), "ReView")
 				if (err != nil) != tc.fail || id != tc.wantActor {
 					t.Fatalf("actor=%d, error %v", id, err)
 				}
 			} else {
-				found, err := g.HasLabel(t.Context(), issuePath(testWorkflow), "review")
-				if err == nil || found {
-					t.Fatal("partial label scan produced a match")
+				found, err := g.HasLabel(t.Context(), issuePath(testWorkflow), "ReView")
+				if (err != nil) != tc.fail || found == tc.fail {
+					t.Fatalf("label found=%v, error %v", found, err)
 				}
 			}
 			if requests != 2 {
 				t.Fatalf("read %d pages", requests)
 			}
 		})
+	}
+}
+
+func TestPlannerBudgetStopsAnonymousPagination(t *testing.T) {
+	requests := 0
+	g := GitHub{client: &http.Client{Transport: testTransport(func(*http.Request) (*http.Response, error) {
+		requests++
+		response := &http.Response{StatusCode: 200, Header: make(http.Header),
+			Body: io.NopCloser(strings.NewReader(`[{"name":"review"}]`))}
+		response.Header.Set("Link", `<https://api.github.com/example?page=2>; rel="next"`)
+		return response, nil
+	})}, reserveAnonymous: func(context.Context) error {
+		if requests == 0 {
+			return nil
+		}
+		return errAnonymousBudget
+	}}
+	found, err := g.HasLabel(t.Context(), issuePath(testWorkflow), "review")
+	if found || !errors.Is(err, errAnonymousBudget) || requests != 1 {
+		t.Fatalf("after allowance: found=%v requests=%d error=%v", found, requests, err)
 	}
 }

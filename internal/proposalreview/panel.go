@@ -64,7 +64,7 @@ func (s *Service) readPanel(ctx context.Context, ref, target, digest, workflow s
 		if path == "" {
 			failed = true
 		} else {
-			issue, err := s.github.Issue(ctx, path)
+			issue, err := s.panelGitHub.Issue(ctx, path)
 			if err != nil {
 				failed = true
 			} else {

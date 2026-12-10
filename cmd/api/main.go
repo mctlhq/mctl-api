@@ -1577,7 +1577,7 @@ func main() {
 		ps, err := proposalreview.NewStore(reviewCtx, evidenceDBURL)
 		cancel()
 		if err != nil {
-			slog.Warn("proposal review store unavailable")
+			slog.Warn("proposal review store unavailable", "error", err)
 		} else {
 			proposalReviewStore = ps
 			defer ps.Close()

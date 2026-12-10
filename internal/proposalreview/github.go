@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/mctlhq/mctl-api/internal/ghtoken"
 	"io"
 	"net/http"
 	"net/url"
@@ -21,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/mctlhq/mctl-api/internal/ghtoken"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -37,6 +37,7 @@ var (
 	fullSHA             = regexp.MustCompile(`^[a-f0-9]{40}$`)
 	pathName            = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 	digestFiles         = [...]string{"requirements.md", "design.md", "tasks.md", "proposed-content.md"}
+	errAnonymousBudget  = errors.New("proposal review anonymous GitHub budget exhausted")
 	errEvidenceTooLarge = errors.New("review evidence exceeds 256 KiB")
 	githubHTTP          = &http.Client{
 		Timeout:       20 * time.Second,
@@ -46,8 +47,9 @@ var (
 )
 
 type GitHub struct {
-	client *http.Client
-	token  ghtoken.Source
+	client           *http.Client
+	token            ghtoken.Source
+	reserveAnonymous func(context.Context) error
 }
 
 func NewGitHub(token ghtoken.Source) GitHub { return GitHub{client: githubHTTP, token: token} }
@@ -82,6 +84,11 @@ func (g GitHub) read(ctx context.Context, path string, dst any, paginated bool) 
 		}
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	if g.reserveAnonymous != nil && req.Header.Get("Authorization") == "" {
+		if err := g.reserveAnonymous(ctx); err != nil {
+			return false, err
 		}
 	}
 	res, err := g.client.Do(req)
@@ -273,7 +280,7 @@ func (g GitHub) HasLabel(ctx context.Context, path, label string) (bool, error) 
 			if item.Name == "" {
 				return false, errors.New("invalid GitHub label")
 			}
-			found = found || item.Name == label
+			found = found || strings.EqualFold(item.Name, label)
 		}
 		if !next {
 			return found, nil
@@ -309,7 +316,7 @@ func (g GitHub) LabelActor(ctx context.Context, path, label string) (int64, erro
 			if event.Label == nil || event.Label.Name == "" {
 				return 0, errors.New("unreadable GitHub label event")
 			}
-			if event.Label.Name != label {
+			if !strings.EqualFold(event.Label.Name, label) {
 				continue
 			}
 			if event.ID <= 0 || event.CreatedAt.IsZero() || event.Actor == nil || event.Actor.ID <= 0 {

@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS proposal_review_checks (
  approval_ref text PRIMARY KEY, reason text NOT NULL, issue_hash text NOT NULL DEFAULT '',
  updated_at timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS proposal_review_anonymous_budget (
+ singleton boolean PRIMARY KEY CHECK (singleton),
+ window_start timestamptz NOT NULL, requests integer NOT NULL
+);
 CREATE TABLE IF NOT EXISTS proposal_review_jobs (
  id text PRIMARY KEY, approval_ref text NOT NULL UNIQUE, execution_id text NOT NULL,
  workflow_id text NOT NULL, target text NOT NULL, gitops_commit text NOT NULL,
@@ -44,7 +48,8 @@ type Store struct{ pool *pgxpool.Pool }
 func NewStore(ctx context.Context, dsn string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		return nil, err
+		// A malformed DSN in a driver error can include credentials.
+		return nil, errors.New("invalid proposal review database configuration")
 	}
 	tx, err := pool.Begin(ctx)
 	if err == nil {
@@ -108,8 +113,29 @@ func (s *Store) needsCheck(ctx context.Context, ref string) (bool, error) {
 	err := s.pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM proposal_review_jobs WHERE approval_ref=$1)
 	 AND NOT EXISTS(SELECT 1 FROM proposal_review_checks WHERE approval_ref=$1 AND
 	  (reason NOT LIKE 'read_failed:%' AND reason NOT IN ('proposal_digest_mismatch','execution_ambiguous','duplicate_content')
-	   OR updated_at > now()-interval '60 seconds'))`, ref).Scan(&needed)
+	   OR updated_at > now()-interval '15 minutes'))`, ref).Scan(&needed)
 	return needed, err
+}
+
+// Limit the shared background traffic to 20 requests per UTC hour. Even
+// across a window boundary the planner spends at most 40 of GitHub's 60
+// anonymous requests in an hour, leaving room for MFA reads.
+func (s *Store) reserveAnonymousRequest(ctx context.Context) error {
+	result, err := s.pool.Exec(ctx, `INSERT INTO proposal_review_anonymous_budget VALUES
+	 (true,date_trunc('hour',now(),'UTC'),1)
+	 ON CONFLICT(singleton) DO UPDATE SET window_start=excluded.window_start,
+	 requests=CASE WHEN proposal_review_anonymous_budget.window_start<excluded.window_start
+	 THEN 1 ELSE proposal_review_anonymous_budget.requests+1 END
+	 WHERE proposal_review_anonymous_budget.window_start<excluded.window_start
+	 OR (proposal_review_anonymous_budget.window_start=excluded.window_start
+	     AND proposal_review_anonymous_budget.requests<20)`)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return errAnonymousBudget
+	}
+	return nil
 }
 
 func (s *Store) saveCheck(ctx context.Context, ref string, check Check) error {
