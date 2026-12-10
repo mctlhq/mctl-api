@@ -117,18 +117,40 @@ func (s *Store) needsCheck(ctx context.Context, ref string) (bool, error) {
 	return needed, err
 }
 
+const (
+	anonymousBudgetLimit = 20
+	// Production uses the database clock shared by all planner replicas.
+	anonymousBudgetWindow = `date_trunc('hour',coalesce($1::timestamptz,now()),'UTC')`
+)
+
+func (s *Store) anonymousBudgetAvailable(ctx context.Context) (bool, error) {
+	return s.anonymousBudgetAvailableAt(ctx, nil)
+}
+
+func (s *Store) anonymousBudgetAvailableAt(ctx context.Context, at *time.Time) (bool, error) {
+	var available bool
+	err := s.pool.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM proposal_review_anonymous_budget
+	 WHERE window_start>`+anonymousBudgetWindow+` OR
+	 (window_start=`+anonymousBudgetWindow+` AND requests>=$2))`, at, anonymousBudgetLimit).Scan(&available)
+	return available, err
+}
+
 // Limit the shared background traffic to 20 requests per UTC hour. Even
 // across a window boundary the planner spends at most 40 of GitHub's 60
 // anonymous requests in an hour, leaving room for MFA reads.
 func (s *Store) reserveAnonymousRequest(ctx context.Context) error {
+	return s.reserveAnonymousRequestAt(ctx, nil)
+}
+
+func (s *Store) reserveAnonymousRequestAt(ctx context.Context, at *time.Time) error {
 	result, err := s.pool.Exec(ctx, `INSERT INTO proposal_review_anonymous_budget VALUES
-	 (true,date_trunc('hour',now(),'UTC'),1)
+	 (true,`+anonymousBudgetWindow+`,1)
 	 ON CONFLICT(singleton) DO UPDATE SET window_start=excluded.window_start,
 	 requests=CASE WHEN proposal_review_anonymous_budget.window_start<excluded.window_start
 	 THEN 1 ELSE proposal_review_anonymous_budget.requests+1 END
 	 WHERE proposal_review_anonymous_budget.window_start<excluded.window_start
 	 OR (proposal_review_anonymous_budget.window_start=excluded.window_start
-	     AND proposal_review_anonymous_budget.requests<20)`)
+	     AND proposal_review_anonymous_budget.requests<$2)`, at, anonymousBudgetLimit)
 	if err != nil {
 		return err
 	}

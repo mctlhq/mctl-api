@@ -85,6 +85,7 @@ type reviewStore interface {
 	matched(context.Context, string) error
 	marked(context.Context, string) (bool, error)
 	needsCheck(context.Context, string) (bool, error)
+	anonymousBudgetAvailable(context.Context) (bool, error)
 	saveCheck(context.Context, string, Check) error
 	enqueue(context.Context, candidate) error
 	panel(context.Context, string, string, string) (PanelData, error)
@@ -170,6 +171,15 @@ func (s *Service) sweep(ctx context.Context) error {
 		}
 		if !needed {
 			continue
+		}
+		// This preflight avoids Temporal work when no GitHub read can proceed.
+		// Each anonymous request still reserves capacity atomically.
+		available, err := s.store.anonymousBudgetAvailable(ctx)
+		if err != nil {
+			return err
+		}
+		if !available {
+			return result
 		}
 		checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		c, reason := s.evaluate(checkCtx, *grant)

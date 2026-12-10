@@ -120,11 +120,16 @@ func TestProposalReviewStoreFailedJobDoesNotBlockNewGrant(t *testing.T) {
 
 func TestAnonymousPlannerBudgetAcrossConcurrentCallers(t *testing.T) {
 	s := testStore(t)
+	// All callers are in the same hour regardless of when the test runs.
+	at := time.Date(2026, 12, 10, 12, 59, 59, 0, time.UTC)
+	if available, err := s.anonymousBudgetAvailableAt(t.Context(), &at); err != nil || !available {
+		t.Fatalf("initial budget available=%t, error=%v", available, err)
+	}
 	var admitted atomic.Int32
 	var group sync.WaitGroup
 	for range 40 {
 		group.Go(func() {
-			switch err := s.reserveAnonymousRequest(t.Context()); {
+			switch err := s.reserveAnonymousRequestAt(t.Context(), &at); {
 			case err == nil:
 				admitted.Add(1)
 			case !errors.Is(err, errAnonymousBudget):
@@ -136,12 +141,19 @@ func TestAnonymousPlannerBudgetAcrossConcurrentCallers(t *testing.T) {
 	if got := admitted.Load(); got != 20 {
 		t.Fatalf("admitted %d requests, want 20", got)
 	}
-	if _, err := s.pool.Exec(t.Context(), `UPDATE proposal_review_anonymous_budget SET
-	 window_start=date_trunc('hour',now(),'UTC')-interval '1 hour'`); err != nil {
-		t.Fatal(err)
+	if available, err := s.anonymousBudgetAvailableAt(t.Context(), &at); err != nil || available {
+		t.Fatalf("spent budget available=%t, error=%v", available, err)
 	}
-	if err := s.reserveAnonymousRequest(t.Context()); err != nil {
+	next := at.Add(time.Second)
+	if available, err := s.anonymousBudgetAvailableAt(t.Context(), &next); err != nil || !available {
+		t.Fatalf("renewed budget available=%t, error=%v", available, err)
+	}
+	if err := s.reserveAnonymousRequestAt(t.Context(), &next); err != nil {
 		t.Fatalf("new budget window rejected first request: %v", err)
+	}
+	var used int
+	if err := s.pool.QueryRow(t.Context(), "SELECT requests FROM proposal_review_anonymous_budget").Scan(&used); err != nil || used != 1 {
+		t.Fatalf("requests after rollover=%d, error=%v", used, err)
 	}
 }
 
