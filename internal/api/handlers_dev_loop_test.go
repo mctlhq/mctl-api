@@ -1257,3 +1257,16 @@ func TestGetDevLoopWorkflow_ShepherdScopeOnly(t *testing.T) {
 		}
 	})
 }
+
+func TestDevLoopSignalContextSurvivesParentCancelWithDeadline(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	ctx, cancel := devLoopSignalContext(parent)
+	defer cancel()
+	cancelParent()
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("signal context must survive parent cancellation, got %v", err)
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		t.Fatal("signal context must carry a deadline")
+	}
+}

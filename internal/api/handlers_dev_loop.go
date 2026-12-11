@@ -300,6 +300,16 @@ const (
 
 // temporalState returns "" when the DevLoop client is usable, else the
 // message to report.
+// devLoopSignalTimeout bounds a DevLoop Temporal signal that runs detached
+// from the HTTP request.
+const devLoopSignalTimeout = 15 * time.Second
+
+// devLoopSignalContext detaches a Temporal signal from request cancellation
+// (the decision it delivers is already recorded) while keeping a deadline.
+func devLoopSignalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), devLoopSignalTimeout)
+}
+
 func (h *Handlers) temporalState() string {
 	if h.opts.TemporalClient == nil {
 		return msgTemporalNotConfigured
@@ -636,7 +646,12 @@ func (h *Handlers) ApproveDevLoopWorkflow(w http.ResponseWriter, r *http.Request
 		auditParams["reason"] = body.Reason
 	}
 
-	if err := h.opts.TemporalClient.SignalApprove(r.Context(), workflowID, payload); err != nil {
+	// The decision is already durable: a cancelled request must not drop the
+	// signal, so it runs detached from the request with its own deadline.
+	sigCtx, sigCancel := devLoopSignalContext(r.Context())
+	err := h.opts.TemporalClient.SignalApprove(sigCtx, workflowID, payload)
+	sigCancel()
+	if err != nil {
 		if temporalclient.IsNotFound(err) {
 			h.logAudit(r, audit.Entry{
 				UserID:       user.ID,
@@ -1217,10 +1232,12 @@ func (h *Handlers) AbandonDevLoopWorkflow(w http.ResponseWriter, r *http.Request
 	}
 
 	payload := map[string]string{"reason": reason, "abandoned_by": user.ID}
-	// The signal has no deadline of its own: it is bounded only by the
-	// request context, as SignalApprove is in ApproveDevLoopWorkflow. Change
-	// both together if a deadline is ever added.
-	if err := h.opts.TemporalClient.SignalAbandon(r.Context(), workflowID, exec.RunID, payload); err != nil {
+	// Detached from request cancellation, with its own deadline, as
+	// SignalApprove is in ApproveDevLoopWorkflow.
+	sigCtx, sigCancel := devLoopSignalContext(r.Context())
+	err := h.opts.TemporalClient.SignalAbandon(sigCtx, workflowID, exec.RunID, payload)
+	sigCancel()
+	if err != nil {
 		if !temporalclient.IsNotFound(err) {
 			fail(http.StatusBadGateway, "signal failed: "+err.Error(), "failed to signal abandon: "+err.Error())
 			return
