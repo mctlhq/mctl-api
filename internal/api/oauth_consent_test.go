@@ -17,8 +17,10 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
 	"net"
@@ -560,5 +562,132 @@ func TestStaticClientBeatsCIMD(t *testing.T) {
 	}
 	if e := log.List(1)[0]; e.Parameters["client_kind"] != auth.ClientKindStatic {
 		t.Fatalf("%+v", e)
+	}
+}
+
+// The consent page for a Bridge resource shows and records the read access
+// asked for, and an approval is refused unless the resource's policy still
+// asks for exactly that: a page drawn before a policy was added or removed,
+// or a record written before the scope was recorded, takes a fresh
+// authorization, and nothing is issued for it. A matching approval yields a
+// code that exchanges for that scope; a resource without a policy is as
+// before.
+func TestConsentBridgeScopeShownAndRechecked(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	const shown = "Access requested: read-only Bridge access (bridge:read) to " + resource
+	env := newPKJWTEnv(t)
+	h, o := env.h, env.o
+	useEdDSASigning(t, o)
+	o.CIMDAdvertise = true
+	o.DownstreamResources = []auth.DownstreamResource{{Resource: resource}}
+	if err := o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	setPolicy := func(on bool) {
+		o.DownstreamResources[0].BridgeRead = nil
+		if on {
+			o.DownstreamResources[0].BridgeRead = &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID}
+		}
+	}
+	sum := sha256.Sum256([]byte(pkjwtVerifier))
+	c := completion(cimdID)
+	c.Resource, c.CodeChallenge = resource, base64.RawURLEncoding.EncodeToString(sum[:])
+
+	// approve posts an approval and returns the code it was answered with,
+	// "" for a refusal (which must carry access_denied).
+	approve := func(token string, cookie *http.Cookie) string {
+		t.Helper()
+		rec := postConsent(h, token, "approve", cookie)
+		loc, err := url.Parse(rec.Header().Get("Location"))
+		if rec.Code != http.StatusFound || err != nil {
+			t.Fatalf("decision: %d %q", rec.Code, rec.Header().Get("Location"))
+		}
+		q := loc.Query()
+		if code := q.Get("code"); code != "" {
+			return code
+		}
+		if q.Get("error") != "access_denied" {
+			t.Fatalf("refusal without access_denied: %q", loc)
+		}
+		return ""
+	}
+	exchangeScope := func(code string, scope ...string) any {
+		t.Helper()
+		grant := codeGrant(code)
+		grant.Set("resource", resource)
+		if len(scope) > 0 {
+			grant.Set("scope", scope[0])
+		}
+		rec, body := tokenRequest(h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("exchange: %d %s", rec.Code, rec.Body.String())
+		}
+		return body["scope"]
+	}
+
+	// Policy on: the page names the read access, and approving it yields a
+	// Bridge code.
+	setPolicy(true)
+	token, cookie, body := requestConsentFor(t, h, c)
+	if !strings.Contains(body, shown) {
+		t.Fatalf("Bridge scope not shown on the consent page: %s", body)
+	}
+	if code := approve(token, cookie); code == "" {
+		t.Fatal("matching Bridge approval refused")
+	} else if got := exchangeScope(code, auth.BridgeReadScope); got != auth.BridgeReadScope {
+		t.Fatalf("matching approval exchanged for scope %v", got)
+	}
+
+	// No policy: no scope shown, and the approval is the ordinary grant.
+	setPolicy(false)
+	token, cookie, body = requestConsentFor(t, h, c)
+	if strings.Contains(body, auth.BridgeReadScope) {
+		t.Fatalf("scope shown for a resource without a Bridge policy: %s", body)
+	}
+	if code := approve(token, cookie); code == "" {
+		t.Fatal("ordinary downstream approval refused")
+	} else if got := exchangeScope(code); got != oauthScope {
+		t.Fatalf("ordinary approval exchanged for scope %v", got)
+	}
+
+	// A page drawn without a policy, approved after one was added.
+	token, cookie, _ = requestConsentFor(t, h, c)
+	setPolicy(true)
+	if approve(token, cookie) != "" {
+		t.Fatal("consent shown without bridge:read was approved into a Bridge code")
+	}
+
+	// A page drawn with the policy, approved after it was removed.
+	token, cookie, _ = requestConsentFor(t, h, c)
+	setPolicy(false)
+	if approve(token, cookie) != "" {
+		t.Fatal("Bridge consent was approved into an ordinary downstream code")
+	}
+
+	// A record written before the scope was recorded: refused for a resource
+	// that now asks for bridge:read, unchanged for one that does not.
+	legacy := func() (string, *http.Cookie) {
+		t.Helper()
+		token, err := auth.NewConsentToken()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := consentHash(token)
+		if err := o.StoreConsent(context.Background(), token, auth.ConsentEntry{
+			Login: c.Login, PrincipalID: c.PrincipalID, ClientID: c.ClientID, RedirectURI: c.RedirectURI,
+			CodeChallenge: c.CodeChallenge, ClientState: []byte(c.ClientState), Upstream: c.Upstream,
+			AuthMethod: cimd.AuthMethodPrivateKeyJWT, Resource: resource, BrowserHash: hash,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return token, &http.Cookie{Name: consentCookieName(hash), Value: hash}
+	}
+	setPolicy(true)
+	if approve(legacy()) != "" {
+		t.Fatal("legacy consent record without a scope was approved for a Bridge resource")
+	}
+	setPolicy(false)
+	if approve(legacy()) == "" {
+		t.Fatal("legacy consent record refused for a resource without a Bridge policy")
 	}
 }

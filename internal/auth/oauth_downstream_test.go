@@ -266,6 +266,39 @@ func TestBridgeGrantResourceTag(t *testing.T) {
 	}
 }
 
+// A consent passes only with the scope its resource's policy asks for now:
+// none for a resource without a Bridge policy (every record from before the
+// scope was recorded), bridge:read for one with a policy.
+func TestCheckConsentScope(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const client = "https://chatgpt.com/oauth/client.json"
+	const resource = "https://bridge.fixture.invalid/mcp"
+	o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{Resource: resource})
+	d := &o.DownstreamResources[len(o.DownstreamResources)-1]
+	for _, r := range []string{"", resource, ConnectResource} {
+		if o.ConsentScope(r) != "" || o.CheckConsentScope(r, "") != nil {
+			t.Fatalf("%q without a policy must ask for no scope", r)
+		}
+	}
+	for _, bad := range []string{BridgeReadScope, "mctl"} {
+		if !errors.Is(o.CheckConsentScope(resource, bad), ErrConsentScopeChanged) {
+			t.Fatalf("scope %q accepted without a policy", bad)
+		}
+	}
+	d.BridgeRead = &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client}
+	if o.ConsentScope(resource) != BridgeReadScope || o.CheckConsentScope(resource, BridgeReadScope) != nil {
+		t.Fatal("matching Bridge consent refused")
+	}
+	for _, bad := range []string{"", "mctl", BridgeReadScope + " mctl"} {
+		if !errors.Is(o.CheckConsentScope(resource, bad), ErrConsentScopeChanged) {
+			t.Fatalf("scope %q accepted for a Bridge resource", bad)
+		}
+	}
+	if o.ConsentScope("") != "" || o.CheckConsentScope("", "") != nil {
+		t.Fatal("the default API resource changed")
+	}
+}
+
 // The token a downstream receives: aud exactly its resource, sub the
 // principal, no login and no groups.
 func TestDownstreamTokenClaims(t *testing.T) {

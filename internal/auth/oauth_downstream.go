@@ -230,6 +230,36 @@ func splitGrantResource(stored string) (resource string, bridge bool) {
 // removed. Either takes fresh consent; it maps to invalid_grant.
 var errBridgeGrantChanged = errors.New("the grant's scope does not match its resource's current policy")
 
+// ConsentScope is the scope a consent for resource asks the human for, read
+// from the resource's policy when the consent page is drawn: BridgeReadScope
+// for a resource with a Bridge policy, else "" (the legacy grant).
+func (s *OAuthServer) ConsentScope(resource string) string {
+	if s.bridgeReadPolicy(resource) != nil {
+		return BridgeReadScope
+	}
+	return ""
+}
+
+// ErrConsentScopeChanged refuses a consent decision whose recorded scope is
+// not the one the resource's policy asks for now: the policy was added or
+// removed while the page was open, or the record predates the scope (it
+// has none) and the resource now needs bridge:read. The human must start
+// the authorization again and see what is asked.
+var ErrConsentScopeChanged = errors.New("the access requested changed since the consent page was shown")
+
+// CheckConsentScope is checked when a consent is approved, before any code
+// or grant is written. A consent for a resource without a Bridge policy,
+// recorded without a scope, always passes, as it did before.
+func (s *OAuthServer) CheckConsentScope(resource, scope string) error {
+	if scope != "" && scope != BridgeReadScope {
+		return ErrConsentScopeChanged
+	}
+	if s.ConsentScope(resource) != scope {
+		return ErrConsentScopeChanged
+	}
+	return nil
+}
+
 // checkBridgeGrantBinding refuses a grant on resource whose consent did
 // (bridge) or did not include bridge:read unless the resource's current
 // policy agrees. A grant for any resource without a Bridge policy, made

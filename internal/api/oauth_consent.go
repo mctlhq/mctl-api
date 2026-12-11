@@ -209,11 +209,15 @@ func (h *Handlers) requestConsent(w http.ResponseWriter, r *http.Request, c auth
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return "internal_error"
 	}
+	// The scope is read once, here, and both shown and recorded: the
+	// decision is checked against what the human saw, not the policy then.
+	scope := o.ConsentScope(c.Resource)
 	err = o.StoreConsent(r.Context(), token, auth.ConsentEntry{
 		Login: c.Login, PrincipalID: c.PrincipalID, Groups: c.Groups,
 		ClientID: c.ClientID, ClientName: client.ClientName, RedirectURI: c.RedirectURI,
 		CodeChallenge: c.CodeChallenge, ClientState: []byte(c.ClientState), Upstream: c.Upstream,
-		AuthMethod: client.AuthMethod, Resource: c.Resource, AuthTime: c.AuthTime, BrowserHash: consentHash(token),
+		AuthMethod: client.AuthMethod, Resource: c.Resource, AuthTime: c.AuthTime, Scope: scope,
+		BrowserHash: consentHash(token),
 	})
 	if err != nil {
 		slog.Error("failed to store consent", "error", err)
@@ -230,14 +234,18 @@ func (h *Handlers) requestConsent(w http.ResponseWriter, r *http.Request, c auth
 	if account == "" {
 		account = c.PrincipalID
 	}
+	lines := []string{
+		"An application is asking to access MCTL on your behalf.",
+		"Application: " + name,
+		"Client ID: " + c.ClientID,
+		"Returns to: " + redirect.Host,
+	}
+	if scope == auth.BridgeReadScope {
+		lines = append(lines, "Access requested: read-only Bridge access ("+auth.BridgeReadScope+") to "+c.Resource)
+	}
+	lines = append(lines, "You are signed in as "+account+". The application does not choose this account.")
 	renderShellPage(w, http.StatusOK, "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'"+consentFormTarget(redirect)+"; frame-ancestors 'none'", consentPage,
-		shellData{Title: "Authorize this application?", Lines: []string{
-			"An application is asking to access MCTL on your behalf.",
-			"Application: " + name,
-			"Client ID: " + c.ClientID,
-			"Returns to: " + redirect.Host,
-			"You are signed in as " + account + ". The application does not choose this account.",
-		}, Page: consentPageData{Token: token}})
+		shellData{Title: "Authorize this application?", Lines: lines, Page: consentPageData{Token: token}})
 	return "consent_required"
 }
 
@@ -349,6 +357,13 @@ func (h *Handlers) takeConsentDecision(w http.ResponseWriter, r *http.Request) s
 	if decision == "deny" {
 		oauthError(w, e.RedirectURI, state, "access_denied", "the user denied the request")
 		return "deny"
+	}
+	// Before any grant or code is written: the scope the human saw must still
+	// be the one the resource asks for. A record with no scope (written
+	// before it was recorded) passes only where none is asked for.
+	if err := o.CheckConsentScope(e.Resource, e.Scope); err != nil {
+		oauthError(w, e.RedirectURI, state, "access_denied", "the access requested has changed; start the authorization again")
+		return "scope_changed"
 	}
 	c := authzCompletion{
 		Login: e.Login, PrincipalID: e.PrincipalID, Groups: e.Groups, ClientID: e.ClientID,
