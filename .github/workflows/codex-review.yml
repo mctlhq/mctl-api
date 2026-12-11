@@ -1,0 +1,26 @@
+name: Codex PR review
+
+# Blocking Codex review. The reviewer, its safety model and the
+# repository-rules context live in
+# mctlhq/.github/.github/workflows/codex-review.yml.
+#
+# pull_request_target on purpose: this file, and the conventions below, are
+# then read from the default branch, so a pull request cannot rewrite them.
+# PR code is never checked out. No workflow-level concurrency: the reusable
+# job has its own group.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions: {}
+
+jobs:
+  codex-review:
+    uses: mctlhq/.github/.github/workflows/codex-review.yml@main
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      conventions: |
+        Focus on: authorization on every MCP tool and HTTP handler, tenant isolation, OAuth/DCR/CIMD client handling, DevLoop and Temporal workflow correctness, input validation, fail-closed reads of external state, and secrets leaking into logs.
