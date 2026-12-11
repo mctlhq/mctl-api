@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -1658,14 +1659,18 @@ func (s *OAuthServer) takeCode(ctx context.Context, code string) (authCodeEntry,
 	}
 	ctx, cancel := context.WithTimeout(ctx, flowStoreTimeout)
 	defer cancel()
-	var e authCodeEntry
-	ok, err := takeFlow(ctx, s.FlowStore, flowstore.KindCode, code, &e)
+	payload, ok, err := s.FlowStore.Take(ctx, flowstore.KindCode, code)
 	if err != nil {
 		slog.Error("oauth: flow store take code failed", "error", err)
 		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
 	}
 	if !ok {
 		return authCodeEntry{}, false, nil
+	}
+	e, err := decodeCodeEntry(payload)
+	if err != nil {
+		slog.Error("oauth: flow store take code failed", "error", err)
+		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
 	}
 	return e, true, nil
 }
@@ -1695,8 +1700,7 @@ func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(aut
 	payload, found, err := ct.TakeIf(ctx, flowstore.KindCode, code, func(p []byte) error {
 		// A malformed entry is not a refusal: it is taken and reported
 		// below as a failed read, as takeCode does.
-		var e authCodeEntry
-		if json.Unmarshal(p, &e) == nil {
+		if e, err := decodeCodeEntry(p); err == nil {
 			refused = keep(e)
 		}
 		return refused
@@ -1711,12 +1715,26 @@ func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(aut
 	if !found {
 		return authCodeEntry{}, false, nil
 	}
-	var e authCodeEntry
-	if err := json.Unmarshal(payload, &e); err != nil {
-		slog.Error("oauth: flow store take code failed", "error", fmt.Errorf("decode %s: %w", flowstore.KindCode, err))
+	e, err := decodeCodeEntry(payload)
+	if err != nil {
+		slog.Error("oauth: flow store take code failed", "error", err)
 		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
 	}
 	return e, true, nil
+}
+
+// decodeCodeEntry decodes a stored authorization code. A payload that does
+// not decode, or decodes to an entry without a client (JSON null, {}), is a
+// failed read, not a code: every issued code names its client.
+func decodeCodeEntry(p []byte) (authCodeEntry, error) {
+	var e authCodeEntry
+	if err := decodeFlow(flowstore.KindCode, p, &e); err != nil {
+		return authCodeEntry{}, err
+	}
+	if e.ClientID == "" {
+		return authCodeEntry{}, fmt.Errorf("decode %s: entry has no client", flowstore.KindCode)
+	}
+	return e, nil
 }
 
 // flowStoreTimeout bounds one shared-store round trip on the sign-in path.
@@ -1737,10 +1755,23 @@ func takeFlow(ctx context.Context, st flowstore.Store, kind, key string, v any) 
 	if err != nil || !ok {
 		return false, err
 	}
-	if err := json.Unmarshal(payload, v); err != nil {
-		return false, fmt.Errorf("decode %s: %w", kind, err)
+	if err := decodeFlow(kind, payload, v); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+// decodeFlow decodes a stored entry. JSON null decodes into a struct
+// without error and leaves it zero, so it is refused here: every stored
+// entry is an object, and a null one is a failed read.
+func decodeFlow(kind string, payload []byte, v any) error {
+	if bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
+		return fmt.Errorf("decode %s: null entry", kind)
+	}
+	if err := json.Unmarshal(payload, v); err != nil {
+		return fmt.Errorf("decode %s: %w", kind, err)
+	}
+	return nil
 }
 
 // ExchangeCode validates an authorization code + PKCE verifier and returns a signed JWT.
@@ -1789,6 +1820,12 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 			(e.AuthMethod == cimd.AuthMethodPrivateKeyJWT && method != cimd.AuthMethodPrivateKeyJWT) ||
 			!verifyPKCE(codeVerifier, e.CodeChallenge) ||
 			(len(requested) > 0 && wantResource != e.Resource) {
+			return nil
+		}
+		// A grant whose bound scope no longer matches its resource's policy
+		// is refused below whatever scope is asked for, so keeping the code
+		// would only invite a retry that cannot succeed.
+		if !s.codeScopeStillBound(e) {
 			return nil
 		}
 		if err := s.CheckBridgeReadRequest(e.Resource, clientID, scopes); errors.Is(err, ErrInvalidScope) {
@@ -1854,6 +1891,16 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	}
 	s.touchClient(clientID)
 	return accessToken, refreshToken, nil
+}
+
+// codeScopeStillBound reports whether the scope a code was issued with
+// still agrees with its resource's current Bridge policy.
+func (s *OAuthServer) codeScopeStillBound(e authCodeEntry) bool {
+	bridge := e.Scope == BridgeReadScope
+	if e.Scope != "" && !bridge {
+		return false
+	}
+	return s.checkBridgeGrantBinding(e.Resource, bridge) == nil
 }
 
 func (s *OAuthServer) checkMintPrincipal(pid string) error {

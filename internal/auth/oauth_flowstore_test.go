@@ -335,3 +335,33 @@ func TestTakeCodeIfKeepsRefusedCode(t *testing.T) {
 		})
 	}
 }
+
+// A stored null or client-less code is a failed read on both take paths,
+// never a zero-value code that fails later as a client mismatch.
+func TestTakeCodeMalformedEntryIsAFailedRead(t *testing.T) {
+	for _, payload := range []string{"null", " null ", "{}"} {
+		for _, path := range []string{"take", "take-if"} {
+			t.Run(path+" "+payload, func(t *testing.T) {
+				o := newTestOAuthServer(t)
+				st := newMemFlowStore()
+				o.FlowStore = st
+				ctx := context.Background()
+				if err := st.Put(ctx, flowstore.KindCode, "k", []byte(payload), time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if path == "take" {
+					_, _, err = o.takeCode(ctx, "k")
+				} else {
+					_, _, err = o.takeCodeIf(ctx, "k", func(authCodeEntry) error {
+						t.Error("keep called on a malformed entry")
+						return nil
+					})
+				}
+				if !errors.Is(err, ErrServerError) {
+					t.Fatalf("err = %v; want ErrServerError", err)
+				}
+			})
+		}
+	}
+}

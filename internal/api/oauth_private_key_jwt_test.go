@@ -870,3 +870,36 @@ func TestBridgeReadExchangeScopeRefusalKeepsCode(t *testing.T) {
 		t.Fatalf("code survived a failed PKCE check: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// A code issued without bridge:read, for a resource that gained a Bridge
+// policy since, cannot be redeemed whatever scope is asked for, so a scope
+// refusal does not keep it: it is spent and answered invalid_grant.
+func TestBridgeReadExchangeOfStaleCodeIsSpent(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	ctx := context.Background()
+	env := newPKJWTEnv(t)
+	useEdDSASigning(t, env.o)
+	env.o.CIMDAdvertise = true
+	env.o.DownstreamResources = []auth.DownstreamResource{{Resource: resource}}
+	if err := env.o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	verifier := sha256.Sum256([]byte(pkjwtVerifier))
+	code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.o.DownstreamResources[0].BridgeRead = &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID}
+	grant := codeGrant(code)
+	grant.Set("scope", "mctl")
+	rec, body := tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("stale code with a wrong scope: %d %s", rec.Code, rec.Body.String())
+	}
+	grant.Set("scope", auth.BridgeReadScope)
+	rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("stale code was kept: %d %s", rec.Code, rec.Body.String())
+	}
+}

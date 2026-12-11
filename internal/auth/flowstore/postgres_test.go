@@ -292,3 +292,37 @@ func TestTakeIfRacesTakeOnce(t *testing.T) {
 		t.Fatalf("entry taken %d times; want once", wins.Load())
 	}
 }
+
+// TakeIf reads expiry after it holds the row lock: a code that expires
+// while TakeIf waits on another transaction's lock is not redeemed.
+func TestTakeIfExpiryIsReadAfterTheLock(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	key := t.Name()
+	if err := s.Put(ctx, KindCode, key, []byte(`x`), 300*time.Millisecond); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	holder, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := holder.Exec(ctx, `SELECT 1 FROM oauth_flow_entries WHERE kind = $1 AND key_hash = $2 FOR UPDATE`, KindCode, keyHash(key)); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		found bool
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		_, found, err := s.TakeIf(ctx, KindCode, key, func([]byte) error { return nil })
+		done <- result{found, err}
+	}()
+	time.Sleep(600 * time.Millisecond) // TakeIf's transaction started before expiry
+	if err := holder.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if r := <-done; r.err != nil || r.found {
+		t.Fatalf("TakeIf after expiry under lock = %v, %v; want not found", r.found, r.err)
+	}
+}

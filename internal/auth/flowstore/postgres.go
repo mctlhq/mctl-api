@@ -125,8 +125,11 @@ func (s *PostgresStore) Take(ctx context.Context, kind, key string) ([]byte, boo
 
 // TakeIf locks the row for the length of keep, so a concurrent Take or
 // TakeIf waits and then finds the entry either still there (keep refused)
-// or gone. An expired row is deleted and reported as not found, as Take
-// does, without calling keep.
+// or gone. Expiry is read with clock_timestamp() once the lock is held:
+// now() is the transaction's start, and the locking statement's own output
+// is computed before any wait on the lock.
+// An expired row is deleted and reported as not found, as Take does,
+// without calling keep.
 func (s *PostgresStore) TakeIf(ctx context.Context, kind, key string, keep func([]byte) error) (_ []byte, _ bool, err error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -134,25 +137,32 @@ func (s *PostgresStore) TakeIf(ctx context.Context, kind, key string, keep func(
 	}
 	defer func() {
 		if err != nil {
-			_ = tx.Rollback(context.WithoutCancel(ctx))
+			// The caller's deadline bounds the rollback too.
+			_ = tx.Rollback(ctx)
 		}
 	}()
 	var (
 		payload []byte
+		expires time.Time
 		live    bool
 	)
 	h := keyHash(key)
 	err = tx.QueryRow(ctx,
-		`SELECT payload, expires_at > now() FROM oauth_flow_entries
+		`SELECT payload, expires_at FROM oauth_flow_entries
 		 WHERE kind = $1 AND key_hash = $2
 		 FOR UPDATE`,
-		kind, h).Scan(&payload, &live)
+		kind, h).Scan(&payload, &expires)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 		_ = tx.Rollback(ctx)
 		return nil, false, nil
 	}
 	if err != nil {
+		return nil, false, fmt.Errorf("oauth flow store: take %s: %w", kind, err)
+	}
+	// A statement's output is computed before it waits on the row lock,
+	// so expiry is read by a second one, on the store's clock.
+	if err = tx.QueryRow(ctx, `SELECT $1::timestamptz > clock_timestamp()`, expires).Scan(&live); err != nil {
 		return nil, false, fmt.Errorf("oauth flow store: take %s: %w", kind, err)
 	}
 	if live {
