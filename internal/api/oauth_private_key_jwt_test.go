@@ -448,10 +448,11 @@ func TestBridgeReadScopeBoundToGrant(t *testing.T) {
 				}
 				return r.body["refresh_token"].(string)
 			}
+			// Errorf, so a regression reports every refusal it breaks.
 			refused := func(r result, wantErr string) {
 				t.Helper()
 				if r.rec.Code != http.StatusBadRequest || r.body["error"] != wantErr {
-					t.Fatalf("want %s, got %d %s", wantErr, r.rec.Code, r.rec.Body.String())
+					t.Errorf("want %s, got %d scope=%v error=%v", wantErr, r.rec.Code, r.body["scope"], r.body["error"])
 				}
 			}
 
@@ -463,9 +464,9 @@ func TestBridgeReadScopeBoundToGrant(t *testing.T) {
 			// client authentication all match the generic grant: it is not
 			// widened, at exchange or at refresh, asked for or not.
 			setPolicy(policy())
-			refused(exchange(pendingGeneric), "invalid_grant")
 			refused(refresh(generic), "invalid_grant")
 			refused(refresh(generic, auth.BridgeReadScope), "invalid_grant")
+			refused(exchange(pendingGeneric), "invalid_grant")
 
 			// A Bridge grant keeps its scope across rotations.
 			bridge := want(exchange(issue(), auth.BridgeReadScope), auth.BridgeReadScope)
