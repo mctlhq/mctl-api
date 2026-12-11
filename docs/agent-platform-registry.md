@@ -411,7 +411,6 @@ default image. Until mctlhq/mctl-api#372 none of the pins were declared.
 | `mctl-agents-investigate` | `issue-investigator` | `dev_loop.py`, investigate step |
 | `mctl-agents-implement` | `implementer` | `dev_loop.py`, implement step |
 | `mctl-agents-shepherd` | `shepherd` | `dev_loop.py`, `_shepherd_tick` |
-| `mctl-agents-incidents` | `incident-responder` | `incidents.py` |
 
 - `agent_image` must match
   `ghcr.io/mctlhq/mctl-agents:<MAJOR.MINOR.PATCH[-pre]>` or
@@ -423,6 +422,11 @@ default image. Until mctlhq/mctl-api#372 none of the pins were declared.
 - Both are optional and `OmitWhenEmpty`: omitted or empty, they are not
   sent to Argo at all, so the CWFT's default image applies. Sending
   `agent_image=""` would override that default with an empty image.
+
+`mctl-agents-incidents` declares neither parameter on purpose. The incident
+responder holds the operator token, so its image is a literal in gitops
+(mctlhq/mctl-gitops#1980). A mctl-agents release that still sends the pin is
+accepted and the pin is dropped, with a `slog.Warn`.
 
 `TestExecuteOperation_DevLoopParamsAreNeverDropped`
 (`internal/api/handlers_write_devloop_params_test.go`) lists every

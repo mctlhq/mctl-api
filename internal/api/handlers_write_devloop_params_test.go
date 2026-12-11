@@ -165,9 +165,10 @@ var devLoopSubmissions = []struct {
 		},
 	},
 	{
-		// incidents.py IncidentLoopWorkflow. It sends no release pin: the
-		// responder's image comes from gitops only (mctlhq/mctl-gitops#1980),
-		// see TestExecuteOperation_IncidentsStripsTheImagePin.
+		// incidents.py IncidentLoopWorkflow. No release pin here: the
+		// responder's image comes from gitops only (mctlhq/mctl-gitops#1980).
+		// A release that still sends one has it dropped, see
+		// TestExecuteOperation_IncidentsStripsTheImagePin.
 		name:      "incident responder",
 		operation: "mctl-agents-incidents",
 		params:    map[string]string{"mode": "incident-responder"},

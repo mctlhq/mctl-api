@@ -100,9 +100,8 @@ type ParameterDef struct {
 // left to the caller.
 const agentImagePattern = `^ghcr\.io/mctlhq/mctl-agents(:[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]{1,64})?|@sha256:[0-9a-f]{64})$`
 
-// agentPinParams declares the release-pin pair the mctl-agents DevLoop (and
-// the incident responder) send when the agent registry has a released
-// version: agent_image, the image the CWFT runs, and agent_version,
+// agentPinParams declares the release-pin pair the mctl-agents DevLoop
+// sends when the agent registry has a released version: agent_image, the image the CWFT runs, and agent_version,
 // "<agent>@<version>", carried for the record. Both CWFTs declare them with
 // agent_image defaulting to the current pin, so both are OmitWhenEmpty: an
 // unpinned caller keeps the CWFT default. agent_version is bound to the one
