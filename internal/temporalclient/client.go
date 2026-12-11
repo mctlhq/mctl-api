@@ -29,9 +29,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mctlhq/mctl-api/internal/bridge"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/converter"
 )
 
 // ErrInvalidIssueURL marks a caller-input validation failure (malformed
@@ -124,6 +126,17 @@ func WorkflowIDForIssueURL(issueURL string) (string, error) {
 	return fmt.Sprintf("dev-loop-mctlhq-%s-%s", repo, issueNumber), nil
 }
 
+// RepoForIssueURL returns the repository name (under mctlhq) of an issue URL
+// WorkflowIDForIssueURL accepts, so a caller can judge the repository the
+// workflow id is derived from.
+func RepoForIssueURL(issueURL string) (string, error) {
+	m := issueURLPattern.FindStringSubmatch(issueURL)
+	if m == nil {
+		return "", fmt.Errorf("%w: %q", ErrInvalidIssueURL, issueURL)
+	}
+	return m[1], nil
+}
+
 // WorkflowIDForProposalRef derives a DevLoopWorkflow id from the
 // `proposal_ref` a lifecycle ownership record carries.
 //
@@ -181,17 +194,29 @@ func (c *Client) RestartAbandonedDevLoopWorkflow(ctx context.Context, issueURL s
 	return c.startDevLoop(ctx, issueURL, enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE)
 }
 
+type devLoopStartMarkerKey struct{}
+
+const devLoopStartMarkerMemo = "mctl_api_proposal_review_start"
+
+func WithDevLoopStartMarker(ctx context.Context, marker string) context.Context {
+	return context.WithValue(ctx, devLoopStartMarkerKey{}, marker)
+}
+
 func (c *Client) startDevLoop(ctx context.Context, issueURL string, reuse enumspb.WorkflowIdReusePolicy) (workflowID, runID string, err error) {
 	workflowID, err = WorkflowIDForIssueURL(issueURL)
 	if err != nil {
 		return "", "", err
 	}
-	run, err := c.temporal.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+	options := client.StartWorkflowOptions{
 		ID:                       workflowID,
 		TaskQueue:                TaskQueue,
 		WorkflowIDReusePolicy:    reuse,
 		WorkflowIDConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
-	}, DevLoopWorkflowType, issueRef{IssueURL: issueURL})
+	}
+	if marker, ok := ctx.Value(devLoopStartMarkerKey{}).(string); ok && marker != "" {
+		options.Memo = map[string]interface{}{devLoopStartMarkerMemo: marker}
+	}
+	run, err := c.temporal.ExecuteWorkflow(ctx, options, DevLoopWorkflowType, issueRef{IssueURL: issueURL})
 	if err != nil {
 		return "", "", fmt.Errorf("temporalclient: start workflow: %w", err)
 	}
@@ -274,6 +299,27 @@ func (c *Client) SignalAbandon(ctx context.Context, workflowID, runID string, pa
 	return nil
 }
 
+// BridgeResultSignalName is the signal the bridge dispatcher sends to the
+// workflow that enqueued a command, once its result is durably recorded
+// (mctl-api#962). The payload carries only the command id and the result
+// digest, so the workflow can dedupe and then read the outcome back.
+const BridgeResultSignalName = "bridge-result"
+
+// SignalBridgeResult delivers a recorded bridge result to the stored
+// workflow/run only. A Temporal NotFound is returned wrapped in
+// bridge.ErrSignalTargetNotFound so the dispatcher records it as terminal
+// "unknown" rather than success.
+func (c *Client) SignalBridgeResult(ctx context.Context, workflowID, runID, commandID, resultDigest string) error {
+	payload := map[string]string{"command_id": commandID, "result_digest": resultDigest}
+	if err := c.temporal.SignalWorkflow(ctx, workflowID, runID, BridgeResultSignalName, payload); err != nil {
+		if IsNotFound(err) {
+			return fmt.Errorf("temporalclient: signal %s on %s: %w", BridgeResultSignalName, workflowID, bridge.ErrSignalTargetNotFound)
+		}
+		return fmt.Errorf("temporalclient: signal %s on %s: %w", BridgeResultSignalName, workflowID, err)
+	}
+	return nil
+}
+
 // statusName maps a Temporal workflow execution status to the short name
 // DescribeDevLoop has always returned, e.g. "Running", "Completed",
 // "Failed", "TimedOut", "Terminated". Unrecognized values map to "Unknown" —
@@ -306,9 +352,10 @@ func statusName(status enumspb.WorkflowExecutionStatus) string {
 // already-existing execution's identity instead of stamping a fresh "started"
 // message on it (issue #287).
 type DevLoopExecution struct {
-	Status    string
-	RunID     string
-	StartTime time.Time
+	StartMarker string
+	Status      string
+	RunID       string
+	StartTime   time.Time
 }
 
 // DescribeDevLoopExecution returns the status, run id and start time of the
@@ -343,10 +390,17 @@ func (c *Client) DescribeDevLoopRun(ctx context.Context, workflowID, runID strin
 		return nil, fmt.Errorf("temporalclient: describe %s run %q: %w", workflowID, runID, err)
 	}
 	info := resp.GetWorkflowExecutionInfo()
+	var marker string
+	if p := info.GetMemo().GetFields()[devLoopStartMarkerMemo]; p != nil {
+		if err := converter.GetDefaultDataConverter().FromPayload(p, &marker); err != nil {
+			marker = ""
+		}
+	}
 	return &DevLoopExecution{
-		Status:    statusName(info.GetStatus()),
-		RunID:     info.GetExecution().GetRunId(),
-		StartTime: info.GetStartTime().AsTime(),
+		StartMarker: marker,
+		Status:      statusName(info.GetStatus()),
+		RunID:       info.GetExecution().GetRunId(),
+		StartTime:   info.GetStartTime().AsTime(),
 	}, nil
 }
 

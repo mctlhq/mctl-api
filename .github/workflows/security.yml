@@ -29,6 +29,38 @@ jobs:
       - name: govulncheck
         run: govulncheck ./...
 
+  # gosec is split out of validate.yml's lint job: its taint analysis is slow
+  # on internal/api. Reads the shared .golangci.yml (same gosec excludes).
+  gosec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+      # Installed from the module (verified by the Go checksum database), not
+      # through golangci-lint-action: v8 has no install-only input and would
+      # run every linter here. Keep the version equal to validate.yml's.
+      - name: Install golangci-lint
+        run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
+      # The analysis of internal/api peaked at 15.5 GB on a 16 GB runner and
+      # the runner was shut down. Collect garbage earlier and one package at a
+      # time (slower, same rules), with swap as headroom.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 16G /gosec-swap
+          sudo chmod 600 /gosec-swap
+          sudo mkswap /gosec-swap
+          sudo swapon /gosec-swap
+          free -h
+      - name: gosec
+        env:
+          GOGC: "30"
+          GOMEMLIMIT: 12GiB
+        run: /usr/bin/time -v golangci-lint run --enable-only gosec --concurrency 2 --timeout 25m ./...
+
   trivy:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -63,7 +95,7 @@ jobs:
       # Skipped for fork and Dependabot PRs, whose read-only token cannot upload.
       - name: Upload Trivy SARIF to Code Scanning
         if: always() && hashFiles('trivy-results.sarif') != '' && (github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'))
-        uses: github/codeql-action/upload-sarif@4bfa242aa49c5f7c6770b98670d354a7dfac05f8 # v3.39.1
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: trivy-results.sarif
           category: trivy-fs

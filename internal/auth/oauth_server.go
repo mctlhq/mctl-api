@@ -34,10 +34,12 @@ import (
 	"unicode/utf8"
 
 	jose "github.com/go-jose/go-jose/v4"
+	"github.com/jackc/pgx/v5"
 	"github.com/mctlhq/mctl-api/internal/auth/cimd"
 	"github.com/mctlhq/mctl-api/internal/auth/clientstore"
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
+	"github.com/mctlhq/mctl-api/internal/auth/teamgrant"
 )
 
 // ErrServerError is returned by OAuth server operations that fail due to a
@@ -153,6 +155,10 @@ type OAuthServer struct {
 	newClientID func() string
 	// BaseURL is the public base URL of this server, e.g. "https://api.mctl.ai".
 	BaseURL string
+	// ConnectReady opens the Connect resource (ConnectResource) at authorize,
+	// code exchange and refresh. Set once at startup from the same value the
+	// router gets; false (the zero value) answers invalid_target.
+	ConnectReady bool
 	// GitHubClientID / GitHubClientSecret are the GitHub OAuth App credentials.
 	GitHubClientID     string
 	GitHubClientSecret string
@@ -168,6 +174,41 @@ type OAuthServer struct {
 	// verification but confined to a few routes (see internal/api). Empty
 	// disables it: the resource answers invalid_target.
 	SupportResource string
+	// GlovoResource is the RFC 8707 resource of the Glovo MCP facade
+	// (GLOVO_MCP_RESOURCE). Empty disables it. It is admitted for a flow only
+	// while GlovoReady holds (GLOVO_ENABLED plus every dependency), and then
+	// only with an explicit team grant; otherwise ErrGlovoNotReady.
+	// Verification accepts it only as the single aud of a token and confines
+	// it to no route yet (see internal/api).
+	GlovoResource string
+	// GlovoLinkResource is the RFC 8707 resource of the Glovo account-link
+	// flow (GLOVO_LINK_RESOURCE). Empty disables it, and every other flow is
+	// then unchanged. It is admitted only while GlovoReady holds. A token
+	// minted for it carries auth_time, never has a refresh token, and is
+	// refused by this server's own verification: only the Glovo service,
+	// which checks the signature against the JWKS, accepts it.
+	GlovoLinkResource string
+	// DownstreamResources are the MCP servers that trust this server's
+	// tokens (OAUTH_MCP_RESOURCES, mctl-api#1062). A token for one of them
+	// is minted only for a principal and never accepted by this API.
+	DownstreamResources []DownstreamResource
+	// IsAdminPrincipal reports a platform admin (ADMIN_PRINCIPALS); it gates
+	// admin-only downstream resources. Nil means no principal is an admin.
+	IsAdminPrincipal func(principalID string) bool
+	// GlovoEnabled is the kill switch (GLOVO_ENABLED, default false). The
+	// Glovo resource is admitted only while it is on and GlovoReady holds;
+	// GlovoResource alone never opens it.
+	GlovoEnabled bool
+	// TeamGrants stores the team grants of Glovo flows; TeamEligibility is
+	// the live membership-and-allowlist answer. Both are required by
+	// GlovoReady. Inject via main.go after construction.
+	TeamGrants      teamgrant.Store
+	TeamEligibility TeamEligibility
+	// GlovoConsent admits a personal grant: a principal with no eligible
+	// team that holds the glovo:c2 consent is scoped to itself. Nil (the
+	// default, and GLOVO_CONSENT_ENABLED off) keeps the team-only behaviour:
+	// no personal grant is created, exchanged, refreshed or resolved.
+	GlovoConsent GlovoConsentSource
 	// RejectHS256 refuses every HS256 access token (OAUTH_JWT_ACCEPT_HS256
 	// false). The zero value accepts them.
 	RejectHS256 bool
@@ -838,21 +879,36 @@ func NewOAuthServer(baseURL, ghClientID, ghClientSecret string, jwtSecret []byte
 	return s
 }
 
-// ResolveGroups resolves the tenant groups for a GitHub login, best-effort.
+// ResolveGroups resolves the tenant groups for a GitHub login at sign-in.
 // It is the exported entry point used at login
 // (internal/api/oauth_handlers.go, right after the GitHub OAuth callback
-// validates the login) and is reimplemented over resolveGroupsChecked,
-// discarding the error: a resolver failure (or none configured) at login
-// time still grants "admins" as computed right now, exactly as it did before
-// this method existed. Unlike the per-request paths, login waits out an
-// in-progress gitops refresh rather than accepting a "busy" decline. Login is
-// not a hot path, and the groups resolved here become the refresh-token
-// snapshot that later degraded resolutions fall back on.
-func (s *OAuthServer) ResolveGroups(login string) []string {
-	if groups, err := s.resolveGroups(login, true); err == nil {
-		return groups
+// validates the login) and is built over resolveGroups. A resolver failure
+// is returned, wrapped in ErrServerError, and the caller must not issue a
+// token: the groups resolved here become the access token and the 30-day
+// refresh-token snapshot, so an incomplete set would lock the user out of
+// their tenants with nothing saying why (mctl-api#158). A deployment with
+// no TenantResolver is the feature being off, not a failure: it yields
+// "admins" as computed right now, as before. Unlike the per-request paths,
+// login waits out an in-progress gitops refresh rather than accepting a
+// "busy" decline. Login is not a hot path.
+//
+// ctx is checked before and after the lookup; TenantResolver itself takes
+// no context, so a cancelled request is not interrupted mid-lookup.
+func (s *OAuthServer) ResolveGroups(ctx context.Context, login string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("resolve groups: %w: %w", ErrServerError, err)
 	}
-	return s.withAdmins(login, nil)
+	groups, err := s.resolveGroups(login, true)
+	if errors.Is(err, errResolverNotConfigured) {
+		return s.withAdmins(login, nil), nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolve groups: %w: %w", ErrServerError, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("resolve groups: %w: %w", ErrServerError, err)
+	}
+	return groups, nil
 }
 
 // resolveGroupsChecked resolves groups for login, reporting failure instead
@@ -1178,6 +1234,36 @@ func (s *OAuthServer) awaitBusyResolver(login string) ([]string, error) {
 	}
 }
 
+// ValidateRedirectPrefix reports whether a wildcard OAUTH_ALLOWED_REDIRECT_URIS
+// entry (one ending in "*") is well formed: an https URL with a host and a
+// path, the "*" only as the last character, and no userinfo, query or
+// fragment. The matcher compares scheme, host and path only, so a query or
+// fragment in an entry would be silently dropped and the entry would admit
+// more than it reads; such entries are refused instead. Exact entries (no
+// trailing "*") are not checked here.
+func ValidateRedirectPrefix(entry string) error {
+	_, err := parseRedirectPrefix(entry)
+	return err
+}
+
+func parseRedirectPrefix(entry string) (*url.URL, error) {
+	prefix, ok := strings.CutSuffix(entry, "*")
+	if !ok {
+		return nil, fmt.Errorf("wildcard entry must end in *")
+	}
+	if strings.ContainsAny(prefix, "*?#\\") {
+		return nil, fmt.Errorf("wildcard entry may contain * only as its last character and no ?, # or backslash")
+	}
+	pu, err := url.Parse(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("wildcard entry is not a URL: %w", err)
+	}
+	if pu.Scheme != "https" || pu.Host == "" || !strings.HasPrefix(pu.Path, "/") || pu.User != nil || pu.Opaque != "" {
+		return nil, fmt.Errorf("wildcard entry must be an https URL with a host, no userinfo and a non-empty path prefix")
+	}
+	return pu, nil
+}
+
 // IsRedirectURIAllowed returns true if uri is in the static whitelist, is a
 // loopback callback, or was registered by the client identified by clientID.
 // Allowlist entries ending with "/*" are treated as prefix matches
@@ -1225,10 +1311,27 @@ func (s *OAuthServer) IsRedirectURIAllowedCtx(ctx context.Context, clientID, uri
 		return true
 	}
 	for _, allowed := range s.AllowedRedirectURIs {
-		if strings.HasSuffix(allowed, "/*") {
-			if strings.HasPrefix(uri, strings.TrimSuffix(allowed, "*")) {
-				return true
+		if strings.HasSuffix(allowed, "*") {
+			allowedParsed, err := parseRedirectPrefix(allowed)
+			if err != nil {
+				continue
 			}
+			u, err := url.Parse(uri)
+			if err != nil || u.Scheme != allowedParsed.Scheme || !strings.EqualFold(u.Host, allowedParsed.Host) || u.User != nil || u.Fragment != "" {
+				continue
+			}
+			// Reject dot-segments and URL-encoded dots in the path to prevent traversal evasion.
+			if strings.Contains(u.Path, "..") || strings.Contains(u.Path, "/.") || strings.Contains(u.RawPath, "%2e") || strings.Contains(u.RawPath, "%2E") || strings.ContainsRune(u.Path, '\\') {
+				continue
+			}
+			if !strings.HasPrefix(u.Path, allowedParsed.Path) {
+				continue
+			}
+			// A delimiter-terminated prefix like "-" requires a non-empty remainder.
+			if strings.HasSuffix(allowedParsed.Path, "-") && u.Path == allowedParsed.Path {
+				continue
+			}
+			return true
 		} else if allowed == uri {
 			return true
 		}
@@ -1426,11 +1529,73 @@ func (s *OAuthServer) IssueCode(ctx context.Context, login, principalID, clientI
 // token_endpoint_auth_method was read from its document at consent. With
 // none given, a CIMD client's document is resolved here instead.
 func (s *OAuthServer) IssueCodeWithAuthMethod(ctx context.Context, login, principalID, clientID, redirectURI, codeChallenge string, groups []string, authMethod, resource string) (string, error) {
+	return s.IssueCodeForTeamGrant(ctx, login, principalID, clientID, redirectURI, codeChallenge, groups, authMethod, resource, "", "")
+}
+
+// IssueCodeForTeamGrant is IssueCodeWithAuthMethod for a code bound to a
+// pending team grant. A code for the Glovo resource without one is refused,
+// so no path but the consent step can yield a Glovo token.
+func (s *OAuthServer) IssueCodeForTeamGrant(ctx context.Context, login, principalID, clientID, redirectURI, codeChallenge string, groups []string, authMethod, resource, teamGrantID, selectedTenant string) (string, error) {
+	return s.issueCodeForGrant(ctx, login, principalID, clientID, redirectURI, codeChallenge, groups, authMethod, resource, teamGrantID, selectedTenant, false)
+}
+
+// IssueCodeForLink is IssueCodeWithAuthMethod for the Glovo link resource: the
+// code carries authTime, the upstream's own report of when the human last
+// authenticated. A link code without one is refused, and so is a non-link
+// resource, so no other flow can mint an auth_time.
+func (s *OAuthServer) IssueCodeForLink(ctx context.Context, login, principalID, clientID, redirectURI, codeChallenge string, groups []string, authMethod, resource string, authTime int64) (string, error) {
+	if !s.isGlovoLinkFlow(resource) || authTime <= 0 {
+		return "", errors.New("a link code needs the link resource and an authentication time")
+	}
+	return s.issueCodeAt(ctx, login, principalID, clientID, redirectURI, codeChallenge, groups, authMethod, resource, "", "", false, authTime)
+}
+
+// IssueCodeForPersonalGrant is IssueCodeForTeamGrant for a code bound to a
+// pending personal grant, which names no team.
+func (s *OAuthServer) IssueCodeForPersonalGrant(ctx context.Context, login, principalID, clientID, redirectURI, codeChallenge string, groups []string, authMethod, resource, grantID string) (string, error) {
+	return s.issueCodeForGrant(ctx, login, principalID, clientID, redirectURI, codeChallenge, groups, authMethod, resource, grantID, "", true)
+}
+
+func (s *OAuthServer) issueCodeForGrant(ctx context.Context, login, principalID, clientID, redirectURI, codeChallenge string, groups []string, authMethod, resource, teamGrantID, selectedTenant string, personal bool) (string, error) {
+	return s.issueCodeAt(ctx, login, principalID, clientID, redirectURI, codeChallenge, groups, authMethod, resource, teamGrantID, selectedTenant, personal, 0)
+}
+
+// issueCodeAt is issueCodeForGrant with the authentication time a link code
+// carries (0 for every other flow, which refuses a non-zero one).
+func (s *OAuthServer) issueCodeAt(ctx context.Context, login, principalID, clientID, redirectURI, codeChallenge string, groups []string, authMethod, resource, teamGrantID, selectedTenant string, personal bool, authTime int64) (string, error) {
+	if s.isGlovoLinkFlow(resource) {
+		if !s.GlovoReady() {
+			return "", ErrGlovoNotReady
+		}
+		if authTime <= 0 || teamGrantID != "" || personal {
+			return "", errors.New("a link code needs an authentication time and no grant")
+		}
+	} else if authTime != 0 {
+		return "", errors.New("an authentication time is only for the link resource")
+	}
+	if s.isGlovoFlow(resource) {
+		if !s.GlovoReady() {
+			return "", ErrGlovoNotReady
+		}
+		switch {
+		case personal && (teamGrantID == "" || selectedTenant != "" || s.GlovoConsent == nil):
+			return "", errors.New("a personal code for the glovo resource needs a personal grant and no team")
+		case !personal && (teamGrantID == "" || selectedTenant == ""):
+			return "", errors.New("a code for the glovo resource needs a team grant")
+		}
+	} else if teamGrantID != "" || personal {
+		return "", errors.New("a team grant is only for the glovo resource")
+	}
 	if err := s.checkMintPrincipal(principalID); err != nil {
 		return "", err
 	}
 	if principalID != "" && !ValidPrincipalID(principalID) {
 		return "", fmt.Errorf("malformed principal id %q", principalID)
+	}
+	// Refused before a code exists, so a non-admin is told at sign-in rather
+	// than by the token endpoint.
+	if _, err := s.checkDownstreamPrincipal(resource, principalID); err != nil {
+		return "", err
 	}
 	b := make([]byte, 24)
 	if _, err := rand.Read(b); err != nil {
@@ -1447,6 +1612,8 @@ func (s *OAuthServer) IssueCodeWithAuthMethod(ctx context.Context, login, princi
 		Resource:      resource,
 		CreatedAt:     time.Now(),
 	}
+	entry.TeamGrantID, entry.SelectedTenant, entry.PersonalGrant = teamGrantID, selectedTenant, personal
+	entry.AuthTime = authTime
 	if s.IsCIMDClient(clientID) {
 		// Recorded so the code can only be redeemed with the authentication
 		// the client declared when it was issued, even if its document later
@@ -1569,15 +1736,25 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	if len(requested) > 0 && wantResource != entry.Resource {
 		return "", "", fmt.Errorf("%w: the code was issued for a different resource", ErrInvalidTarget)
 	}
-	accessToken, err := s.issueJWTFor(entry.Login, entry.PrincipalID, entry.Groups, s.audienceForResource(entry.Resource), entry.ClientID)
-	if err != nil {
-		return "", "", err
-	}
 	// The session remembers a private_key_jwt client's method, so it can
 	// only be refreshed with it, whatever the document says later.
 	bound := ""
 	if method == cimd.AuthMethodPrivateKeyJWT {
 		bound = method
+	}
+	if s.isGlovoFlow(entry.Resource) {
+		return s.exchangeGlovoCode(ctx, entry, clientID, bound)
+	}
+	if s.isGlovoLinkFlow(entry.Resource) {
+		return s.exchangeLinkCode(entry, clientID)
+	}
+	aud, err := s.sessionAudience(entry.Resource)
+	if err != nil {
+		return "", "", err
+	}
+	accessToken, err := s.issueJWTFor(entry.Login, entry.PrincipalID, entry.Groups, aud, entry.ClientID)
+	if err != nil {
+		return "", "", err
 	}
 	refreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, entry.Groups, clientID, bound, entry.Resource)
 	if err != nil {
@@ -1624,6 +1801,19 @@ func (s *OAuthServer) IssueJWT(login, principalID string, groups []string) (stri
 
 // issueJWTFor is IssueJWT for an explicit audience; "" is the default one.
 func (s *OAuthServer) issueJWTFor(login, principalID string, groups []string, aud, clientID string) (string, error) {
+	return s.issueJWTWithGrant(login, principalID, groups, aud, clientID, "", "", false)
+}
+
+// issueJWTWithGrant is issueJWTFor that also signs the grant claims: tgr and
+// stn for a team grant, tgr and tgk "personal" for a personal grant. They are
+// set only for the Glovo audience, never for any other.
+func (s *OAuthServer) issueJWTWithGrant(login, principalID string, groups []string, aud, clientID, teamGrantID, selectedTenant string, personal bool) (string, error) {
+	return s.issueJWTAt(login, principalID, groups, aud, clientID, teamGrantID, selectedTenant, personal, 0)
+}
+
+// issueJWTAt is issueJWTWithGrant with the authentication time a link token
+// carries (0 for every other audience).
+func (s *OAuthServer) issueJWTAt(login, principalID string, groups []string, aud, clientID, teamGrantID, selectedTenant string, personal bool, authTime int64) (string, error) {
 	if aud == "" {
 		aud = s.accessAudience()
 	}
@@ -1633,12 +1823,21 @@ func (s *OAuthServer) issueJWTFor(login, principalID string, groups []string, au
 	if principalID != "" && !ValidPrincipalID(principalID) {
 		return "", fmt.Errorf("issue token: %q is not a principal id", principalID)
 	}
+	downstream, err := s.checkDownstreamPrincipal(aud, principalID)
+	if err != nil {
+		return "", err
+	}
 	subject := login
 	if subject == "" {
 		if principalID == "" {
 			return "", errors.New("issue token: neither a login nor a principal")
 		}
 		subject = principalID
+	}
+	if downstream {
+		// A downstream keys its user by principal: sub is the principal,
+		// and neither the GitHub login nor the groups leave this server.
+		subject, groups = principalID, nil
 	}
 	ttl := s.AccessTokenTTL
 	if ttl == 0 {
@@ -1654,6 +1853,23 @@ func (s *OAuthServer) issueJWTFor(login, principalID string, groups []string, au
 		Groups:    groups,
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(ttl).Unix(),
+	}
+	if s.isGlovoFlow(aud) {
+		payload.TeamGrant, payload.SelectedTenant = teamGrantID, selectedTenant
+		if personal {
+			if teamGrantID == "" || selectedTenant != "" {
+				return "", errors.New("issue token: a personal grant names a grant and no team")
+			}
+			payload.GrantKind = grantKindPersonal
+		}
+	}
+	if s.isGlovoLinkFlow(aud) {
+		// The upstream's own report of the last authentication, for the
+		// link audience only: no other token carries auth_time.
+		if authTime <= 0 {
+			return "", errors.New("issue token: a link token needs an authentication time")
+		}
+		payload.AuthTime = authTime
 	}
 	return s.signAccessToken(payload)
 }
@@ -1680,16 +1896,16 @@ func (s *OAuthServer) issueRefreshToken(login, principalID string, groups []stri
 	if err := s.checkMintPrincipal(principalID); err != nil {
 		return "", err
 	}
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", fmt.Errorf("generate refresh token: %w", err)
+	if s.isGlovoFlow(resource) {
+		return "", errors.New("a refresh token for the glovo resource is issued only by the bound code exchange")
 	}
-	token := base64.RawURLEncoding.EncodeToString(b)
-	ttl := s.RefreshTokenTTL
-	if ttl == 0 {
-		ttl = 30 * 24 * time.Hour
+	if s.isGlovoLinkFlow(resource) {
+		return "", errors.New("a refresh token is never issued for the glovo link resource")
 	}
-	expiresAt := time.Now().Add(ttl)
+	token, expiresAt, err := s.newRefreshTokenValue()
+	if err != nil {
+		return "", err
+	}
 	if s.RefreshStore != nil {
 		if err := s.RefreshStore.Insert(token, clientID, refreshstore.Session{Login: login, PrincipalID: principalID, Groups: groups, AuthMethod: authMethod, Resource: resource}, expiresAt); err != nil {
 			slog.Error("oauth: refresh store insert failed", "error", err)
@@ -1708,6 +1924,19 @@ func (s *OAuthServer) issueRefreshToken(login, principalID string, groups []stri
 		ExpiresAt:   expiresAt,
 	})
 	return token, nil
+}
+
+// newRefreshTokenValue draws a refresh token and its expiry.
+func (s *OAuthServer) newRefreshTokenValue() (string, time.Time, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", time.Time{}, fmt.Errorf("generate refresh token: %w", err)
+	}
+	ttl := s.RefreshTokenTTL
+	if ttl == 0 {
+		ttl = 30 * 24 * time.Hour
+	}
+	return base64.RawURLEncoding.EncodeToString(b), time.Now().Add(ttl), nil
 }
 
 // RefreshAccessToken validates a refresh token, rotates it, and issues a new access token.
@@ -1765,9 +1994,11 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		// successor was committed, the portal kept the old token, and its
 		// next attempt was read as a replay and revoked the family as stolen.
 		var refused error
-		downgrade := false
-		accept := func(sess refreshstore.Session) error {
-			refused, downgrade = nil, false
+		downgrade, revokeGrant := false, false
+		var grant teamgrant.Grant
+		var aud string
+		accept := func(ctx context.Context, tx pgx.Tx, sess refreshstore.Session) error {
+			refused, downgrade, revokeGrant, grant, aud = nil, false, false, teamgrant.Grant{}, ""
 			if err := checkSessionAuthMethod(sess.AuthMethod, method); err != nil {
 				refused, downgrade = err, true
 				return err
@@ -1776,14 +2007,52 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 				refused = err
 				return err
 			}
+			// The audience is re-resolved and the downstream principal
+			// checked here too, before the successor is written: a registry
+			// entry removed, or a principal dropped from the admins of an
+			// admin-only resource, refuses without spending the token.
+			a, err := s.sessionAudience(sess.Resource)
+			if err != nil {
+				refused = err
+				return err
+			}
+			if _, err := s.checkDownstreamPrincipal(a, sess.PrincipalID); err != nil {
+				refused = err
+				return err
+			}
+			aud = a
 			if err := s.refreshablePrincipal(sess.Login, sess.PrincipalID); err != nil {
 				refused = err
 				return err
 			}
+			// A team grant is read and refused here, on the rotation's own
+			// transaction, and never written: a write would roll back with
+			// the refusal. A lost grant or team revokes after RotateIfTx.
+			if err := s.glovoRefreshAccept(ctx, tx, sess, clientID, &grant, &revokeGrant); err != nil {
+				if !errors.Is(err, ErrServerError) {
+					refused = err
+				}
+				return err
+			}
 			return nil
 		}
-		sess, err := s.RefreshStore.RotateIf(refreshToken, newToken, clientID, time.Now().Add(ttl), accept)
+		var sess refreshstore.Session
+		var err error
+		if bs, ok := s.RefreshStore.(refreshstore.BoundStore); ok {
+			sess, err = bs.RotateIfTx(refreshToken, newToken, clientID, time.Now().Add(ttl), accept)
+		} else {
+			sess, err = s.RefreshStore.RotateIf(refreshToken, newToken, clientID, time.Now().Add(ttl), func(sess refreshstore.Session) error {
+				return accept(ctx, nil, sess)
+			})
+		}
 		if err != nil && refused != nil && errors.Is(err, refused) {
+			if revokeGrant {
+				// The grant is lost or its team is: end the family and the
+				// grant together, after the refusal, never inside accept.
+				if rerr := s.RefreshStore.RevokeFamily(refreshToken, clientID, "team_grant_invalid"); rerr != nil {
+					slog.Error("oauth: refresh store revoke on lost team grant failed", "error", rerr)
+				}
+			}
 			if downgrade {
 				// The token was presented without the authentication its
 				// session was issued under, so whoever holds it is not that
@@ -1820,7 +2089,7 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		if !s.PrincipalMode {
 			groups = s.groupsForSession(sess.Login, sess.Groups)
 		}
-		accessToken, err := s.issueJWTFor(sess.Login, sess.PrincipalID, groups, s.audienceForResource(sess.Resource), clientID)
+		accessToken, err := s.issueJWTWithGrant(sess.Login, sess.PrincipalID, groups, aud, clientID, sess.TeamGrantID, grant.Tenant, grant.IsPersonal())
 		if err != nil {
 			return "", "", err
 		}
@@ -1835,6 +2104,15 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID == clientID &&
 		checkSessionAuthMethod(peeked.AuthMethod, method) == nil {
 		if err := resourceRefused(peeked.Resource); err != nil {
+			return "", "", err
+		}
+		// Likewise a removed registry entry or a principal no longer
+		// allowed on a downstream resource: refused before the delete.
+		aud, err := s.sessionAudience(peeked.Resource)
+		if err != nil {
+			return "", "", err
+		}
+		if _, err := s.checkDownstreamPrincipal(aud, peeked.PrincipalID); err != nil {
 			return "", "", err
 		}
 	}
@@ -1855,6 +2133,10 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if err := resourceRefused(entry.Resource); err != nil {
 		return "", "", err
 	}
+	if s.isGlovoFlow(entry.Resource) {
+		// No team grant is bound without the Postgres store.
+		return "", "", ErrTeamGrantInvalid
+	}
 	// The successor row records the groups only when they are a fresh
 	// resolution. A degraded or fail-closed fallback must not overwrite the
 	// snapshot: that would leave the next outage nothing to fall back on
@@ -1867,7 +2149,11 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if !s.PrincipalMode {
 		groups, fresh = s.sessionGroups(entry.Login, entry.Groups)
 	}
-	accessToken, err := s.issueJWTFor(entry.Login, entry.PrincipalID, groups, s.audienceForResource(entry.Resource), clientID)
+	aud, err := s.sessionAudience(entry.Resource)
+	if err != nil {
+		return "", "", err
+	}
+	accessToken, err := s.issueJWTFor(entry.Login, entry.PrincipalID, groups, aud, clientID)
 	if err != nil {
 		return "", "", err
 	}
@@ -1912,17 +2198,23 @@ func (s *OAuthServer) refreshablePrincipal(login, principalID string) error {
 // the persistent store is active — see refreshstore.Store).
 // clientID scopes the revocation to tokens issued for that client; pass ""
 // to revoke unconditionally (in-memory fallback, or when client is unknown).
-func (s *OAuthServer) RevokeRefreshToken(refreshToken, clientID string) {
+//
+// A store failure is returned, never swallowed: the family and its team grant
+// are revoked in one transaction, and a revocation that did not happen must
+// not be reported as one (RFC 7009 section 2.2.1 allows a 503).
+func (s *OAuthServer) RevokeRefreshToken(refreshToken, clientID string) error {
 	if refreshToken == "" {
-		return
+		return nil
 	}
 	if s.RefreshStore != nil {
 		if err := s.RefreshStore.RevokeFamily(refreshToken, clientID, "explicit_revoke"); err != nil {
 			slog.Warn("oauth: failed to revoke refresh token family", "error", err)
+			return fmt.Errorf("revoke refresh token: %w", ErrServerError)
 		}
-		return
+		return nil
 	}
 	s.refreshTokens.delete(refreshToken)
+	return nil
 }
 
 // RevokePrincipalSessions revokes every refresh token recorded for
@@ -1962,6 +2254,12 @@ func (s *OAuthServer) ValidateJWT(token string) (*User, error) {
 		u.tokenAudience = audience{s.accessAudience()}
 	}
 	u.supportAudience = payload.support
+	u.glovoAudience = payload.glovo
+	u.connectAudience = payload.connect
+	if payload.glovo {
+		u.teamGrantID, u.selectedTenant = payload.TeamGrant, payload.SelectedTenant
+		u.personalGrant = payload.GrantKind == grantKindPersonal
+	}
 	u.oauthClientID = boundedClientID(payload.ClientID)
 	return u, nil
 }
@@ -2085,9 +2383,29 @@ type jwtPayload struct {
 	// ID is the jti claim. Only the internal support mint sets it; every
 	// other access token omits it.
 	ID string `json:"jti,omitempty"`
+	// TeamGrant (tgr) and SelectedTenant (stn) are the team grant a Glovo
+	// token was minted under. Minted only for the Glovo audience, and read
+	// back only from it: on any other audience they are dropped at
+	// verification, so forging them onto an API token does nothing.
+	TeamGrant      string `json:"tgr,omitempty"`
+	SelectedTenant string `json:"stn,omitempty"`
+	// GrantKind (tgk) is "personal" when tgr names a personal grant, which
+	// has no stn; absent for a team grant. Dropped with tgr and stn on every
+	// audience but Glovo.
+	GrantKind string `json:"tgk,omitempty"`
+	// AuthTime (auth_time) is when the human last authenticated at the
+	// upstream. Minted only for the Glovo link audience; no verified token
+	// ever carries it, because verification refuses that audience.
+	AuthTime int64 `json:"auth_time,omitempty"`
 	// support is set by verification, never by the token: its aud names the
 	// support resource, so it may reach only the routes mctl-support relays.
 	support bool
+	// glovo is set by verification, never by the token: its aud is exactly
+	// the Glovo resource.
+	glovo bool
+	// connect is set by verification, never by the token: its aud is
+	// exactly the Connect resource.
+	connect bool
 }
 
 func (s *OAuthServer) accessAudience() string {
@@ -2233,10 +2551,41 @@ func (s *OAuthServer) verifyAccessToken(token string) (*jwtPayload, error) {
 	}
 	if len(payload.Audience) > 0 {
 		switch {
+		case payload.Audience.contains(ConnectResource):
+			// First of all, so every mixture ([connect, default], [connect,
+			// support], [connect, glovo], [connect, downstream]) is refused
+			// outright instead of read as another audience. Classification
+			// does not depend on ConnectReady: a token minted while ready
+			// stays confinable after a flip.
+			if len(payload.Audience) != 1 {
+				return fail("aud_mismatch", errors.New("JWT audience for the connect resource must be exact"))
+			}
+			payload.connect = true
+		case s.audNamesDownstream(payload.Audience):
+			// First, so a mixed [downstream, api] aud is refused as well: a
+			// token minted for a downstream MCP server is never an API token.
+			return fail("aud_mismatch", errors.New("JWT audience is a downstream resource, not this API"))
+		case s.GlovoLinkResource != "" && payload.Audience.contains(s.GlovoLinkResource):
+			// A link token is for the Glovo service alone: neither this API
+			// nor the MCP endpoint accepts it, alone or mixed with another aud.
+			return fail("aud_mismatch", errors.New("JWT audience is the glovo link resource, not this API"))
+		case s.GlovoResource != "" && payload.Audience.contains(s.GlovoResource):
+			// First, so a mixed [glovo, api] or [glovo, support] aud is
+			// refused outright instead of read as another audience.
+			if len(payload.Audience) != 1 {
+				return fail("aud_mismatch", errors.New("JWT audience for the glovo resource must be exact"))
+			}
+			payload.glovo = true
 		case s.SupportResource != "" && payload.Audience.contains(s.SupportResource):
 			// Wins over an API entry in the same aud: fail closed.
 			payload.support = true
 		case payload.Audience.contains(s.accessAudience()):
+			// Deliberate second check: unreachable while the first case holds,
+			// and the only thing standing if that case is ever moved (the
+			// mutation run in docs/collaboration.md exercises exactly that).
+			if payload.Audience.contains(ConnectResource) {
+				return fail("aud_mismatch", errors.New("JWT audience is the connect resource, not this API"))
+			}
 		default:
 			return fail("aud_mismatch", errors.New("JWT audience does not include this API"))
 		}
@@ -2245,6 +2594,9 @@ func (s *OAuthServer) verifyAccessToken(token string) (*jwtPayload, error) {
 			return fail("aud_missing", errors.New("JWT has no audience"))
 		}
 		oauthJWTAudlessAccepted.Inc()
+	}
+	if !payload.glovo {
+		payload.TeamGrant, payload.SelectedTenant, payload.GrantKind = "", "", ""
 	}
 	oauthJWTVerifications.WithLabelValues(alg, "ok").Inc()
 	return &payload, nil
@@ -2270,6 +2622,16 @@ type authCodeEntry struct {
 	// Resource is the flow resource the code was issued for ("" is the
 	// default API resource).
 	Resource string `json:",omitempty"`
+	// TeamGrantID and SelectedTenant bind a Glovo code to the pending team
+	// grant the human created at consent.
+	TeamGrantID    string `json:",omitempty"`
+	SelectedTenant string `json:",omitempty"`
+	// PersonalGrant marks TeamGrantID as a personal grant: SelectedTenant is
+	// then empty, and the code mints a token scoped to the principal alone.
+	PersonalGrant bool `json:",omitempty"`
+	// AuthTime is the upstream's report of the human's last authentication,
+	// set only for a link code.
+	AuthTime int64 `json:",omitempty"`
 }
 
 type pendingAuth struct {

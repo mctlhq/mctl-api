@@ -164,6 +164,24 @@ var governedAgentTools = toolSet(
 	"mctl_deploy_analyze",
 	// Stores an immutable plan row; not a read verb.
 	"mctl_deploy_plan",
+	// Stores an immutable production-promotion plan row (mctl-api#1049).
+	"mctl_promote_deployment",
+	// Stores an immutable production-rollback plan row (mctl-api#1049).
+	"mctl_rollback_deployment",
+	// Opens a pending grant request; grants nothing (mctl-api#1026).
+	"mctl_request_deploy_approval",
+	// Spends an owner's grant and submits preview-deploy (mctl-api#1026).
+	"mctl_deploy_apply",
+	// Opens an allowlist pull request and a cloudflare-apply grant; an agent
+	// needs a receipt for either call.
+	"mctl_propose_allowlist_change",
+	// Requests one deny sync window, then spends the owner's approval to open
+	// a gitops pull request; an agent needs a receipt for either call.
+	"mctl_propose_release_window",
+	// Requests the removal of one deny sync window, then spends the owner's
+	// approval to open a gitops pull request; an agent needs a receipt for
+	// either call.
+	"mctl_propose_window_removal",
 	"mctl_add_custom_domain",
 	"mctl_approve_dev_loop",
 	"mctl_bind_agent_release",
@@ -201,6 +219,7 @@ var governedAgentTools = toolSet(
 	"mctl_retry_lifecycle_handoff",
 	"mctl_rollback_agent",
 	"mctl_rollback_agent_binding",
+	"mctl_rollback_revision",
 	"mctl_rollback_service",
 	"mctl_scale_service",
 	"mctl_set_agent_version_lifecycle",
@@ -208,6 +227,9 @@ var governedAgentTools = toolSet(
 	// A manual advisory review assertion is a write, not a read verb.
 	"mctl_submit_review_assertion",
 	"mctl_start_epic_wave",
+	// Read-only aggregate, but not a read verb, so mctl-agents' policy asks
+	// for approval.
+	"mctl_stats_dashboard",
 	"mctl_sync_repos",
 	"mctl_trigger_agents_run",
 	"mctl_trigger_approve",

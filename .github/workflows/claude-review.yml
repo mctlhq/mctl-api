@@ -10,7 +10,7 @@ permissions: {}
 
 jobs:
   claude-review:
-    uses: mctlhq/.github/.github/workflows/claude-review.yml@25478e959d7fdc25dba4f87a15effb5af8254b75
+    uses: mctlhq/.github/.github/workflows/claude-review.yml@648bf5eb714a4b90898e02ce762e193da80a4890
     permissions:
       contents: read
       pull-requests: write
@@ -25,7 +25,7 @@ jobs:
       # by non-human actor", and since branch protection requires an
       # approving review, dependabot PRs then sit unmergeable until a
       # maintainer triggers a review by hand.
-      allowed-bots: "mctl-claude-remote,github-actions,dependabot,mctl-agents,mctl-codex"
+      allowed-bots: "mctl-claude-remote,github-actions,dependabot,mctl-agents,mctl-codex,mctl-lab-bot"
       sensitive-paths: '^internal/(auth|crypto|db|mcp|telegram)/'
       conventions: |
         Follow the conventions in this repository's CLAUDE.md (Go style,

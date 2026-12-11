@@ -16,6 +16,7 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -114,7 +115,7 @@ func TestRefreshResetsDivergedCache(t *testing.T) {
 		branch:    "main",
 		localPath: cache,
 	}
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatalf("initial refresh: %v", err)
 	}
 
@@ -134,7 +135,7 @@ tenant:
 	remoteHead := commitAll(t, work, "add nfc tenant")
 	runGit(t, work, "push", "origin", "main")
 
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatalf("refresh after divergence: %v", err)
 	}
 
@@ -193,6 +194,63 @@ func TestReadTenant_missing(t *testing.T) {
 	_, err := r.readTenant("nonexistent")
 	if err == nil {
 		t.Error("expected error for missing tenant, got nil")
+	}
+}
+
+// readTenant joins the name into a filesystem path, so anything outside the
+// allowlist must be refused before any file is touched (mctl-api#232). A
+// planted values.yaml outside tenants/ must stay unreadable.
+func TestReadTenant_rejectsInvalidNames(t *testing.T) {
+	dir, r := setupTempRepo(t)
+	// Reachable by "../../" from tenants/<name>: platform-gitops/values.yaml.
+	if err := os.MkdirAll(filepath.Join(dir, "platform-gitops"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "platform-gitops", "values.yaml"), []byte("tenant:\n  name: escaped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTenantYAML(t, dir, "acme", "tenant:\n  name: acme\n")
+
+	bad := map[string]string{
+		"empty":            "",
+		"dot":              ".",
+		"dotdot":           "..",
+		"parent":           "../x",
+		"deep parent":      "a/../../x",
+		"escape to file":   "acme/../..",
+		"slash":            "acme/x",
+		"leading slash":    "/etc",
+		"backslash":        `acme\x`,
+		"uppercase":        "Acme",
+		"unicode":          "acm\u00e9",
+		"unicode digit":    "\u0663",
+		"underscore":       "a_b",
+		"leading hyphen":   "-acme",
+		"space":            "ac me",
+		"trailing newline": "acme\n",
+		"nul":              "acme\x00",
+	}
+	for name, in := range bad {
+		t.Run(name, func(t *testing.T) {
+			tenant, err := r.readTenant(in)
+			if !errors.Is(err, ErrInvalidTenantName) {
+				t.Fatalf("readTenant(%q) = %v, %v; want ErrInvalidTenantName", in, tenant, err)
+			}
+			if errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("invalid name must not look like a missing tenant: %v", err)
+			}
+			if _, err := r.GetTenant(in); !errors.Is(err, ErrInvalidTenantName) {
+				t.Fatalf("GetTenant(%q) err = %v, want ErrInvalidTenantName", in, err)
+			}
+		})
+	}
+	for _, ok := range []string{"acme", "a", "0", "a-b-1"} {
+		if !tenantNamePattern.MatchString(ok) {
+			t.Errorf("%q should be a valid tenant name", ok)
+		}
+	}
+	if _, err := r.readTenant("acme"); err != nil {
+		t.Fatalf("valid tenant: %v", err)
 	}
 }
 
@@ -757,6 +815,34 @@ func TestResolveKnownHostsPathLocked_MaterializesFreshAndCaches(t *testing.T) {
 	}
 }
 
+// A tmp reaper can delete the materialized file under a long-lived process;
+// the cache must notice and write it again (mctl-api#233).
+func TestResolveKnownHostsPathLocked_RecoversWhenFileDeleted(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+
+	r := &Reader{}
+	path, err := r.resolveKnownHostsPathLocked()
+	if err != nil {
+		t.Fatalf("resolveKnownHostsPathLocked: %v", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	path2, err := r.resolveKnownHostsPathLocked()
+	if err != nil {
+		t.Fatalf("after delete: %v", err)
+	}
+	//nolint:gosec // path is resolveKnownHostsPathLocked's own output, under t.TempDir()
+	got, err := os.ReadFile(path2)
+	if err != nil {
+		t.Fatalf("returned path is not usable: %v", err)
+	}
+	if !bytes.Equal(got, githubKnownHosts) {
+		t.Fatalf("re-materialized content does not match the embedded default")
+	}
+}
+
 // TestResolveKnownHostsPathLocked_NeverReusesAnExistingFile is the security
 // property the whole design turns on. A predictable path lets another local
 // user pre-create the file — as a symlink, or byte-identical but
@@ -1010,7 +1096,7 @@ func TestRefresh_SSHHostKeyMismatch_FailsClosed(t *testing.T) {
 		knownHostsPath: knownHosts,
 	}
 
-	err := r.refresh()
+	err := r.refresh(context.Background())
 	if err == nil {
 		t.Fatal("expected refresh to fail closed on a mismatched host key, got nil error")
 	}
@@ -1043,7 +1129,7 @@ func TestRefresh_SSHHostKeyMatch_PassesHostKeyVerification(t *testing.T) {
 		knownHostsPath: knownHosts,
 	}
 
-	err := r.refresh()
+	err := r.refresh(context.Background())
 	if err == nil {
 		// An even stronger pass: host-key checking was clearly not the
 		// blocker. Full git-upload-pack faking is out of scope for this
@@ -1076,7 +1162,7 @@ func TestRefresh_ResolvesTheCredentialPerCall(t *testing.T) {
 
 	// The clone itself fails — the host does not resolve — which is fine:
 	// what is under test is what happened before git ran.
-	_ = r.refresh()
+	_ = r.refresh(context.Background())
 	if calls != 1 {
 		t.Fatalf("first refresh consulted the source %d times, want 1", calls)
 	}
@@ -1084,7 +1170,7 @@ func TestRefresh_ResolvesTheCredentialPerCall(t *testing.T) {
 		t.Fatalf("token is %q after the first refresh, want rotated-1", r.token)
 	}
 
-	_ = r.refresh()
+	_ = r.refresh(context.Background())
 	if calls != 2 {
 		t.Fatalf("second refresh consulted the source %d times total, want 2 — the value was captured", calls)
 	}
@@ -1107,7 +1193,7 @@ func TestRefresh_UnreadableCredentialFailsBeforeGit(t *testing.T) {
 	r := NewReader("https://github.invalid/mctlhq/does-not-exist.git", "main", dir,
 		func() (string, error) { return "", boom }, "", "")
 
-	err := r.refresh()
+	err := r.refresh(context.Background())
 	if !errors.Is(err, boom) {
 		t.Fatalf("want the source error wrapped, got %v", err)
 	}
@@ -1124,7 +1210,7 @@ func TestRefresh_SSHModeIgnoresTheCredentialSource(t *testing.T) {
 		func() (string, error) { calls++; return "", errors.New("must not be called") },
 		"/some/deploy-key", "")
 
-	_ = r.refresh()
+	_ = r.refresh(context.Background())
 	if calls != 0 {
 		t.Fatalf("SSH mode consulted the token source %d times, want 0", calls)
 	}
@@ -1167,7 +1253,7 @@ func TestRefresh_CloneDoesNotPersistTheCredential(t *testing.T) {
 	r := NewReader("file://"+origin, "main", filepath.Join(t.TempDir(), "cache"),
 		func() (string, error) { return token, nil }, "", "")
 
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 
@@ -1189,7 +1275,7 @@ func TestRefresh_CloneDoesNotPersistTheCredential(t *testing.T) {
 	// A second refresh must still work — it takes the fetch branch, which
 	// passes the credential explicitly rather than reading it back from the
 	// stripped config.
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatalf("second refresh after stripping the credential: %v", err)
 	}
 
@@ -1286,7 +1372,7 @@ func TestRefresh_StripsACredentialLeftByAnEarlierCrash(t *testing.T) {
 	// branch — and must still scrub it.
 	r := NewReader("file://"+origin, "main", cache,
 		func() (string, error) { return token, nil }, "", "")
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
 
@@ -1347,7 +1433,7 @@ func TestRefresh_ScrubsEvenWhenTheFetchFails(t *testing.T) {
 
 	r := NewReader("file://"+origin, "main", cache,
 		func() (string, error) { return token, nil }, "", "")
-	if err := r.refresh(); err == nil {
+	if err := r.refresh(context.Background()); err == nil {
 		t.Fatal("expected the refresh to fail with the origin gone; the test would prove nothing otherwise")
 	}
 
@@ -1442,7 +1528,7 @@ func TestReadFilesReturnsOneCheckoutAndRefusesPaths(t *testing.T) {
 	want := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
 
 	r := &Reader{repoURL: remote, branch: "roadmap-state", localPath: cache}
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	files, rev, err := r.ReadFiles("publication.json")
@@ -1484,7 +1570,7 @@ func TestReadFilesReturnsOneCheckoutAndRefusesPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	nested := &Reader{repoURL: filepath.Join(root, "missing.git"), branch: "roadmap-state", localPath: nestedPath}
-	if err := nested.refresh(); err == nil {
+	if err := nested.refresh(context.Background()); err == nil {
 		t.Fatal("clone of a missing repository succeeded")
 	}
 	if got, err := nested.Revision(); err == nil {
@@ -1496,7 +1582,7 @@ func TestReadFilesReturnsOneCheckoutAndRefusesPaths(t *testing.T) {
 	}
 	commitAll(t, work, "publish again")
 	runGit(t, work, "push", "origin", "roadmap-state")
-	if err := r.refresh(); err != nil {
+	if err := r.refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	next := strings.TrimSpace(runGit(t, work, "rev-parse", "HEAD"))
@@ -1829,4 +1915,72 @@ func TestServiceValuesAt(t *testing.T) {
 	if _, _, _, _, err = r.ServiceValuesAt("labs", "web"); err == nil {
 		t.Fatal("a checkout with no revision must be an error")
 	}
+}
+
+func TestBaseServiceChartValuesAt(t *testing.T) {
+	dir, r := setupTempRepo(t)
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	r.head = sha
+
+	r.lastSync.Store(time.Now().UnixNano())
+	// No chart is a broken checkout, not "no defaults".
+	if _, err := r.BaseServiceChartValuesAt(sha); err == nil {
+		t.Fatal("a missing chart must be an error")
+	}
+	chart := filepath.Join(dir, "platform-gitops", "helm-charts", "base-service")
+	if err := os.MkdirAll(chart, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chart, "values.yaml"), []byte("replicaCount: 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// With the chart in place: a checkout that never synced does not answer.
+	r.lastSync.Store(0)
+	if _, err := r.BaseServiceChartValuesAt(sha); err == nil {
+		t.Fatal("a checkout that never synced must not answer")
+	}
+	r.lastSync.Store(time.Now().UnixNano())
+	data, err := r.BaseServiceChartValuesAt(sha)
+	if err != nil || string(data) != "replicaCount: 1\n" {
+		t.Fatalf("chart = %q, %v", data, err)
+	}
+
+	// Another revision than the service values were read at is an error.
+	for _, rev := range []string{"", "fedcba9876543210fedcba9876543210fedcba98"} {
+		if _, err := r.BaseServiceChartValuesAt(rev); err == nil {
+			t.Fatalf("revision %q must be refused", rev)
+		}
+	}
+
+	r.lastSync.Store(time.Now().Add(-CheckoutMaxAge - time.Minute).UnixNano())
+	if _, err := r.BaseServiceChartValuesAt(sha); err == nil {
+		t.Fatal("a stale checkout must not answer")
+	}
+	r.lastSync.Store(time.Now().UnixNano())
+
+	// A symlinked values.yaml or chart directory is an error.
+	other := filepath.Join(dir, "elsewhere.yaml")
+	if err := os.WriteFile(other, []byte("replicaCount: 9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(chart, "values.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(chart, "values.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.BaseServiceChartValuesAt(sha); err == nil {
+		t.Fatal("a symlinked values.yaml must be an error")
+	}
+	if err := os.RemoveAll(chart); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(dir, chart); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.BaseServiceChartValuesAt(sha); err == nil {
+		t.Fatal("a symlinked chart directory must be an error")
+	}
+
 }

@@ -65,6 +65,12 @@ newest: a newer grant is 409 `approval_context_changed` with
 differing digest is the same 409 and the grant stays pending. An approved
 grant with the same binding returns the existing decision.
 
+Since the owner decision of 2026-11-18 neither route decides a DevLoop
+approval for a bearer-token caller: both answer 403 `decide_page_required`
+unless `DEVLOOP_BEARER_APPROVE_ENABLED` is on, and the decide page is where a
+person decides (docs/principals.md, "Decide page only"). The same holds for a
+direct, non-grant `mctl-agents-approve` submit (`mctl_trigger_approve`).
+
 `MCTL_APPROVAL_BINDING` migrates legacy callers: `off` (no check on absence),
 `observe` (default; a decision without `binding` is accepted, audited as
 `approval.binding_absent` and counted in `approval_binding_absent_total`),
@@ -81,7 +87,8 @@ same rule.
 ## Captured and revalidated facts
 
 Captured when a human approves: `decided_context_digest`, `authority_basis`
-(`platform_admin`; `unrecorded` on legacy rows), `authz_mode`, and
+(`platform_admin`; `tenant_owner_fresh_login` for a deploy grant;
+`unrecorded` on legacy rows), `authz_mode`, and
 `fresh_until = min(expires_at, decided_at + ACTION_APPROVAL_MAX_DECISION_AGE)`.
 
 Revalidated when the approval is spent (`POST .../consume`, and the
@@ -102,6 +109,11 @@ approved request the facts are checked in this order, first failure wins:
 
 A decision with no decider principal is refused in principal mode; in other
 modes there is no principal to check and the check is skipped.
+
+For a deploy grant (below), step 4 is instead: the decider is still a live
+`owner` of the plan's tenant, read by principal from the GitOps membership. An
+admin gets no pass, and outside principal mode the check is unavailable, so the
+grant cannot be spent.
 
 A refusal never spends the approval and never reaches the executor. The store's
 compare-and-set also enforces `fresh_until` atomically. Authority and policy are
@@ -153,3 +165,107 @@ previous 7-day horizon.
 | F4 | Expiry and freshness | `fresh_until`, `expires_at`, `approval_stale`, `approval_expired` |
 | F6 | Reviewer context | mandatory `decision_context`, `context_digest` binding, revalidation step 1 |
 | F9 | Policy drift | revalidation step 5, one policy source in `governance.Policies` |
+
+## Deploy grants (`deploy.apply`)
+
+A preview apply of a stored deploy plan (`dpl_`) is authorized by a
+`deploy.apply` grant, never by `confirm` (mctl-api#1026, mctlhq/.github#254).
+
+- `POST /api/v1/deploy/plans/{id}/approval` (MCP `mctl_request_deploy_approval`)
+  opens the pending grant. Any developer of the tenant may ask, an agent
+  session included. The server builds the intent from the stored plan: plan id,
+  plan digest, `tenant/service`, policy `deploy.apply.tenant-owner` v1. The body
+  carries nothing. A repeat returns the same grant. The answer carries
+  `decide_url`, the page link to give the person, or `decide_unavailable` when
+  the page is not enabled.
+- A live owner of the tenant decides it on the fresh sign-in page,
+  `/deploy/approvals/{aar_id}`. The link grants nothing. The person signs in
+  to ZITADEL in that browser with `prompt=login`, `max_age=0`, PKCE and a nonce,
+  and is resolved as their own principal. Anyone who is not a live owner of
+  the plan's tenant, an admin included, sees "no such approval" and nothing of
+  the plan. An owner sees the plan (target, revision, preview host, plan id and
+  digest, gitops commit, requester, context digest, diff). A plan the apply
+  would refuse is shown but not offered. On confirm the page resolves the
+  person, reads the ownership, the plan and the grant again, and decides only
+  if all three still match what was shown. The page is dark unless
+  `DEPLOY_APPROVAL_UI_ENABLED=true` with `DEPLOY_APPROVAL_UI_CLIENT_ID`,
+  `DEPLOY_APPROVAL_UI_CLIENT_SECRET`, `SELF_URL`, principal authz mode, the
+  shared OAuth flow store, the work-items and deploy-plan stores and the
+  ZITADEL federation entry. No bearer
+  route decides it: the generic `/decision`, `/consume`, `/execute`, reserve and
+  settle paths refuse every `deploy.*` kind, for admins too. An MCP session
+  carries its person's own principal, so the requester's principal is not
+  refused as decider. What tells the person from their agent is the fresh
+  interactive sign-in.
+- `POST /api/v1/deploy/apply` (MCP `mctl_deploy_apply`) takes `plan_id` and
+  `approval_id` only. It re-checks the plan (expiry, stored digest), binds the
+  grant to the plan's intent hash, revalidates the decider, spends the grant
+  once, and submits `preview-deploy` with the plan's preview id and gitops
+  commit. `preview_id` and `gitops_ref` are refused in any execute body.
+- Deployment record (mctl-api#1047). Right after the grant is spent and before
+  anything is submitted, apply writes one `deploy_records` row (`dep_...`):
+  the plan and its digest, revision, gitops commit, preview id and host, the
+  grant and the principal who decided it, and who applied it. If that write
+  fails, nothing is submitted and the spent grant is not reusable
+  (`503 deploy_apply_unavailable`; create a new plan and request a grant for
+  it, since a requester's grant for a plan is that one spent grant). A plan
+  applies once:
+  grants are per requester, so a second holder's apply is refused with
+  `409 deploy_plan_already_applied` before their grant is spent (or, if it
+  loses a race after that check, after the spend with nothing submitted), and
+  a record store that cannot be read refuses with 503 before the spend.
+  Status moves once, from `submitting` to `submitted` (with the workflow
+  name) or to `submit_failed` only when the submit certainly created no
+  workflow; an ambiguous submit error leaves it in `submitting` (outcome not
+  recorded), since a guess could not be corrected later.
+- Completing the record (mctl-api#1047 slice 2a). The workflow's name is
+  fixed before the submit and kept with the record, and a reconciler in
+  mctl-api reads that workflow from Argo every minute. A `submitting` record
+  becomes `submitted` once its workflow is seen, or `submit_failed` once it
+  has been absent for 10 minutes (and less than Argo's 72 h retention, past
+  which absence proves nothing). A `submitted` record gets `run_result`
+  (`succeeded` for phase Succeeded, `failed` for Failed or Error) and
+  `image_digest` from the workflow output `image_digest`
+  (`wft-preview-deploy`, mctlhq/mctl-gitops#2707) when it is a well-formed
+  `sha256:` digest. Both are written once. A workflow that cannot be read
+  changes nothing; a submitted record whose workflow was collected before it
+  was seen keeps no result. `health` stays `unknown` until the health gate
+  (mctlhq/mctl-gitops#2653) reports it.
+  `image_digest`, `argo_revision`, `health` and `health_url` are written once
+  when observed; until then health reads `unknown`, which never means healthy.
+  Planned and granted fields are immutable and rows are never deleted
+  (database triggers). The 202 answer carries `deployment_id`.
+  `GET /api/v1/deploy/deployments/{id}` (MCP `mctl_get_deployment`) takes a
+  `dep_` or the applied plan's `dpl_` id; tenant members and admins only,
+  anyone else gets `404 deployment_not_found`, and an unreadable store answers
+  `503 deploy_record_store_unavailable`.
+- Faithful or refused: `preview-deploy` renders the service's GitOps values,
+  not the intent's runtime changes. A plan whose intent changes the values
+  (`intent_changes_values`, compared before redaction and over the
+  base-service chart defaults at the plan's gitops commit, so a value the
+  chart already defaults to is not a change), or builds from a
+  context other than the repository root, is refused with
+  `deploy_apply_not_reproducible`.
+- Agent-deploy tenants have no other way (mctl-api#1031). A tenant whose
+  values set `tenant.profile: agent-deploy` is refused `deploy-service` (every
+  action: onboard, deploy, update-config, scale) and `preview-deploy` on
+  `POST /api/v1/operations/{name}/execute`, so `mctl_deploy_service`,
+  `mctl_scale_service` and `mctl_create_preview` answer `403
+  agent_deploy_requires_plan`. Admins are refused too. CI OIDC, authorized by
+  its own repository binding, is the one caller that passes, and
+  `rollback-service` stays allowed. The profile is read from a fresh gitops
+  checkout and covers the tenant's own name and each `{tenant}-{team}`
+  namespace. A profile that cannot be read (stale checkout, malformed or
+  missing values that could own the namespace, two owners, an unknown profile)
+  refuses with `503 agent_deploy_profile_unavailable`, never passes as
+  ordinary.
+- Operators: the profile read covers every tenant directory, so one values
+  file under `platform-gitops/tenants/` that fails to parse makes every direct
+  `deploy-service` and `preview-deploy` on the platform answer `503
+  agent_deploy_profile_unavailable`, ordinary tenants included. mctl-api logs
+  `agent-deploy profile unreadable; direct deploy refused` at Error level, and
+  its `error` field names the tenant directory. Fix or revert that file in
+  mctl-gitops. The refusal clears once mctl-api's checkout picks up the fix;
+  nothing needs restarting. CI OIDC deploys skip this gate and are not
+  affected. A stale checkout produces the same log line with a freshness
+  error instead of a directory name.

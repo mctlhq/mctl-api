@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -76,5 +77,78 @@ func TestPostgresLogger_ListSupport(t *testing.T) {
 		if e.Operation == OperationSupportRequest {
 			t.Fatalf("List returned a support.request row: %+v", e)
 		}
+	}
+}
+
+// ListFeed leaves the collaboration rows a reader may not see out before the
+// limit, and keeps the ones that name the reader in any of the three roles.
+func TestPostgresLogger_ListFeedCollabRows(t *testing.T) {
+	connStr := os.Getenv("TEST_DATABASE_URL")
+	if connStr == "" {
+		t.Skip("TEST_DATABASE_URL not set; skipping Postgres-backed audit test")
+	}
+	ctx := context.Background()
+	p, err := NewPostgresLogger(ctx, connStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := uuid.NewString()[:8]
+	me, other := "prn_me_"+suffix, "prn_other_"+suffix
+	var ids []string
+	log := func(e Entry) string {
+		e.ID = uuid.NewString()
+		ids = append(ids, e.ID)
+		p.Log(e)
+		time.Sleep(2 * time.Millisecond) // distinct timestamps for ordering
+		return e.ID
+	}
+	t.Cleanup(func() {
+		for _, id := range ids {
+			_, _ = p.pool.Exec(ctx, `DELETE FROM audit_events WHERE id=$1`, id)
+		}
+		p.pool.Close()
+	})
+
+	deploy := log(Entry{Operation: "deploy-service", Status: "submitted", Parameters: map[string]string{"tenant_name": suffix}})
+	var mine []string
+	for _, key := range []string{"caller_principal", "owner_principal", "recipient_principal"} {
+		mine = append(mine, log(Entry{Operation: "collab.snapshot.read", Status: "succeeded", Parameters: map[string]string{key: me}}))
+	}
+	log(Entry{Operation: OperationSupportRequest, Status: "succeeded", Parameters: map[string]string{"caller_principal": me}})
+	var hidden []string
+	for range 5 {
+		hidden = append(hidden, log(Entry{Operation: "collab.snapshot.search", Status: "succeeded", Parameters: map[string]string{"caller_principal": other}}))
+	}
+	// A row with no parameters names nobody, not the reader without a principal.
+	bare := log(Entry{Operation: "collab.snapshot.list", Status: "succeeded"})
+
+	feed := func(limit int, c CollabReader) []string {
+		t.Helper()
+		es, err := p.ListFeed(ctx, limit, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for i := range es {
+			got = append(got, es[i].ID)
+		}
+		return got
+	}
+	if got, want := feed(4, CollabReader{Principal: me}), []string{mine[2], mine[1], mine[0], deploy}; !slices.Equal(got, want) {
+		t.Errorf("participant feed = %v, want %v", got, want)
+	}
+	for name, c := range map[string]CollabReader{"no collaboration rows": {}, "stranger": {Principal: "prn_none_" + suffix}} {
+		if got := feed(1, c); !slices.Equal(got, []string{deploy}) {
+			t.Errorf("%s feed = %v, want the deploy row", name, got)
+		}
+	}
+	if got, want := feed(2, CollabReader{All: true}), []string{bare, hidden[4]}; !slices.Equal(got, want) {
+		t.Errorf("admin feed = %v, want %v", got, want)
+	}
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if es, err := p.ListFeed(cancelled, 5, CollabReader{}); err == nil {
+		t.Errorf("a read that failed answered %d rows and no error", len(es))
 	}
 }

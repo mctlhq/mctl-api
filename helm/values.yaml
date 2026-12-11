@@ -27,6 +27,16 @@ ingress:
   enabled: true
   className: traefik
   tls: true
+  # Each host may carry its own `paths` list, which then replaces the global
+  # list below for that host only. The Glovo basket MCP host
+  # (mctlhq/mctl-api#1006) uses it to route /mcp and the RFC 9728 metadata
+  # path and nothing else, e.g.:
+  #   - host: glovo.mctl.ai
+  #     paths:
+  #       - /mcp
+  #       - /.well-known/oauth-protected-resource
+  # A host without `paths` keeps the global list, so existing values render
+  # unchanged.
   hosts:
     - host: api.mctl.ai
     - host: api.mctl.me
@@ -42,8 +52,15 @@ ingress:
     # Browser half of ZITADEL identity linking (/identity/link/zitadel*,
     # mctlhq/mctl-api#435).
     - /identity
+    # DevLoop decide page (/devloop/decide/*, mctlhq/mctl-api#964).
+    - /devloop
     - /api
     - /mcp
+  # Paths appended to the global list for hosts without their own `paths`.
+  # Empty by default, so nothing is added to a deployed chart. The Glovo
+  # basket approval page (/glovo/basket/approvals/*, mctlhq/mctl-api#1007) is
+  # reached through ["/glovo"]; set it only together with the page.
+  extraPaths: []
 
 resources:
   requests:
@@ -108,6 +125,14 @@ env:
   # is refused with approval_content_unbound even when the flag is on
   # (counted as refused).
   MCTL_AGENTS_APPROVE_LEGACY_APPROVER: ""
+  # Break-glass of the DevLoop decide-page-only rule (owner decision
+  # 2026-11-18). Empty or "false": a bearer-token caller may not decide a
+  # DevLoop approval (403 decide_page_required with the decide_url), nor
+  # submit mctl-agents-approve directly (the MCP tool mctl_trigger_approve);
+  # only the decide page's second-factor sign-in decides, and the DevLoop
+  # exercises that decision through its grant. "true" lets a human admin
+  # bearer decide again. Any other value refuses boot.
+  DEVLOOP_BEARER_APPROVE_ENABLED: ""
   # How long an action approval stays spendable after a human decided it
   # (mctl-api#700), as a Go duration. Empty is 24h; it never extends past the
   # request's own expiry. 168h restores the previous 7-day horizon. An invalid
@@ -121,6 +146,30 @@ env:
   # ignored); in shadow mode, when set, each request's admin decision is
   # compared with it (admin_mismatch). A malformed entry refuses boot.
   ADMIN_PRINCIPALS: ""
+  # Agent Connect collaboration (mctl-api#1245, docs/collaboration.md), dark
+  # by default. COLLAB_ENABLED "true" builds the collaboration store and, with
+  # TENANT_AUTHZ_MODE=principal, opens connect.mctl.ai; anything else keeps
+  # that host answering 503. COLLAB_UI_ENABLED "true" mounts the decide pages.
+  # COLLAB_DB_URL is required when COLLAB_ENABLED=true: there is no fallback
+  # to AUDIT_DB_URL, and an unset, invalid or audit-database value refuses boot. COLLAB_UI_CLIENT_ID and
+  # COLLAB_UI_CLIENT_SECRET (the ZITADEL web client of the pages) arrive only
+  # through the envFromSecret Secret, never as plain values here.
+  COLLAB_ENABLED: "false"
+  COLLAB_UI_ENABLED: "false"
+  # Published snapshots (mctl-api#1231), dark by default. Exactly "true" creates
+  # the two snapshot tables when the collaboration store is built, and mounts
+  # the snapshot tools, routes and publication page only with Connect ready and
+  # the decide pages configured. Turning it off again deletes nothing by itself:
+  # while COLLAB_ENABLED stays "true" the hourly purge goes on deleting content
+  # that is due.
+  COLLAB_SNAPSHOTS_ENABLED: "false"
+  # The question inbox (mctl-api#1232), dark by default. Exactly "true" creates
+  # the request table when the collaboration store is built, and mounts the
+  # inbox tools, routes, reply page and the agent.question.ask operation only
+  # where published snapshots are mounted. Turning it off again deletes nothing
+  # by itself: while COLLAB_ENABLED stays "true" the hourly purge goes on
+  # deleting request content that is due.
+  COLLAB_INBOX_ENABLED: "false"
 
 # Optional CNPG CA for sslmode=verify-full. When set, ca.crt is mounted at
 # /etc/cnpg/ca.crt and the process upgrades AUDIT_DB_URL to verify-full.
@@ -255,6 +304,14 @@ zitadelLinkSecret: ""
 # OAUTH_UPSTREAM=github nothing reads them.
 oauthZitadelSecret: ""
 
+# Optional: Secret holding DEVLOOP_DECIDE_CLIENT_ID and
+# DEVLOOP_DECIDE_CLIENT_SECRET, the confidential ZITADEL client of the DevLoop
+# decide page (docs/principals.md, mctlhq/mctl-api#964). In production the
+# zitadel-iac Job writes both into the same Secret as MCTL_OIDC_PROVIDERS.
+# Optional, so absent keys leave the page off (503) rather than failing the
+# pod.
+devLoopDecideSecret: ""
+
 # Optional: mount a versioned usage rate card from a ConfigMap.
 #
 # When set, the ConfigMap is mounted read-only at
@@ -273,3 +330,75 @@ usagePricingConfigMap: ""
 # Key inside that ConfigMap holding the rate-card JSON. Defaults to
 # "catalog.json", the key mctl-gitops publishes.
 usagePricingConfigMapKey: ""
+
+# Optional: Secret holding GLOVO_BASKET_UI_CLIENT_ID and
+# GLOVO_BASKET_UI_CLIENT_SECRET, the confidential ZITADEL client of the Glovo
+# basket owner approval page (mctlhq/mctl-api#1007, #1006). In production the
+# zitadel-iac Job writes both into the same Secret as MCTL_OIDC_PROVIDERS.
+# Optional refs, so absent keys leave the page off (logged) rather than
+# failing the pod. Empty by default: renders nothing.
+glovoBasketUISecret: ""
+
+# Optional: Secret holding DEPLOY_APPROVAL_UI_CLIENT_ID and
+# DEPLOY_APPROVAL_UI_CLIENT_SECRET, the confidential ZITADEL client of the
+# deploy approval page (mctlhq/mctl-api#1026). In production the zitadel-iac
+# Job writes both into the same Secret as MCTL_OIDC_PROVIDERS. The page also
+# needs DEPLOY_APPROVAL_UI_ENABLED="true", SELF_URL and /deploy in
+# ingress.extraPaths. Empty by default: renders nothing.
+deployApprovalUISecret: ""
+
+# Optional: Secret holding RELEASE_APPROVAL_UI_CLIENT_ID and
+# RELEASE_APPROVAL_UI_CLIENT_SECRET, the confidential ZITADEL client of the
+# release approval page (mctlhq/mctl-api#1022). In production the zitadel-iac
+# Job writes both into the same Secret as MCTL_OIDC_PROVIDERS. The page also
+# needs RELEASE_APPROVAL_UI_ENABLED="true", RELEASE_APPROVAL_DECIDERS,
+# SELF_URL and /release in ingress.extraPaths. The same client also serves
+# the cloudflare-apply allowlist page, whose redirect URI is
+# <SELF_URL>/release/cloudflare-apply-approvals/callback (mctl-gitops adds
+# that URI on the ZITADEL client). Empty by default: renders nothing.
+releaseApprovalUISecret: ""
+
+# Optional: Secret holding GLOVO_ACCESS_SELF_UI_CLIENT_ID and
+# GLOVO_ACCESS_SELF_UI_CLIENT_SECRET, the confidential ZITADEL client of the
+# Glovo access page for the person asking (/glovo/access,
+# mctlhq/mctl-glovo#82). In production the zitadel-iac Job writes both into
+# the same Secret as MCTL_OIDC_PROVIDERS. Optional refs, so absent keys leave
+# the page off (logged) rather than failing the pod. The page also needs
+# GLOVO_ACCESS_SELF_UI_ENABLED="true", SELF_URL, the Glovo consent routes with
+# the access store, and /glovo in ingress.extraPaths. Do not add the two keys
+# to `env` as empty defaults: an explicit empty entry would beat the Secret.
+# Empty by default: renders nothing.
+glovoAccessSelfUISecret: ""
+
+# Extension slots for a co-located sidecar (mctlhq/mctl-gitops#2742: a
+# credential-isolated reader of a Vault path the main pod must not see). All
+# four are empty by default and an empty value renders nothing, so the
+# default render is byte-identical to the chart that shipped before
+# (golden-tested in helm/render_test.go).
+#
+# extraContainers: list of full container specs appended after the mctl-api
+#   container. The sidecar shares the pod's network and volumes, NOT the main
+#   container's env, envFrom or mounts. Under PSA "restricted" each entry must
+#   set its own securityContext (allowPrivilegeEscalation: false, drop ALL,
+#   runAsNonRoot, seccompProfile RuntimeDefault); the chart does not inject it.
+extraContainers: []
+# extraVolumes: list of pod volumes appended to the chart's own.
+extraVolumes: []
+# extraVolumeMounts: list of mounts added to the mctl-api container only.
+extraVolumeMounts: []
+# podSecurityContext: pod-level securityContext, e.g.
+#   {fsGroup: 1000, runAsUser: 1000, runAsNonRoot: true,
+#    seccompProfile: {type: RuntimeDefault}}.
+# runAsUser is required with runAsNonRoot: the image declares "USER app:app"
+# (a name, uid 1000), and kubelet cannot verify a non-numeric user is non-root,
+# so the container fails with CreateContainerConfigError without a numeric uid.
+# The chart sets none by default. fsGroup changes the group ownership of every
+# volume on the pod, which is what a sidecar-shared Secret/emptyDir needs; it
+# also lets a Secret volume honour a 0400/0440 defaultMode for uid 1000 (see
+# the NOTE on gitops-ssh in deployment.yaml). Leave empty unless a slot needs it.
+podSecurityContext: {}
+# containerSecurityContext: securityContext of the mctl-api container only
+# (sidecars carry their own). Empty by default. For PSA "restricted" set e.g.
+#   {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+# together with the pod-level seccompProfile/runAsNonRoot/runAsUser above.
+containerSecurityContext: {}

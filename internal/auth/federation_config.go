@@ -53,6 +53,52 @@ type OIDCProviderConfigEntry struct {
 	// CustomersOrgID names the ZITADEL organization of self-service
 	// customers (OIDCProviderSpec.CustomersOrgID).
 	CustomersOrgID string `json:"customers_org_id,omitempty"`
+	// SubjectAudiences grants extra accepted audiences to single subjects
+	// (OIDCProviderSpec.SubjectAudiences).
+	SubjectAudiences map[string][]string `json:"subject_audiences,omitempty"`
+	// ServiceSubjects maps exact machine subjects to the one audience each
+	// must present, and resolves them to kind service on this otherwise
+	// human entry (OIDCProviderSpec.ServiceSubjects).
+	ServiceSubjects ServiceSubjects `json:"service_subjects,omitempty"`
+}
+
+// ServiceSubjects is the service_subjects value. It decodes like a
+// map[string]string but refuses a repeated key, which encoding/json would
+// resolve silently to the last one.
+type ServiceSubjects map[string]string
+
+// UnmarshalJSON decodes a JSON object of string values, refusing duplicate
+// keys, null and any other shape.
+func (s *ServiceSubjects) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("service_subjects must be an object of subject to audience")
+	}
+	out := ServiceSubjects{}
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := kt.(string)
+		var aud string
+		if err := dec.Decode(&aud); err != nil {
+			return fmt.Errorf("service_subjects audience for a subject must be a string: %w", err)
+		}
+		if _, dup := out[key]; dup {
+			return fmt.Errorf("service_subjects lists subject %q twice", key)
+		}
+		out[key] = aud
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	*s = out
+	return nil
 }
 
 func (e OIDCProviderConfigEntry) spec() OIDCProviderSpec {
@@ -67,6 +113,8 @@ func (e OIDCProviderConfigEntry) spec() OIDCProviderSpec {
 		Kind:                e.Kind,
 		GrantGroups:         e.GrantGroups != nil && *e.GrantGroups,
 		CustomersOrgID:      e.CustomersOrgID,
+		SubjectAudiences:    e.SubjectAudiences,
+		ServiceSubjects:     e.ServiceSubjects,
 	}
 }
 
@@ -136,6 +184,12 @@ func ParseOIDCProviders(raw string) ([]OIDCProviderConfigEntry, error) {
 		if reservedProviderNames[e.Name] {
 			return nil, fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q uses reserved provider name %q", e.Name, e.Name)
 		}
+		if err := validSubjectAudiences(e); err != nil {
+			return nil, err
+		}
+		if err := validServiceSubjects(e); err != nil {
+			return nil, err
+		}
 		if surfaceid.IsSurface(e.Name) {
 			return nil, fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q collides with a registered surface name", e.Name)
 		}
@@ -149,7 +203,98 @@ func ParseOIDCProviders(raw string) ([]OIDCProviderConfigEntry, error) {
 		}
 		seenIssuers[iss] = e.Name
 	}
+	// One service subject, one entry: the same id listed on two entries would
+	// be two trust decisions about one machine user.
+	serviceOwner := map[string]string{}
+	for i := range out {
+		for subject := range out[i].ServiceSubjects {
+			if other, dup := serviceOwner[subject]; dup && other != out[i].Name {
+				return nil, fmt.Errorf("MCTL_OIDC_PROVIDERS: service subject %q is listed on both entry %q and entry %q", subject, other, out[i].Name)
+			}
+			serviceOwner[subject] = out[i].Name
+		}
+	}
 	return out, nil
+}
+
+// validSubjectAudiences refuses a subject_audiences map that would widen
+// more than one named subject or never match: an empty map, an empty or
+// padded subject, an empty list, an empty or padded audience, or a subject
+// claim other than sub. Not on the "dex" slot, whose audience handling is
+// the legacy shim's.
+func validSubjectAudiences(e *OIDCProviderConfigEntry) error {
+	if e.SubjectAudiences == nil {
+		return nil
+	}
+	if e.Name == ProviderDex {
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q may not set subject_audiences", e.Name)
+	}
+	if len(e.SubjectAudiences) == 0 {
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q has an empty subject_audiences (omit it instead)", e.Name)
+	}
+	if c := strings.TrimSpace(e.SubjectClaim); c != "" && c != "sub" {
+		// The map is keyed by the subject claim. Only `sub` is the issuer's
+		// immutable identifier; a claim like email or preferred_username can
+		// be taken by another user, who would inherit the extra audience.
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q may set subject_audiences only with the default subject claim sub", e.Name)
+	}
+	for subject, auds := range e.SubjectAudiences {
+		if strings.TrimSpace(subject) == "" || subject != strings.TrimSpace(subject) {
+			return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q has a subject_audiences key that is empty or padded", e.Name)
+		}
+		if len(auds) == 0 {
+			return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q grants subject %q no audience", e.Name, subject)
+		}
+		for _, a := range auds {
+			if strings.TrimSpace(a) == "" || a != strings.TrimSpace(a) {
+				// Matched exactly against the token's aud: a padded value
+				// would pass here and never match at runtime.
+				return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q grants subject %q an empty or padded audience", e.Name, subject)
+			}
+		}
+	}
+	return nil
+}
+
+// validServiceSubjects refuses a service_subjects map that is empty, names a
+// subject or audience that is empty, padded or a wildcard, sits on the dex
+// slot, a non-human entry (already something else) or an entry with a mutable
+// subject claim, or lists a subject that subject_audiences also lists. It
+// does NOT refuse customers_org_id on the same entry (owner decision
+// 2026-11-17): a listed service subject skips the customers checks, every
+// other subject keeps them (OIDCProviderSpec.ServiceSubjects). A "null"
+// value already failed decoding.
+func validServiceSubjects(e *OIDCProviderConfigEntry) error {
+	if e.ServiceSubjects == nil {
+		return nil
+	}
+	if e.Name == ProviderDex {
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q may not set service_subjects", e.Name)
+	}
+	if len(e.ServiceSubjects) == 0 {
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q has an empty service_subjects (omit it instead)", e.Name)
+	}
+	if e.Kind != "" && e.Kind != KindHuman {
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q has kind %q: service_subjects applies only to a human entry", e.Name, e.Kind)
+	}
+	if c := strings.TrimSpace(e.SubjectClaim); c != "" && c != "sub" {
+		return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q may set service_subjects only with the default subject claim sub", e.Name)
+	}
+	for subject, aud := range e.ServiceSubjects {
+		if strings.TrimSpace(subject) == "" || subject != strings.TrimSpace(subject) {
+			return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q has a service_subjects key that is empty or padded", e.Name)
+		}
+		if strings.ContainsAny(subject, "*?[") {
+			return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q has a service_subjects key with a wildcard character: exact subjects only", e.Name)
+		}
+		if strings.TrimSpace(aud) == "" || aud != strings.TrimSpace(aud) {
+			return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q pins service subject %q to an empty or padded audience", e.Name, subject)
+		}
+		if _, both := e.SubjectAudiences[subject]; both {
+			return fmt.Errorf("MCTL_OIDC_PROVIDERS: entry %q lists subject %q in both subject_audiences and service_subjects", e.Name, subject)
+		}
+	}
+	return nil
 }
 
 // FederationProvidersConfig groups the raw inputs BuildFederationRegistry
@@ -162,6 +307,10 @@ type FederationProvidersConfig struct {
 	// GitHubActionsRaw is MCTL_GITHUB_ACTIONS_OIDC (mctl-api#530). Unset
 	// leaves the GitHub Actions provider unregistered.
 	GitHubActionsRaw string
+	// CustomersGoogleOrgID is the customers organization whose Google IdP is
+	// configured (mctl-api#1079), or "". Only the MCTL_OIDC_PROVIDERS entry
+	// with that customers_org_id accepts Google customer tokens.
+	CustomersGoogleOrgID string
 }
 
 // BuildFederationRegistry builds the full production Registry: the three
@@ -197,6 +346,9 @@ func BuildFederationRegistry(ctx context.Context, cfg FederationProvidersConfig,
 	registryPublisher := registryPublisherToken()
 	supportProducer := supportIncidentProducerToken()
 	securityProviders := securityProviderTokens()
+	bridgeProviders := bridgeProviderTokens()
+	glovoWorker := glovoWorkerToken()
+	glovoFacade := glovoFacadeToken()
 	static := []Provider{
 		newServiceTokenProvider(func() string { return strings.TrimSpace(os.Getenv("MCTL_AGENT_SERVICE_TOKEN")) }),
 		newSurfaceProvider(func() map[string]string { return surfaces }),
@@ -205,6 +357,9 @@ func BuildFederationRegistry(ctx context.Context, cfg FederationProvidersConfig,
 		newRegistryPublisherProvider(func() string { return registryPublisher }),
 		newSupportIncidentProducerProvider(func() string { return supportProducer }),
 		newSecurityProviderProvider(func() map[string]string { return securityProviders }),
+		newBridgeProviderProvider(func() map[string]string { return bridgeProviders }),
+		newGlovoWorkerProvider(func() string { return glovoWorker }),
+		newGlovoFacadeProvider(func() string { return glovoFacade }),
 	}
 
 	var jwtProviders []Provider
@@ -231,6 +386,7 @@ func BuildFederationRegistry(ctx context.Context, cfg FederationProvidersConfig,
 			dexClaimedExplicitly = true
 		}
 		spec := e.spec()
+		spec.CustomersGoogle = cfg.CustomersGoogleOrgID != "" && e.CustomersOrgID == cfg.CustomersGoogleOrgID
 		// Unfiltered "admins" (LegacyDexGroups) only for the trusted Dex
 		// slot: "dex" on the issuer already configured in DEX_ISSUER_URL.
 		// That keeps the documented audit canary (an explicit "dex" entry on

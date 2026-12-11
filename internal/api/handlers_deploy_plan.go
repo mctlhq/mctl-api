@@ -95,7 +95,7 @@ func (h *Handlers) DeployPlan(w http.ResponseWriter, r *http.Request) {
 	var req deployPlanRequest
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil || len(req.Intent) == 0 || dec.More() {
+	if err := dec.Decode(&req); err != nil || len(req.Intent) == 0 || jsonHasTrailingData(dec) {
 		a.refuse(w, http.StatusBadRequest, "deploy_plan_invalid_input",
 			"the body must be a JSON object with intent, and optionally idempotency_key and ttl_seconds")
 		return
@@ -179,13 +179,17 @@ func (h *Handlers) DeployPlan(w http.ResponseWriter, r *http.Request) {
 		a.refuse(w, http.StatusServiceUnavailable, "deploy_gitops_unavailable", "the gitops checkout cannot be read right now")
 		return
 	}
-	if !exists {
-		a.refuse(w, http.StatusUnprocessableEntity, "onboard_requires_preview_onboard",
-			"the service does not exist in gitops yet; first onboard is not planned here")
+	// A service with no values.yaml is onboarded: its values are compiled
+	// from the intent over a platform-set base, and preview-deploy receives
+	// them from the approved plan (mctlhq/mctl-gitops#2654).
+	onboard := !exists
+	if !onboard && !strings.EqualFold(sourceRepo, repo) {
+		a.refuse(w, http.StatusForbidden, "deploy_service_not_bound", "the service is not built from this repository")
 		return
 	}
-	if !strings.EqualFold(sourceRepo, repo) {
-		a.refuse(w, http.StatusForbidden, "deploy_service_not_bound", "the service is not built from this repository")
+	if onboard && h.opts.PlatformImageOrg == "" {
+		slog.Error("deploy plan: PlatformImageOrg is not configured")
+		a.refuse(w, http.StatusInternalServerError, "deploy_plan_failed", "the plan could not be computed")
 		return
 	}
 	if !deployRevRe.MatchString(baseSHA) {
@@ -202,7 +206,17 @@ func (h *Handlers) DeployPlan(w http.ResponseWriter, r *http.Request) {
 	}
 	previewID := deployplan.PreviewID(tenant, service, rev, baseSHA)
 	host := deployplan.Host(service, previewID, h.opts.PlatformDomain)
-	before, after, err := deployplan.CompilePreview(base, intent, previewID, host)
+	var before, after map[string]any
+	if onboard {
+		before, after, err = deployplan.CompileOnboardPreview(intent, h.opts.PlatformImageOrg, previewID, host)
+		if err == nil {
+			// The size cap preview-deploy enforces is checked now, so a plan
+			// that could never be applied is not stored and approved.
+			_, _, err = deployplan.CompiledValues(after)
+		}
+	} else {
+		before, after, err = deployplan.CompilePreview(base, intent, previewID, host)
+	}
 	switch {
 	case errors.Is(err, deployplan.ErrValuesUnparseable):
 		slog.Error("deploy plan: base values unparseable", "tenant", tenant, "service", service, "error", err)
@@ -210,6 +224,9 @@ func (h *Handlers) DeployPlan(w http.ResponseWriter, r *http.Request) {
 		return
 	case errors.Is(err, deployplan.ErrPreviewValuesRefused):
 		a.refuse(w, http.StatusUnprocessableEntity, "deploy_preview_values_refused", truncate256(err.Error()))
+		return
+	case errors.Is(err, deployplan.ErrOnboardNotReproducible):
+		a.refuse(w, http.StatusUnprocessableEntity, "deploy_onboard_values_unusable", truncate256(err.Error()))
 		return
 	case err != nil:
 		slog.Error("deploy plan: compile", "error", err)
@@ -225,11 +242,32 @@ func (h *Handlers) DeployPlan(w http.ResponseWriter, r *http.Request) {
 		a.refuse(w, http.StatusInternalServerError, "deploy_plan_failed", "the plan could not be computed")
 		return
 	}
-	approval := deployplan.RequiredApproval(intent.Spec.Environment, deployplan.ActionUpdate)
+	action := deployplan.ActionUpdate
+	if onboard {
+		action = deployplan.ActionOnboard
+	}
+	// Compared before redaction, over the chart defaults at the same gitops
+	// commit: a change hidden behind a redacted value is still a change
+	// preview-deploy would not make, and a value the chart already defaults
+	// to is not one (mctl-api#1058). Defaults that cannot be read refuse the
+	// plan rather than guess either way.
+	chartDefaults, err := h.opts.DeployGitops.BaseServiceChartValuesAt(baseSHA)
+	if err != nil {
+		slog.Error("deploy plan: reading base-service chart defaults", "error", err)
+		a.refuse(w, http.StatusServiceUnavailable, "deploy_gitops_unavailable", "the gitops checkout cannot be read right now")
+		return
+	}
+	changes, err := deployplan.ChangesRender(chartDefaults, before, after)
+	if err != nil {
+		slog.Error("deploy plan: chart defaults", "error", err)
+		a.refuse(w, http.StatusInternalServerError, "deploy_plan_failed", "the plan could not be computed")
+		return
+	}
+	approval := deployplan.RequiredApproval(intent.Spec.Environment, action)
 	digest := deployplan.Digest(deployplan.DigestInput{
 		Tenant: tenant, Service: service, Environment: intent.Spec.Environment,
 		IntentCanonical: string(canonical), Revision: rev, GitopsBaseSHA: baseSHA,
-		Action: deployplan.ActionUpdate, PreviewID: previewID, ValuesAfter: afterYAML, Host: host,
+		Action: action, PreviewID: previewID, ValuesAfter: afterYAML, Host: host,
 	})
 	a.params["digest"] = digest
 
@@ -251,11 +289,12 @@ func (h *Handlers) DeployPlan(w http.ResponseWriter, r *http.Request) {
 		ID: deployplan.NewID(), Digest: digest, SchemaVersion: deployplan.SchemaVersion,
 		Tenant: tenant, Service: service, Environment: intent.Spec.Environment,
 		Intent: canonical, IntentCanonical: string(canonical), Revision: rev, GitopsBaseSHA: baseSHA,
-		Action: deployplan.ActionUpdate, PreviewID: previewID,
+		Action: action, PreviewID: previewID,
 		ValuesBeforeSHA256: deployplan.SHA256Hex(beforeYAML), ValuesAfter: afterYAML,
 		Diff: deployplan.UnifiedDiff(beforeYAML, afterYAML), Host: host,
 		RequiresApproval: approval.Required, RequiredRole: approval.Role, ApprovalReason: approval.Reason,
-		CreatedBy: createdBy, Surface: surface, IdempotencyKey: req.IdempotencyKey,
+		IntentChangesValues: &changes,
+		CreatedBy:           createdBy, Surface: surface, IdempotencyKey: req.IdempotencyKey,
 		CreatedAt: now, ExpiresAt: now.Add(ttl),
 	}
 	stored, replayed, err := h.opts.DeployPlans.Insert(r.Context(), plan)

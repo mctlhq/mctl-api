@@ -306,7 +306,7 @@ binding not found) that predate this error-code scheme.
 ## MCP tools
 
 Seven new tools, all admin-only, registered next to the six v1 tools in
-`internal/mcp/server.go`:
+`internal/mcp/server.go` and defined in `internal/mcp/tools_agent_registry.go`:
 
 | Tool | REST route | Confirm gate |
 | --- | --- | --- |

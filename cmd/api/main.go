@@ -47,6 +47,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth/clientstore"
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
+	"github.com/mctlhq/mctl-api/internal/bridge"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/dburl"
 	"github.com/mctlhq/mctl-api/internal/decisions"
@@ -60,6 +61,11 @@ import (
 	"github.com/mctlhq/mctl-api/internal/ghactions"
 	"github.com/mctlhq/mctl-api/internal/ghtoken"
 	"github.com/mctlhq/mctl-api/internal/gitops"
+	"github.com/mctlhq/mctl-api/internal/gitopshead"
+	"github.com/mctlhq/mctl-api/internal/glovo"
+	"github.com/mctlhq/mctl-api/internal/glovo/scope"
+	"github.com/mctlhq/mctl-api/internal/glovobasket"
+	"github.com/mctlhq/mctl-api/internal/glovoconsent"
 	"github.com/mctlhq/mctl-api/internal/governance"
 	"github.com/mctlhq/mctl-api/internal/humaninput"
 	"github.com/mctlhq/mctl-api/internal/k8s"
@@ -69,6 +75,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/operations"
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 	"github.com/mctlhq/mctl-api/internal/principals"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/reviewstore"
 	"github.com/mctlhq/mctl-api/internal/roadmap"
 	"github.com/mctlhq/mctl-api/internal/securityfindings"
@@ -82,6 +89,11 @@ import (
 )
 
 func main() {
+	// `mctl-api --check-config`: validate the zitadel-iac Secret values and
+	// exit, before telemetry, signals or any store (check_config.go).
+	if len(os.Args) > 1 && os.Args[1] == checkConfigFlag {
+		os.Exit(runCheckConfig(os.Stdout, os.Stderr))
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
 
@@ -214,6 +226,23 @@ func main() {
 			stopSignals()
 			os.Exit(1)
 		}
+		if err := configureGlovoResource(oauthServer, os.LookupEnv); err != nil {
+			slog.Error("invalid configuration", "error", err)
+			stopSignals()
+			os.Exit(1)
+		}
+		if err := configureGlovoLinkResource(oauthServer, os.LookupEnv); err != nil {
+			slog.Error("invalid configuration", "error", err)
+			stopSignals()
+			os.Exit(1)
+		}
+		// Downstream MCP servers that trust this server's tokens
+		// (mctl-api#1062). Empty: none, exactly as before.
+		if err := configureDownstreamResources(oauthServer, os.Getenv("OAUTH_MCP_RESOURCES"), cfg.adminPrincipals()); err != nil {
+			slog.Error("invalid configuration", "error", err)
+			stopSignals()
+			os.Exit(1)
+		}
 		// Unset/0 = strict mode off: a stale checkout is used and alerted on
 		// via the gauge above, not failed (mctl-api#411, README.md
 		// "Authorization group freshness"). GroupsDegradedGrace is
@@ -323,6 +352,50 @@ func main() {
 				}()
 			}
 		}
+	}
+
+	// Glovo pilot (GLOVO_ENABLED, default false): team grants, the live
+	// membership-and-allowlist eligibility and the kill switch. Unset, nothing
+	// here runs and every OAuth flow is unchanged; set without its
+	// dependencies, the boot is refused.
+	var glovoStore *glovo.Store
+	var glovoRoutes *mctlapi.GlovoRoutes
+	{
+		var pgRefresh *refreshstore.PostgresStore
+		if oauthServer != nil {
+			pgRefresh, _ = oauthServer.RefreshStore.(*refreshstore.PostgresStore)
+		}
+		var err error
+		glovoStore, glovoRoutes, err = configureGlovoTeamGrants(initCtx, glovoTeamGrantDeps{
+			OAuth: oauthServer, RefreshStore: pgRefresh, Membership: gitReader,
+			ExplicitOAuthDB: os.Getenv("OAUTH_DB_URL") != "",
+		}, os.LookupEnv)
+		if err != nil {
+			slog.Error("invalid configuration", "error", err)
+			stopSignals()
+			os.Exit(1)
+		}
+	}
+
+	// Cleanup of the handoff, counter and idempotency tables; it exists only
+	// while GLOVO_ENABLED=true (the store is nil otherwise).
+	if glovoStore != nil {
+		go func() {
+			t := time.NewTicker(5 * time.Minute)
+			defer t.Stop()
+			for {
+				select {
+				case <-rootCtx.Done():
+					return
+				case <-t.C:
+					ctx, cancel := context.WithTimeout(rootCtx, 30*time.Second)
+					if _, err := glovoStore.Sweep(ctx, 500); err != nil {
+						slog.Warn("glovo sweep failed", "error", err)
+					}
+					cancel()
+				}
+			}
+		}()
 	}
 
 	// Canonical principals, phase 1 (mctl-api#373). The store shares the
@@ -643,19 +716,25 @@ func main() {
 		}
 	}
 
-	// Deploy-plan store (mctl-api#866): immutable preview plans, kept in the
-	// same database as the work items and behind the same WORK_ITEMS_DISABLED
-	// kill switch. Nil makes POST /api/v1/deploy/plan and
-	// GET /api/v1/deploy/plans/{id} answer 503.
+	// Deploy-plan store (mctl-api#866): immutable preview plans, behind the
+	// same WORK_ITEMS_DISABLED kill switch as the work items. It opens its own
+	// source (deployPlanStoreSource), never WORK_ITEMS_DB_URL: the store
+	// creates its tables at boot, so it needs a role with CREATE, while
+	// WORK_ITEMS_DB_URL may name a DML-only role (mctl-api#1006). Nil makes
+	// POST /api/v1/deploy/plan and GET /api/v1/deploy/plans/{id} answer 503.
 	var deployPlans mctlapi.DeployPlanStore
-	if !workItemsDisabled && workItemsDBURL != "" {
+	var deployRecords mctlapi.DeployRecordStore
+	var deployRecordReconcileStore *deployplan.Store
+	if deployPlanDBURL := deployPlanStoreSource(); !workItemsDisabled && deployPlanDBURL != "" {
 		dps, dpErr := initStore(initCtx, storeFailures, "deploy plans", func(ctx context.Context) (*deployplan.Store, error) {
-			return deployplan.NewStore(ctx, workItemsDBURL)
+			return deployplan.NewStore(ctx, deployPlanDBURL)
 		})
 		if dpErr != nil {
 			slog.Error("deploy-plan store init failed; deploy plan routes will return 503", "error", dpErr)
 		} else {
 			deployPlans = dps
+			deployRecords = dps
+			deployRecordReconcileStore = dps
 			defer dps.Close()
 		}
 	}
@@ -952,6 +1031,15 @@ func main() {
 	// against a context nothing is waiting on any more.
 	cancelInit()
 
+	// Stores opened after this point (command bridge, glovo link consent) must
+	// not reuse initCtx: it is released above, so an init on it fails with
+	// "context canceled" before its first attempt and no retry can help (the
+	// consent store was broken this way when its switch was first lit). Each
+	// gets its own bounded context, created right before its init, so one
+	// store's ladder cannot spend another's budget.
+	// Sweep 2026-11-21: no other use of initCtx follows cancelInit(); the source
+	// pin in main_test.go fails if one is added.
+
 	// A signal delivered while a store was retrying has already cancelled
 	// rootCtx. Booting on regardless would mean a pod that was told to stop
 	// starts serving traffic instead, and is then SIGKILLed at the end of the
@@ -1002,6 +1090,146 @@ func main() {
 		devLoopClient = rc
 		temporalReconnecting = rc
 		defer rc.Close()
+	}
+	// Command bridge (mctl-api#962). Dark by default: nothing below runs
+	// unless MCTL_BRIDGE_ENABLED=true, and no provider credential is issued
+	// by this change. The bridge shares the platform Postgres like the
+	// commerce ledger.
+	var bridgeStore *bridge.Store
+	bridgeEnabled := os.Getenv("MCTL_BRIDGE_ENABLED") == "true"
+	if bridgeEnabled {
+		bridgeDBURL := bridgeStoreDSN()
+		if bridgeDBURL == "" && glovoStore == nil {
+			slog.Error("MCTL_BRIDGE_ENABLED is set but COMMERCE_DB_URL is not; /api/v1/bridge routes will return 503 (AUDIT_DB_URL is deliberately not a fallback)")
+		} else {
+			// The mode is decided once: the runtime-role store on the shared
+			// GLOVO_DB_URL pool when bridge_schema_version exists, the legacy
+			// store otherwise (mctl-api#985 task 4).
+			bridgeInitCtx, cancelBridgeInit := context.WithTimeout(rootCtx, storeInitBudget)
+			bs, bsErr := initStore(bridgeInitCtx, storeFailures, "command bridge", func(ctx context.Context) (*bridge.Store, error) {
+				st, _, err := openBridgeStore(ctx, bridgeOpenDeps{GlovoPool: glovoPoolOf(glovoStore), LegacyDSN: bridgeDBURL})
+				return st, err
+			})
+			cancelBridgeInit()
+			if bsErr != nil {
+				slog.Error("command bridge store init failed; /api/v1/bridge routes will return 503", "error", bsErr)
+			} else {
+				bridgeStore = bs
+				defer bs.Close()
+				if v := os.Getenv("MCTL_BRIDGE_READ_RESULT_TTL"); v != "" {
+					if d, perr := time.ParseDuration(v); perr == nil && d > 0 {
+						bs.SetReadResultTTL(d) // clamped to 1..300 s
+					} else {
+						slog.Warn("ignoring invalid MCTL_BRIDGE_READ_RESULT_TTL; using default")
+					}
+				}
+				// A read result is served only while the owner's #959 connection is
+				// live. Without the Glovo store the default checker denies.
+				if glovoStore != nil {
+					bs.SetConnectionChecker(bridge.GlovoConnectionChecker{Store: glovoStore})
+				}
+				expiryInterval := time.Duration(0)
+				if v := os.Getenv("MCTL_BRIDGE_EXPIRY_SWEEP_INTERVAL"); v != "" {
+					if d, perr := time.ParseDuration(v); perr == nil && d > 0 {
+						expiryInterval = d
+					} else {
+						slog.Warn("ignoring invalid MCTL_BRIDGE_EXPIRY_SWEEP_INTERVAL; using default")
+					}
+				}
+				expirer := &bridge.Expirer{Store: bs, Interval: expiryInterval}
+				// Expose scrape-time expiry progress to the already mounted /metrics
+				// endpoint. No command details, token values or tenant IDs are labels.
+				prometheus.MustRegister(
+					prometheus.NewCounterFunc(prometheus.CounterOpts{
+						Name: "mctl_api_bridge_expiry_processed_total",
+						Help: "Number of bridge commands expired by the background sweep since process start.",
+					}, func() float64 { return float64(expirer.Stats().Processed) }),
+					prometheus.NewCounterFunc(prometheus.CounterOpts{
+						Name: "mctl_api_bridge_read_results_erased_total",
+						Help: "Number of stored bridge read result payloads erased at expiry since process start.",
+					}, func() float64 { return float64(bs.ReadResultsErased()) }),
+					prometheus.NewCounterFunc(prometheus.CounterOpts{
+						Name: "mctl_api_bridge_expiry_sweep_errors_total",
+						Help: "Number of failed bridge expiry sweep operations since process start, excluding shutdown cancellation.",
+					}, func() float64 { return float64(expirer.Stats().Errors) }),
+					prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+						Name: "mctl_api_bridge_expiry_consecutive_errors",
+						Help: "Consecutive bridge expiry sweep errors since last fully successful sweep.",
+					}, func() float64 { return float64(expirer.Stats().ConsecutiveErrors) }),
+					prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+						Name: "mctl_api_bridge_expiry_backlog",
+						Help: "Open bridge commands past expires_at, measured by the last successful backlog query.",
+					}, func() float64 { return float64(expirer.Stats().Backlog) }),
+					prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+						Name: "mctl_api_bridge_expiry_oldest_overdue_seconds",
+						Help: "Age in seconds of the oldest overdue bridge command at the last successful backlog query.",
+					}, func() float64 { return float64(expirer.Stats().OldestOverdueSecs) }),
+					prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+						Name: "mctl_api_bridge_expiry_last_success_timestamp_seconds",
+						Help: "Unix timestamp of last fully successful bridge expiry sweep, zero before the first success.",
+					}, func() float64 {
+						if ts := expirer.Stats().LastSuccess; !ts.IsZero() {
+							return float64(ts.Unix())
+						}
+						return 0
+					}),
+				)
+				go expirer.Run(rootCtx)
+				if temporalReconnecting != nil {
+					d := &bridge.Dispatcher{Outbox: bs, Signaler: temporalReconnecting}
+					go d.Run(rootCtx)
+				} else {
+					slog.Warn("command bridge enabled without TEMPORAL_ADDRESS; the result-signal dispatcher is not started")
+				}
+			}
+		}
+	}
+	// A Glovo join facade token that equals another machine token (or is too
+	// short) is a misconfiguration the process refuses to boot with
+	// (mctl-api#957): the credential would authenticate as two principals.
+	if problem := auth.GlovoFacadeTokenProblem(); problem != "" {
+		slog.Error("invalid configuration", "error", "MCTL_GLOVO_FACADE_TOKEN refused: "+problem)
+		stopSignals()
+		os.Exit(1)
+	}
+	// Glovo join facade routes (mctl-api#957): dark. GLOVO_JOIN_ENABLED mounts
+	// them, and with no dependency wired every route answers 503 not_ready.
+	glovoJoinRoutes, gjErr := configureGlovoJoin(os.LookupEnv, auth.GlovoFacadeConfigured())
+	if gjErr != nil {
+		slog.Error("invalid configuration", "error", gjErr)
+		stopSignals()
+		os.Exit(1)
+	}
+
+	// Glovo control routes (mctl-api#985): dark, see configureGlovoControl.
+	glovoControlRoutes, gcErr := configureGlovoControl(os.LookupEnv, auth.LoadGlovoControlWorker())
+	if gcErr != nil {
+		slog.Error("invalid configuration", "error", gcErr)
+		stopSignals()
+		os.Exit(1)
+	}
+	// The one place the write fence is installed: only when all six
+	// preconditions hold. The hold flag is a const false and the receipt
+	// collaborators are not constructed here, so this never installs it.
+	if bridgeStore != nil {
+		installed, pre := installWriteFence(rootCtx, fenceInstall{
+			Gate: glovo.ControlDefault.Open, HoldLifted: glovoWriteFenceHoldLifted,
+			Proof: func(ctx context.Context) error {
+				return controlProof(ctx, os.LookupEnv, bridgeStore, glovoStore, nil)
+			},
+			Glovo: glovoStore,
+			Build: func(context.Context) (bridge.WriteFence, error) {
+				return nil, errors.New("the receipt fence collaborators are not constructed in this build")
+			},
+			Set: bridgeStore.SetFence,
+		})
+		slog.Info("glovo write fence", "installed", installed, "gate_open", pre.GateOpen, "hold_lifted", pre.HoldLifted,
+			"one_database_proof", pre.OneDatabaseProof, "revocation_hook", pre.RevocationHookReady,
+			"membership_revocation", pre.MembershipRevocation, "receipt_ready", pre.ReceiptReady)
+	}
+	var bridgeService mctlapi.BridgeService
+	if bridgeStore != nil {
+		bridgeService = bridgeStore
 	}
 	temporalState := func() string {
 		if temporalReconnecting == nil {
@@ -1219,6 +1447,90 @@ func main() {
 
 	var draining atomic.Bool
 
+	// Glovo basket MCP (mctl-api#1006): dark unless GLOVO_BASKET_MCP_ENABLED
+	// is true; set without its dependencies or schemas, the boot is refused.
+	basketCtx, cancelBasket := context.WithTimeout(rootCtx, 15*time.Second)
+	// The owner approval page (mctl-api#1007) is built over the basket
+	// store; GLOVO_BASKET_UI_ENABLED without the basket MCP refuses the boot.
+	basketUIEnv := glovoBasketUIEnvFromOS()
+	// Basket join API for the separate basket service: dark unless
+	// GLOVO_BASKET_JOIN_ENABLED and the service identity are set; built over
+	// the basket MCP, so it stays off while that is off. A wrong value is
+	// logged and leaves it off.
+	var basketJoinDeps *glovoBasketJoinDeps
+	glovoBasketRoutes, glovoBasketPage, err := configureGlovoBasket(basketCtx, glovoBasketDeps{
+		Join: func(store *glovobasket.PGStore, resolver *scope.Resolver, page *mctlapi.GlovoBasketApprovalPageOptions) {
+			basketJoinDeps = &glovoBasketJoinDeps{Tokens: oauthServer, Principals: principalResolver, Resolver: resolver, Approvals: store}
+			if page != nil {
+				basketJoinDeps.PageBaseURL = page.BaseURL
+			}
+		},
+		OAuth: oauthServer, Glovo: glovoRoutes, Pool: glovoPoolOf(glovoStore), Ledger: workItemsStore,
+		UIEnabled: basketUIEnv.Enabled,
+		Page: func(view mctlapi.GlovoBasketApprovalView) *mctlapi.GlovoBasketApprovalPageOptions {
+			return glovoBasketApprovalOptions(cfg, basketUIEnv, principalResolver, principalAuthz, view, oauthFlowStore(oauthServer))
+		},
+	}, os.LookupEnv)
+	cancelBasket()
+	if err != nil {
+		slog.Error("invalid configuration", "error", err)
+		stopSignals()
+		os.Exit(1)
+	}
+	// Agent Connect collaboration (mctl-api#1245, #1231): dark unless
+	// COLLAB_ENABLED is exactly true. A store that fails to build is recorded
+	// by initStore (so /readyz reports not ready) and keeps Connect not ready.
+	connect, err := wireCollab(rootCtx, collabDeps{
+		Config: cfg, Env: collabEnvFromLookup(os.LookupEnv), OAuth: oauthServer, Basket: glovoBasketRoutes,
+		MCP: mcpSrv, Roles: gitReader, Principals: principalResolver, Authz: principalAuthz,
+		Flow: oauthFlowStore(oauthServer), Failures: storeFailures,
+	})
+	if err != nil {
+		slog.Error("invalid configuration", "error", err)
+		stopSignals()
+		os.Exit(1)
+	}
+	defer connect.Close()
+	glovoBasketJoinRoutes, gbjErr := configureGlovoBasketJoin(os.LookupEnv, basketJoinDeps)
+	if gbjErr != nil {
+		slog.Error("glovo basket join disabled", "error", gbjErr)
+	}
+	// Glovo link consent (mctl-glovo epic #11, C2-1c): dark unless
+	// GLOVO_CONSENT_ENABLED and every dependency is there.
+	consentInitCtx, cancelConsentInit := context.WithTimeout(rootCtx, storeInitBudget)
+	glovoConsentRoutes, gcErr := configureGlovoConsent(consentInitCtx, os.LookupEnv, func(_ context.Context, dbURL string, accessRequired bool) (glovoconsent.Store, error) {
+		st, err := initStore(consentInitCtx, storeFailures, "glovo link consent", func(ctx context.Context) (*glovoconsent.PostgresStore, error) {
+			return glovoconsent.NewStore(ctx, dbURL, glovoconsent.WithAccessRequired(accessRequired))
+		})
+		if err != nil {
+			return nil, err
+		}
+		return st, nil
+	})
+	cancelConsentInit()
+	if gcErr != nil {
+		slog.Error("glovo link consent disabled", "error", gcErr)
+	} else if glovoConsentRoutes != nil {
+		if st, ok := glovoConsentRoutes.Store.(*glovoconsent.PostgresStore); ok {
+			defer st.Close()
+		}
+		// The link preview's masked identity reads live principal facts;
+		// without the principal store the label request answers 503.
+		if principalStore != nil {
+			glovoConsentRoutes.Identity = principalStore
+		}
+		if wireGlovoPersonalGrants(oauthServer, glovoRoutes, glovoConsentRoutes) {
+			slog.Info("glovo personal grants admitted for consenting principals with no eligible team")
+		}
+	}
+
+	glovoC2Kill, gckErr := configureGlovoC2KillSwitch(os.LookupEnv)
+	if gckErr != nil {
+		slog.Error("invalid configuration", "error", gckErr)
+		stopSignals()
+		os.Exit(1)
+	}
+
 	deletionProbeRequired := (cfg.PrincipalDBConfigured && !cfg.PrincipalsDisabled) || os.Getenv("CUSTOMER_DELETION_ENABLED") == "true"
 	signup := signupOptions(cfg, principalStore)
 	if signup != nil && signup.Store != nil {
@@ -1226,8 +1538,71 @@ func main() {
 	}
 	securityProviders := auth.LoadSecurityProviders()
 	codeScanningSecret, codeScanningConfig, codeScanningIngester := codeScanningReceiver(cfg.GitHubWebhookSecret, securityProviders, securityFindingsStore)
-	router := mctlapi.NewRouter(mctlapi.Options{
+	// Deploy approval page (mctl-api#1026): dark unless
+	// DEPLOY_APPROVAL_UI_ENABLED is true and everything it reads is up.
+	deployApprovalPage := deployApprovalOptions(cfg, deployApprovalUIEnvFromOS(), principalResolver, principalAuthz,
+		oauthFlowStore(oauthServer), workItemsStore != nil, deployPlans != nil)
+	releaseGrants := releaseGrantOptions(releaseGrantEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
+	releaseWindows := releaseWindowOptions(releaseWindowEnvFromOS(), gitOpsTokenSource(), workItemsStore != nil)
+	// Release approval page (mctl-api#1022 S2): dark unless
+	// RELEASE_APPROVAL_UI_ENABLED is true and everything it reads is up.
+	releaseApprovalPage := releaseApprovalOptions(cfg, releaseApprovalUIEnvFromOS(), principalResolver, principalAuthz,
+		oauthFlowStore(oauthServer), workItemsStore != nil, releaseGrants != nil)
+	cloudflareApply := cloudflareApplyOptions(workItemsStore != nil)
+	if releaseApprovalPage != nil && cloudflareApply != nil {
+		slog.Info("cloudflare-apply approval callback",
+			"redirect_uri", strings.TrimRight(releaseApprovalPage.BaseURL, "/")+mctlapi.CloudflareApplyCallbackPath,
+			"note", "mctl-gitops registers this URI on the release approval ZITADEL client")
+	}
+	// Glovo access page for the person asking (mctl-glovo#82): dark unless
+	// GLOVO_ACCESS_SELF_UI_ENABLED is true and everything it reads is up.
+	glovoAccessSelfPage := glovoAccessSelfOptions(cfg, glovoAccessSelfUIEnvFromOS(), principalResolver, oauthFlowStore(oauthServer),
+		glovoConsentRoutes != nil && glovoConsentRoutes.Enabled && glovoConsentRoutes.Store != nil && glovoConsentRoutes.Access != nil)
+	// Glovo access notifications (mctl-glovo#82 stage C): dark unless
+	// GLOVO_ACCESS_NOTIFY_ENABLED is true and everything the owner card
+	// needs is up; the requester's emails need GLOVO_ACCESS_EMAIL_ENABLED on
+	// top. An error can come with a notifier: the card runs, the emails
+	// stay off.
+	glovoNotifier, err := configureGlovoAccessNotify(os.LookupEnv, glovoAccessNotifyDepsFor(cfg, glovoConsentRoutes, principalStore, releaseApprovalPage))
+	if err != nil {
+		slog.Error("glovo access notifications not fully enabled", "error", err, "owner_card", glovoNotifier != nil)
+	}
+	if glovoNotifier != nil {
+		slog.Info("glovo access notifications enabled", "owner_card", true, "emails", glovoNotifier.Recipient != nil)
+		go glovoNotifier.Run(rootCtx)
+	}
+	proposalReviewConfig, proposalReviewConfigErr := proposalreview.ParseConfig(
+		os.Getenv("PROPOSAL_REVIEW_MODE"), os.Getenv("PROPOSAL_REVIEW_REPOS"), os.Getenv("PROPOSAL_REVIEW_LABEL"),
+		os.Getenv("PROPOSAL_REVIEW_INITIATOR_PRINCIPALS"), os.Getenv("PROPOSAL_REVIEW_INITIATOR_GITHUB_IDS"))
+	if proposalReviewConfigErr != nil {
+		slog.Error("proposal review mode disabled", "error", proposalReviewConfigErr)
+	}
+	var proposalReviewStore *proposalreview.Store
+	if evidenceDBURL != "" && workItemsStore != nil && devLoopClient != nil {
+		reviewCtx, cancel := context.WithTimeout(rootCtx, 5*time.Second)
+		ps, err := proposalreview.NewStore(reviewCtx, evidenceDBURL)
+		cancel()
+		if err != nil {
+			slog.Warn("proposal review store unavailable", "error", err)
+		} else {
+			proposalReviewStore = ps
+			defer ps.Close()
+		}
+	}
+	var proposalReviewItems proposalreview.WorkItems
+	if workItemsStore != nil {
+		proposalReviewItems = workItemsStore
+	}
+	proposalReview := proposalreview.NewService(proposalReviewConfig, proposalReviewStore, proposalReviewItems, devLoopClient,
+		&gitopshead.Resolver{Token: gitOpsTokenSource(), Repository: "mctlhq/mctl-gitops", Branch: "main"},
+		proposalreview.NewGitHub(gitOpsTokenSource()))
+	if proposalReview.Observing() && proposalReviewStore != nil {
+		go proposalReview.Run(rootCtx)
+	}
+
+	options := mctlapi.Options{
 		Signup:                         signup,
+		GlovoC2KillSwitch:              glovoC2Kill,
 		Registry:                       registry,
 		CustomerDeletion:               customerDeletionOptions(cfg, principalStore, principalCache, oauthServer, quotaReader, argoClient),
 		CustomerTenantDeletionPending:  customerTenantDeletionPending(principalStore, deletionProbeRequired),
@@ -1236,6 +1611,7 @@ func main() {
 		SourceRepoBindings:             gitReader,
 		DeployContentReader:            deployanalyze.NewHTTPReader("", gitOpsTokenSource()),
 		DeployPlans:                    deployPlans,
+		DeployRecords:                  deployRecords,
 		DeployGitops:                   gitReader,
 		ArgoCD:                         argoClient,
 		AuditLog:                       auditLog,
@@ -1254,7 +1630,16 @@ func main() {
 		AllowedOrigins:                 cfg.AllowedOrigins,
 		OAuthServer:                    oauthServer,
 		IdentityLink:                   identityLinkOptions(cfg, principalStore, principalCache, oauthServer, ghValidator),
+		DevLoopDecide:                  devLoopDecideOptions(cfg, principalResolver, principalAuthz),
+		GlovoBasketApproval:            glovoBasketPage,
+		DeployApproval:                 deployApprovalPage,
+		ReleaseGrants:                  releaseGrants,
+		ReleaseWindows:                 releaseWindows,
+		CloudflareApply:                cloudflareApply,
+		ReleaseApproval:                releaseApprovalPage,
+		GlovoAccessSelf:                glovoAccessSelfPage,
 		OAuthUpstream:                  cfg.oauthUpstreamMode(),
+		GlovoGoogleOnly:                cfg.glovoGoogleOnlyMode(),
 		OAuthZitadel:                   oauthZitadelOptions(cfg, principalStore, oauthServer),
 		SurfaceZitadel:                 surfaceZitadelOptions(cfg),
 		AlertStore:                     alertStore,
@@ -1269,56 +1654,74 @@ func main() {
 		Evidence:                       evidenceStore,
 		SecurityFindings:               securityFindingsStore,
 		SecurityProviders:              securityProviders,
+		BridgeEnabled:                  bridgeEnabled,
+		Bridge:                         bridgeService,
+		BridgeProviders:                auth.LoadBridgeProviders(),
 		CodeScanningWebhookSecret:      codeScanningSecret,
 		CodeScanningConfig:             codeScanningConfig,
 		CodeScanningIngester:           codeScanningIngester,
 		Decisions:                      decisionStore,
 		ReviewStore:                    reviewStore,
+		ProposalReview:                 proposalReview,
 		ReviewWorkerIngestEnabled:      strings.EqualFold(strings.TrimSpace(os.Getenv("REVIEW_WORKER_INGEST_ENABLED")), "true"),
 		DomainStore:                    domainStore,
 		DomainVerifier:                 domainVerifier,
 		PlatformDomain:                 cfg.PlatformDomain,
-		ErpactDeployer:                 erpactDeployer,
-		TemporalClient:                 devLoopClient,
-		HumanInputLedger:               humanInputLedger,
-		WorkItems:                      workItemsStore,
-		IssueWorkItemTenant:            os.Getenv("ISSUE_WORK_ITEM_TENANT"),
-		SubmitCreatesExecution:         submitCreatesExecution,
-		AgentRunBinder:                 agentRunBinder,
-		SurfaceIdentities:              surfaceIDs,
-		TenantResolver:                 gitReader,
-		Principals:                     principalResolver,
-		TenantAuthzMode:                cfg.tenantAuthzMode(),
-		AgentReceiptGateMode:           cfg.agentReceiptGateMode(),
-		ApprovalBindingMode:            cfg.approvalBindingMode(),
-		AgentReceiptMaxAge:             cfg.agentReceiptMaxAge(),
-		LegacyApproverDisabled:         cfg.legacyApproverDisabled(),
-		PrincipalMembership:            gitReader,
-		AdminPrincipals:                cfg.adminPrincipals(),
-		RequireRegisteredPolicy:        cfg.requireRegisteredPolicy(),
-		Clock:                          approvalClock,
-		ApprovalMaxDecisionAge:         cfg.approvalMaxDecisionAge(),
-		PrincipalAuthz:                 principalAuthz,
-		MemberKeyPlan:                  memberKeyPlanOptions(principalStore, gitReader),
-		Delegation:                     delegationResolver,
-		WorkflowDispatcher:             workflowDispatcher,
-		GitopsReady:                    gitopsReady,
-		PostgresReady:                  postgresReady,
-		DexReady:                       dexReady,
-		VaultReady:                     vaultReady,
-		StoreInitFailures:              storeFailures.List,
-		TemporalState:                  temporalState,
-		GitopsSynced:                   func() bool { return !gitReader.LastSync().IsZero() },
-		Draining:                       draining.Load,
-		ArgoWebhookSecret:              cfg.ArgoWebhookSecret,
-		GitHubWebhookSecret:            cfg.GitHubWebhookSecret,
-		GitHubWebhookOwners:            cfg.GitHubWebhookOwners,
-		ZitadelHook:                    zitadelHookOptions(cfg, gitReader, customerDeletionPending(principalStore, deletionProbeRequired), signupInvitationAllowed(cfg, principalStore)),
-		GitHubEventOutbox:              githubEventOutboxOption(githubEventOutbox),
-		GitHubEventNotify:              githubEventNotify(githubEventRelay),
-		OAuthRegistrationToken:         cfg.OAuthRegistrationToken,
-		TrustedProxyCIDRs:              trustedProxies,
-	})
+		// Must equal the workflow's GITOPS_ORG (mctl-platform-config):
+		// preview-deploy refuses an image outside ghcr.io/<GITOPS_ORG>/.
+		PlatformImageOrg:            cfg.GitHubOrg,
+		PromoteTenants:              []string{"admins"},
+		ErpactDeployer:              erpactDeployer,
+		TemporalClient:              devLoopClient,
+		HumanInputLedger:            humanInputLedger,
+		WorkItems:                   workItemsStore,
+		IssueWorkItemTenant:         os.Getenv("ISSUE_WORK_ITEM_TENANT"),
+		SubmitCreatesExecution:      submitCreatesExecution,
+		AgentRunBinder:              agentRunBinder,
+		SurfaceIdentities:           surfaceIDs,
+		TenantResolver:              gitReader,
+		Principals:                  principalResolver,
+		TenantAuthzMode:             cfg.tenantAuthzMode(),
+		AgentReceiptGateMode:        cfg.agentReceiptGateMode(),
+		ApprovalBindingMode:         cfg.approvalBindingMode(),
+		AgentReceiptMaxAge:          cfg.agentReceiptMaxAge(),
+		LegacyApproverDisabled:      cfg.legacyApproverDisabled(),
+		DevLoopBearerApproveEnabled: cfg.devLoopBearerApproveEnabled(),
+		PrincipalMembership:         gitReader,
+		GlovoAllowlist:              glovoAllowlist(glovoStore),
+		Glovo:                       glovoRoutes,
+		GlovoBasket:                 glovoBasketRoutes,
+		GlovoControl:                glovoControlRoutes,
+		GlovoJoin:                   glovoJoinRoutes,
+		GlovoBasketJoin:             glovoBasketJoinRoutes,
+		GlovoConsent:                glovoConsentRoutes,
+		AdminPrincipals:             cfg.adminPrincipals(),
+		RequireRegisteredPolicy:     cfg.requireRegisteredPolicy(),
+		Clock:                       approvalClock,
+		ApprovalMaxDecisionAge:      cfg.approvalMaxDecisionAge(),
+		PrincipalAuthz:              principalAuthz,
+		MemberKeyPlan:               memberKeyPlanOptions(principalStore, gitReader),
+		Delegation:                  delegationResolver,
+		WorkflowDispatcher:          workflowDispatcher,
+		GitopsReady:                 gitopsReady,
+		PostgresReady:               postgresReady,
+		DexReady:                    dexReady,
+		VaultReady:                  vaultReady,
+		StoreInitFailures:           storeFailures.List,
+		TemporalState:               temporalState,
+		GitopsSynced:                func() bool { return !gitReader.LastSync().IsZero() },
+		Draining:                    draining.Load,
+		ArgoWebhookSecret:           cfg.ArgoWebhookSecret,
+		GitHubWebhookSecret:         cfg.GitHubWebhookSecret,
+		GitHubWebhookOwners:         cfg.GitHubWebhookOwners,
+		ZitadelHook:                 zitadelHookOptions(cfg, gitReader, zitadelHookProbes{creationPending: customerDeletionPending(principalStore, deletionProbeRequired), invitationAllowed: signupInvitationAllowed(cfg, principalStore)}),
+		GitHubEventOutbox:           githubEventOutboxOption(githubEventOutbox),
+		GitHubEventNotify:           githubEventNotify(githubEventRelay),
+		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
+		TrustedProxyCIDRs:           trustedProxies,
+	}
+	connect.apply(&options)
+	router := mctlapi.NewRouter(options)
 
 	srv := &http.Server{
 		Addr:         ":" + cfg.Port,
@@ -1348,6 +1751,12 @@ func main() {
 	// that run in a tenant namespace (deploy-service, provision-database,
 	// retire-service, previews, scaling, rollbacks) never send one.
 	go mctlapi.StartAuditReconciler(ctx, auditLog, executor, registry)
+
+	// Complete deployment records from Argo: resolve ambiguous submits and
+	// record each run's result and image digest (mctl-api#1047).
+	if deployRecordReconcileStore != nil {
+		go mctlapi.StartDeployRecordReconciler(ctx, deployRecordReconcileStore, executor, registry)
+	}
 
 	// Every store is built by now, so this is the process's whole share of
 	// the database roles' connection limits (gitops shared-pg cluster.yaml).
@@ -1556,7 +1965,11 @@ type config struct {
 	// upstream has its own confidential client, not the link client, and
 	// takes its issuer from the MCTL_OIDC_PROVIDERS entry OAuthZitadelProvider
 	// names, the one the link flow writes identities for.
-	OAuthUpstreamRaw         string
+	OAuthUpstreamRaw string
+	// GlovoGoogleOnlyRaw is GLOVO_GOOGLE_ONLY_MODE as read (off, shadow,
+	// enforce; empty is off), parsed by validate. enforce also needs the
+	// Google customer sign-in to be configured.
+	GlovoGoogleOnlyRaw       string
 	OAuthZitadelClientID     string
 	OAuthZitadelClientSecret string
 	OAuthZitadelProvider     string
@@ -1572,6 +1985,12 @@ type config struct {
 	ZitadelLinkClientID     string
 	ZitadelLinkClientSecret string
 	ZitadelLinkProvider     string
+	// ZITADEL client of the DevLoop decide page (mctl-api#964): a
+	// confidential web app whose ID token proves the person deciding. Both
+	// empty keeps the page off; it resolves the person under
+	// ZitadelLinkProvider, the entry their ZITADEL bearer is verified by.
+	DevLoopDecideClientID     string
+	DevLoopDecideClientSecret string
 	// The ZITADEL clients whose ID tokens the portal may present to
 	// surface-principals/zitadel: the mctl-web site's (MCTL_WEB_CLIENT_ID,
 	// creating a workspace) and the portal's (ZITADEL_PORTAL_CLIENT_ID,
@@ -1632,6 +2051,11 @@ type config struct {
 	// whether the service principal may still relay a free-text approver on
 	// mctl-agents-approve. Empty means on; validated at startup.
 	LegacyApproverRaw string
+	// DevLoopBearerApproveRaw is DEVLOOP_BEARER_APPROVE_ENABLED: the
+	// break-glass that lets a bearer-token caller decide a DevLoop approval
+	// again (owner decision 2026-11-18). Empty or "false" is off; validated
+	// at startup.
+	DevLoopBearerApproveRaw string
 	// SubmitCreatesExecutionRaw is MCTL_SUBMIT_CREATES_EXECUTION (mctl-agents#717
 	// S3): on or off, empty is off; validated at startup.
 	SubmitCreatesExecutionRaw string
@@ -1670,6 +2094,19 @@ type config struct {
 	// carry a principal id at all; principal mode refuses to boot without.
 	PrincipalsDisabled    bool
 	PrincipalDBConfigured bool
+	// CollabEnabled and CollabDBConfigured are COLLAB_ENABLED=true and
+	// whether COLLAB_DB_URL resolves to a valid URL (mctl-api#1245). There is
+	// no AUDIT_DB_URL fallback. CollabDBSharesAudit is true when that URL names
+	// the same database as AUDIT_DB_URL, which is refused.
+	CollabEnabled       bool
+	CollabDBConfigured  bool
+	CollabDBSharesAudit bool
+	// SignupPublicWorkspaces is SIGNUP_PUBLIC_WORKSPACES: exactly "true"
+	// lets the public signup flow reserve a workspace for a customer the
+	// creation allowlist ("*") let in. Off, an open allowlist creates a
+	// ZITADEL account and nothing more: account creation and workspace
+	// admission are separate decisions.
+	SignupPublicWorkspaces bool
 }
 
 func loadConfig() config {
@@ -1706,6 +2143,12 @@ func loadConfig() config {
 	if raw := os.Getenv("OAUTH_ALLOWED_REDIRECT_URIS"); raw != "" {
 		for _, u := range strings.Split(raw, ",") {
 			if u = strings.TrimSpace(u); u != "" {
+				if strings.HasSuffix(u, "*") {
+					if err := auth.ValidateRedirectPrefix(u); err != nil {
+						slog.Error("OAUTH_ALLOWED_REDIRECT_URIS: invalid wildcard entry", "entry", u, "error", err)
+						os.Exit(1)
+					}
+				}
 				oauthRedirectURIs = append(oauthRedirectURIs, u)
 			}
 		}
@@ -1720,6 +2163,8 @@ func loadConfig() config {
 		slog.Warn("OAUTH_ALLOWED_REDIRECT_URIS not set, using default common tool redirect URIs")
 	}
 
+	// Read once: collabEnvFromLookup logs when COLLAB_DB_URL is invalid.
+	collabCfg := collabEnvFromLookup(os.LookupEnv)
 	return config{
 		Port:                                envOr("PORT", "8080"),
 		GitOpsRepoURL:                       envOr("GITOPS_REPO_URL", "https://github.com/mctlhq/mctl-gitops.git"),
@@ -1748,6 +2193,7 @@ func loadConfig() config {
 		OAuthGitHubClientID:                 os.Getenv("OAUTH_GITHUB_CLIENT_ID"),
 		OAuthGitHubClientSecret:             os.Getenv("OAUTH_GITHUB_CLIENT_SECRET"),
 		OAuthUpstreamRaw:                    os.Getenv("OAUTH_UPSTREAM"),
+		GlovoGoogleOnlyRaw:                  os.Getenv("GLOVO_GOOGLE_ONLY_MODE"),
 		OAuthZitadelClientID:                os.Getenv("OAUTH_ZITADEL_CLIENT_ID"),
 		OAuthZitadelClientSecret:            os.Getenv("OAUTH_ZITADEL_CLIENT_SECRET"),
 		OAuthZitadelProvider:                envOr("OAUTH_ZITADEL_PROVIDER", "zitadel"),
@@ -1755,6 +2201,8 @@ func loadConfig() config {
 		ZitadelLinkClientID:                 os.Getenv("ZITADEL_LINK_CLIENT_ID"),
 		ZitadelLinkClientSecret:             os.Getenv("ZITADEL_LINK_CLIENT_SECRET"),
 		ZitadelLinkProvider:                 envOr("ZITADEL_LINK_PROVIDER", "zitadel"),
+		DevLoopDecideClientID:               os.Getenv("DEVLOOP_DECIDE_CLIENT_ID"),
+		DevLoopDecideClientSecret:           os.Getenv("DEVLOOP_DECIDE_CLIENT_SECRET"),
 		OAuthJWTSecret:                      os.Getenv("OAUTH_JWT_SECRET"),
 		OAuthAllowedRedirectURIs:            oauthRedirectURIs,
 		OAuthPreregisteredClientsRaw:        os.Getenv("OAUTH_PREREGISTERED_CLIENTS"),
@@ -1794,6 +2242,7 @@ func loadConfig() config {
 		AgentReceiptMaxAgeRaw:               os.Getenv("MCTL_AGENT_RECEIPT_MAX_AGE"),
 		WorkItemsConfigured:                 workItemsStoreConfigured(),
 		LegacyApproverRaw:                   os.Getenv("MCTL_AGENTS_APPROVE_LEGACY_APPROVER"),
+		DevLoopBearerApproveRaw:             os.Getenv("DEVLOOP_BEARER_APPROVE_ENABLED"),
 		SubmitCreatesExecutionRaw:           os.Getenv(operations.SubmitCreatesExecutionEnv),
 		ExecutionRequestQueueWhileActiveRaw: os.Getenv(workitems.QueueWhileActiveEnv),
 		ApprovalMaxDecisionAgeRaw:           os.Getenv("ACTION_APPROVAL_MAX_DECISION_AGE"),
@@ -1801,11 +2250,24 @@ func loadConfig() config {
 		AdminPrincipalsRaw:                  os.Getenv("ADMIN_PRINCIPALS"),
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
+		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
+		CollabEnabled:                       collabCfg.Enabled,
+		CollabDBConfigured:                  collabCfg.DBURL != "",
+		CollabDBSharesAudit:                 collabCfg.SharesAuditDB,
 	}
 }
 
 // postgresURL requires TLS to CNPG unless ALLOW_INSECURE_DB is set.
 // The returned string is never logged — it may contain credentials.
+// bridgeStoreDSN is the connection string of the command bridge store. It
+// reads COMMERCE_DB_URL only: the order transaction and the bridge Enqueue
+// must provably share one pgx.Tx, and an implicit AUDIT_DB_URL fallback could
+// quietly put them on different databases (mctl-api#987). An empty result
+// means the bridge stays not_ready and no store is opened.
+func bridgeStoreDSN() string {
+	return postgresURL(os.Getenv("COMMERCE_DB_URL"))
+}
+
 func postgresURL(raw string) string {
 	if raw == "" {
 		return ""
@@ -2030,6 +2492,12 @@ func (c config) validate() error {
 	if err := c.validatePrincipalMode(mode); err != nil {
 		return err
 	}
+	if c.CollabEnabled && !c.CollabDBConfigured {
+		return errors.New("COLLAB_ENABLED=true needs its own COLLAB_DB_URL (a valid postgres URL; AUDIT_DB_URL is never used as a fallback)")
+	}
+	if c.CollabEnabled && c.CollabDBSharesAudit {
+		return errors.New("COLLAB_DB_URL names the same database as AUDIT_DB_URL; the collab_* tables need their own database")
+	}
 	gate, err := mctlmcp.ParseAgentReceiptGateMode(c.AgentReceiptGateRaw)
 	if err != nil {
 		return err
@@ -2046,7 +2514,13 @@ func (c config) validate() error {
 	if _, err := mctlmcp.ParseAgentReceiptMaxAge(c.AgentReceiptMaxAgeRaw); err != nil {
 		return err
 	}
+	if err := c.validateGlovoGoogleOnly(mode); err != nil {
+		return err
+	}
 	if _, err := parseLegacyApprover(c.LegacyApproverRaw); err != nil {
+		return err
+	}
+	if _, err := parseDevLoopBearerApprove(c.DevLoopBearerApproveRaw); err != nil {
 		return err
 	}
 	if _, err := operations.ParseSubmitCreatesExecution(c.SubmitCreatesExecutionRaw); err != nil {
@@ -2061,7 +2535,11 @@ func (c config) validate() error {
 	if err := pgshared.ValidateEnv(); err != nil {
 		return err
 	}
-	if err := c.ZitadelHook.validate(); err != nil {
+	// Everything that reads the keys the zitadel-iac Job writes (the
+	// mctl-api-oidc-zitadel and identity-hook Secrets). One function, shared
+	// with `mctl-api --check-config` (check_config.go), so the gitops guard
+	// runs exactly what boot runs.
+	if err := c.validateZitadelSecretConfig(c.FederationDisabled); err != nil {
 		return err
 	}
 	// Only enforced when the OAuth server is actually constructed — the same
@@ -2092,9 +2570,6 @@ func (c config) validate() error {
 	if err := c.validateCIMD(); err != nil {
 		return err
 	}
-	if err := c.validateOAuthUpstream(); err != nil {
-		return err
-	}
 	oauthEnabled := c.oauthEnabled()
 	if oauthEnabled && c.OAuthTokenTTL > maxOAuthTokenTTL {
 		return fmt.Errorf("OAUTH_TOKEN_TTL must not exceed %v, got %v — clients renew "+
@@ -2121,39 +2596,6 @@ func (c config) validate() error {
 		}
 	}
 
-	// MCTL_OIDC_PROVIDERS (mctl-api#374): shape-validated here, in the same
-	// style as OAUTH_PREREGISTERED_CLIENTS above, so a malformed value or an
-	// entry missing audiences/naming a reserved provider refuses this boot
-	// rather than the one after a second variable is also set. The full
-	// registry (this plus the legacy Dex shim and the built-in providers) is
-	// built for real in main(), which is where a duplicate against the
-	// local-OAuth or Dex provider would also be caught. Skipped while
-	// MCTL_FEDERATION_DISABLED is on, so the kill switch can roll back a
-	// value that would otherwise refuse boot.
-	if c.FederationDisabled {
-		return nil
-	}
-	if _, err := auth.ParseOIDCProviders(c.OIDCProvidersRaw); err != nil {
-		return err
-	}
-	// customers_org_id on two entries, or one that disagrees with the
-	// identity hook, would resolve a customer differently per path.
-	customers, err := c.customersProvider()
-	if err != nil {
-		return err
-	}
-	// The customer sign-in entry puts the GitHub IdP id into a ZITADEL
-	// scope (mctl-web#158); a malformed one refuses boot like a malformed
-	// customers_org_id does. Only where that entry could be wired: elsewhere
-	// the id feeds the identity hook alone, which takes it as it is, and
-	// customersGitHubIdPID still refuses to offer a malformed one.
-	if id := c.ZitadelHook.GitHubIdPID; id != "" && customers != nil &&
-		c.oauthUpstreamMode() != mctlapi.OAuthUpstreamGitHub && !auth.ValidZitadelID(id) {
-		return fmt.Errorf("ZITADEL_HOOK_GITHUB_IDP_ID %q is not a ZITADEL resource id", id)
-	}
-	if _, err := auth.ParseGitHubActionsOIDC(c.GitHubActionsOIDCRaw); err != nil {
-		return err
-	}
 	return nil
 }
 
@@ -2266,6 +2708,42 @@ func (c config) oauthUpstreamMode() mctlapi.OAuthUpstreamMode {
 	m, err := mctlapi.ParseOAuthUpstreamMode(c.OAuthUpstreamRaw)
 	if err != nil {
 		return mctlapi.OAuthUpstreamGitHub
+	}
+	return m
+}
+
+// validateGlovoGoogleOnly refuses an unknown GLOVO_GOOGLE_ONLY_MODE, and an
+// enforce under which nobody could sign in to Glovo: it needs the ZITADEL
+// upstream, principal mode (the only mode customers sign in under) and the
+// customers Google IdP.
+func (c config) validateGlovoGoogleOnly(tenantMode mctlapi.TenantAuthzMode) error {
+	m, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw)
+	if err != nil || m != mctlapi.GlovoGoogleOnlyEnforce {
+		return err
+	}
+	var missing []string
+	if c.oauthUpstreamMode() == mctlapi.OAuthUpstreamGitHub {
+		missing = append(missing, "OAUTH_UPSTREAM=zitadel or both")
+	}
+	if tenantMode != mctlapi.TenantAuthzPrincipal {
+		missing = append(missing, "TENANT_AUTHZ_MODE=principal")
+	}
+	if entry, err := c.oauthZitadelProvider(); err != nil || c.customersGoogleIdPID(entry) == "" {
+		missing = append(missing, "the customers Google sign-in (customers_org_id on the OAUTH_ZITADEL_PROVIDER entry of MCTL_OIDC_PROVIDERS, and ZITADEL_HOOK_GOOGLE_IDP_ID of that organization)")
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("GLOVO_GOOGLE_ONLY_MODE=enforce needs %s", strings.Join(missing, "; "))
+	}
+	return nil
+}
+
+// glovoGoogleOnlyMode is the parsed GLOVO_GOOGLE_ONLY_MODE. validate has
+// already refused any unknown value, so the fallback is never taken in main;
+// it is off, the mode that does nothing.
+func (c config) glovoGoogleOnlyMode() mctlapi.GlovoGoogleOnlyMode {
+	m, err := mctlapi.ParseGlovoGoogleOnlyMode(c.GlovoGoogleOnlyRaw)
+	if err != nil {
+		return mctlapi.GlovoGoogleOnlyOff
 	}
 	return m
 }
@@ -2404,7 +2882,8 @@ func oauthZitadelOptions(cfg config, store *principals.Store, oauth *auth.OAuthS
 		ProviderName: entry.Name, Issuer: entry.Issuer,
 		ClientID: cfg.OAuthZitadelClientID, ClientSecret: cfg.OAuthZitadelClientSecret,
 		CustomersOrgID: entry.CustomersOrgID, CustomersGitHubIdPID: cfg.customersGitHubIdPID(entry),
-		RedirectBaseURL: cfg.OAuthZitadelRedirectBaseURL,
+		CustomersGoogleIdPID: cfg.customersGoogleIdPID(entry),
+		RedirectBaseURL:      cfg.OAuthZitadelRedirectBaseURL,
 	}
 	if opts.RedirectBaseURL != "" {
 		slog.Warn("OAuth ZITADEL upstream redirects to OAUTH_ZITADEL_REDIRECT_BASE_URL, not SELF_URL; development only",
@@ -2418,7 +2897,7 @@ func oauthZitadelOptions(cfg config, store *principals.Store, oauth *auth.OAuthS
 		slog.Error("OAuth ZITADEL upstream has no principal store; ZITADEL sign-ins will answer 503")
 	}
 	slog.Info("OAuth ZITADEL upstream enabled", "provider", entry.Name, "issuer", entry.Issuer,
-		"customer_github_signin", opts.CustomersGitHubIdPID != "")
+		"customer_github_signin", opts.CustomersGitHubIdPID != "", "customer_google_signin", opts.CustomersGoogleIdPID != "")
 	return opts
 }
 
@@ -2436,6 +2915,9 @@ func buildFederationRegistry(ctx context.Context, cfg config, validator *auth.Gi
 		DexIssuerURL:     cfg.DexIssuerURL,
 		DexClientID:      cfg.DexClientID,
 		GitHubActionsRaw: cfg.GitHubActionsOIDCRaw,
+		// Google customers are accepted where the OAuth chooser offers
+		// them, and nowhere before (mctl-api#1079).
+		CustomersGoogleOrgID: cfg.customersGoogleOrgID(),
 	}, validator, resolver, oauth)
 }
 
@@ -2612,6 +3094,30 @@ func parseLegacyApprover(v string) (bool, error) {
 	return false, fmt.Errorf("MCTL_AGENTS_APPROVE_LEGACY_APPROVER=%q: want true or false", v)
 }
 
+// parseDevLoopBearerApprove reads DEVLOOP_BEARER_APPROVE_ENABLED. Empty or
+// "false" is off, "true" is on. Anything else refuses boot rather than being
+// read as either answer: guessing "on" reopens the bearer decision of a
+// DevLoop approval, which AI clients can make with the owner's token.
+func parseDevLoopBearerApprove(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	}
+	return false, fmt.Errorf("DEVLOOP_BEARER_APPROVE_ENABLED=%q: want true or false", v)
+}
+
+// devLoopBearerApproveEnabled is the parsed break-glass; an invalid value,
+// which validate refuses, reads as off.
+func (c config) devLoopBearerApproveEnabled() bool {
+	on, err := parseDevLoopBearerApprove(c.DevLoopBearerApproveRaw)
+	if err == nil && on {
+		slog.Warn("DEVLOOP_BEARER_APPROVE_ENABLED is on: bearer-token callers may decide DevLoop approvals (break-glass)")
+	}
+	return err == nil && on
+}
+
 // legacyApproverDisabled is the parsed flag, inverted for Options' zero
 // value. validate has already refused an unparsable value.
 func (c config) legacyApproverDisabled() bool {
@@ -2676,6 +3182,17 @@ func workItemsStoreSource() (dbURL string, disabled bool) {
 		dbURL = postgresURL(os.Getenv("AUDIT_DB_URL"))
 	}
 	return dbURL, killSwitchOn(os.Getenv("WORK_ITEMS_DISABLED"))
+}
+
+// deployPlanStoreSource is the URL the deploy-plan store opens:
+// DEPLOY_PLAN_DB_URL, else AUDIT_DB_URL. It deliberately ignores
+// WORK_ITEMS_DB_URL, which may name a DML-only role that cannot run the
+// store's boot-time DDL (mctl-api#1006).
+func deployPlanStoreSource() string {
+	if u := postgresURL(os.Getenv("DEPLOY_PLAN_DB_URL")); u != "" {
+		return u
+	}
+	return postgresURL(os.Getenv("AUDIT_DB_URL"))
 }
 
 // workItemsStoreConfigured is whether main will try to open the store.
@@ -2884,6 +3401,53 @@ func identityLinkOptions(cfg config, store *principals.Store, cache *principals.
 	return opts
 }
 
+// devLoopDecideOptions configures the DevLoop decide page (mctl-api#964),
+// or returns nil (page off, 503) with one log line saying what is missing.
+// Both client variables empty is the page deliberately off, and silent.
+func devLoopDecideOptions(cfg config, pr auth.PrincipalResolver, authz *auth.PrincipalAuthz) *mctlapi.DevLoopDecideOptions {
+	if cfg.DevLoopDecideClientID == "" && cfg.DevLoopDecideClientSecret == "" {
+		return nil
+	}
+	opts := &mctlapi.DevLoopDecideOptions{
+		ClientID: cfg.DevLoopDecideClientID, ClientSecret: cfg.DevLoopDecideClientSecret,
+		BaseURL: cfg.SelfURL, Principals: pr, Authz: authz,
+	}
+	var missing []string
+	if cfg.DevLoopDecideClientID == "" || cfg.DevLoopDecideClientSecret == "" {
+		missing = append(missing, "DEVLOOP_DECIDE_CLIENT_ID and DEVLOOP_DECIDE_CLIENT_SECRET (both)")
+	}
+	if cfg.SelfURL == "" {
+		missing = append(missing, "SELF_URL")
+	}
+	if pr == nil {
+		missing = append(missing, "the principal store")
+	}
+	if authz == nil {
+		// Outside principal mode a federated user has no admin bit at all,
+		// so nobody could decide: say so instead of serving a page that
+		// refuses everyone.
+		missing = append(missing, "TENANT_AUTHZ_MODE=principal")
+	}
+	if cfg.FederationDisabled {
+		missing = append(missing, "the federation registry (MCTL_FEDERATION_DISABLED is on)")
+	} else if entries, err := auth.ParseOIDCProviders(cfg.OIDCProvidersRaw); err == nil {
+		for i := range entries {
+			if entries[i].Name == cfg.ZitadelLinkProvider {
+				opts.ProviderName, opts.Issuer = entries[i].Name, entries[i].Issuer
+			}
+		}
+	}
+	if opts.Issuer == "" && !cfg.FederationDisabled {
+		missing = append(missing, "an MCTL_OIDC_PROVIDERS entry named "+cfg.ZitadelLinkProvider)
+	}
+	if len(missing) > 0 {
+		slog.Error("devloop decide page disabled", "missing", strings.Join(missing, "; "))
+		return nil
+	}
+	slog.Info("devloop decide page enabled", "provider", opts.ProviderName, "issuer", opts.Issuer)
+	return opts
+}
+
 // erpactVaultReadTimeout bounds the one startup read of the deployer token.
 const erpactVaultReadTimeout = 10 * time.Second
 
@@ -3045,6 +3609,46 @@ func configureSupportResource(o *auth.OAuthServer, lookup func(string) (string, 
 		o.SupportResource = strings.TrimSpace(v)
 	}
 	return o.ValidateSupportResource()
+}
+
+// configureDownstreamResources sets the registry of downstream MCP
+// resources from OAUTH_MCP_RESOURCES and the admin predicate admin-only
+// entries need, and refuses an invalid registry. Call it after
+// configureGlovoResource and ConfigureSigning.
+func configureDownstreamResources(o *auth.OAuthServer, raw string, admins map[string]bool) error {
+	res, err := auth.ParseDownstreamResources(raw)
+	if err != nil {
+		return err
+	}
+	o.DownstreamResources = res
+	o.IsAdminPrincipal = nil
+	if len(admins) > 0 {
+		o.IsAdminPrincipal = func(pid string) bool { return admins[pid] }
+	}
+	return o.ValidateDownstreamResources()
+}
+
+// configureGlovoResource sets the Glovo facade's RFC 8707 resource from
+// GLOVO_MCP_RESOURCE (unset or empty: disabled) and refuses an invalid one.
+// Call it after configureSupportResource.
+func configureGlovoResource(o *auth.OAuthServer, lookup func(string) (string, bool)) error {
+	o.GlovoResource = ""
+	if v, ok := lookup("GLOVO_MCP_RESOURCE"); ok {
+		o.GlovoResource = strings.TrimSpace(v)
+	}
+	return o.ValidateGlovoResource()
+}
+
+// configureGlovoLinkResource sets the Glovo account-link RFC 8707 resource
+// from GLOVO_LINK_RESOURCE (unset or empty: disabled, every other flow
+// unchanged) and refuses an invalid one. Call it after
+// configureGlovoResource and before configureDownstreamResources.
+func configureGlovoLinkResource(o *auth.OAuthServer, lookup func(string) (string, bool)) error {
+	o.GlovoLinkResource = ""
+	if v, ok := lookup("GLOVO_LINK_RESOURCE"); ok {
+		o.GlovoLinkResource = strings.TrimSpace(v)
+	}
+	return o.ValidateGlovoLinkResource()
 }
 
 // reviewConfigFromEnv reads REVIEW_REQUEST_TTL and REVIEW_POOL_MAX. Empty

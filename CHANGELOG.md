@@ -1,5 +1,985 @@
 # Changelog
 
+## [4.186.3](https://github.com/mctlhq/mctl-api/compare/4.186.2...4.186.3) (2026-12-06)
+
+
+### Bug Fixes
+
+* **alerts:** implement pgx.Rows TypeMap in the evidence test fake ([174cbae](https://github.com/mctlhq/mctl-api/commit/174cbae2b37b0833b9a0f389aa9b6bae3447fdd2))
+* **collab:** close the socket of a connection whose commit failed ([0e56f30](https://github.com/mctlhq/mctl-api/commit/0e56f30223da683caeefa023a59d4757de240bfa))
+* **collab:** close the socket of a connection whose rollback failed ([5cb1e51](https://github.com/mctlhq/mctl-api/commit/5cb1e51ead7a34cdb9a95ae93c9e48775b2ec029))
+* **dburl:** decide TLS on the settings pgx 5.11 reads ([a2afd17](https://github.com/mctlhq/mctl-api/commit/a2afd172408af709d617c9ab49f67dbb0c64d0f3))
+* **dburl:** keep URI query values intact for pgx 5.11 ([498688c](https://github.com/mctlhq/mctl-api/commit/498688c095a7a86e256a1f775c70976564e9c1ba))
+* **dburl:** refuse output pgx would read in another form ([10a3466](https://github.com/mctlhq/mctl-api/commit/10a3466df66ad3efc3eb41907b550f9e3ea677ac))
+* **deps:** bump pgx to 5.13.0 ([682b736](https://github.com/mctlhq/mctl-api/commit/682b7363917c1dba9c8d894759b58c094414df5b))
+* **deps:** bump pgx to 5.13.0 with the 5.11 adaptations ([b1e34b3](https://github.com/mctlhq/mctl-api/commit/b1e34b3a133d016be799085353c88291dcfc7d28))
+
+## [4.186.2](https://github.com/mctlhq/mctl-api/compare/4.186.1...4.186.2) (2026-12-05)
+
+
+### Miscellaneous Chores
+
+* **release:** record why 4.186.1 was never deployed ([b6ec1b1](https://github.com/mctlhq/mctl-api/commit/b6ec1b110c254f15d2fd0bf031972ceba854f496))
+
+## [4.186.1](https://github.com/mctlhq/mctl-api/compare/4.186.0...4.186.1) (2026-12-05)
+
+
+### Miscellaneous Chores
+
+* **release:** record why 4.186.0 was never deployed ([9438697](https://github.com/mctlhq/mctl-api/commit/943869719eebbc59b67462cfa980f48088a28e5d))
+
+## [4.186.0](https://github.com/mctlhq/mctl-api/compare/4.185.2...4.186.0) (2026-12-04)
+
+
+### Features
+
+* **collab:** add API seams for snapshot and inbox routes ([d98562d](https://github.com/mctlhq/mctl-api/commit/d98562df3d2e364e92702c6ed69ff4898802cbce))
+* **collab:** add M2/M3 route and tool seams, harden Connect transport ([ba46189](https://github.com/mctlhq/mctl-api/commit/ba461898f2bc78467e5521243b92556ce933be18))
+* **collab:** add published snapshot REST routes ([1119ec9](https://github.com/mctlhq/mctl-api/commit/1119ec924abe81bce63c458e62de9f0252c27132))
+* **collab:** add snapshot and request types, refusals and ids ([3730f78](https://github.com/mctlhq/mctl-api/commit/3730f78e2b6f3d666c0fedb43812a6495e7ba7f0))
+* **collab:** add snapshot digests, label rules and screening ([9a77faf](https://github.com/mctlhq/mctl-api/commit/9a77faf35d41be54b1fb10352e57b49eaf2b6fd9))
+* **collab:** add snapshot digests, label rules and screening ([9c7cc72](https://github.com/mctlhq/mctl-api/commit/9c7cc72cf7ceaf9be2010f2235ca34a015d8651f))
+* **collab:** add the fence and shared seams for Agent Connect M2/M3 ([ff2924a](https://github.com/mctlhq/mctl-api/commit/ff2924a7ab9e220fde80a2b80b36eaa14c38b0e3))
+* **collab:** add the project-row fence and per-store operation gating ([93a7d90](https://github.com/mctlhq/mctl-api/commit/93a7d904b281aaa90c16bf418d02d535339b9cc0))
+* **collab:** add the published snapshot reads ([fcb0f1b](https://github.com/mctlhq/mctl-api/commit/fcb0f1b29574619fc79a46bf59613ab28c0ab29b))
+* **collab:** add the published snapshot REST routes ([fba0c24](https://github.com/mctlhq/mctl-api/commit/fba0c24a18b9a6bc2474e9b6d03bad6a8db13650))
+* **collab:** add the published-snapshot Connect tools ([50f18db](https://github.com/mctlhq/mctl-api/commit/50f18dbb6c7f9bb119da0d7e64feb4fb0df47ec8))
+* **collab:** add the published-snapshot Connect tools ([2b82733](https://github.com/mctlhq/mctl-api/commit/2b82733d237876a46afcdc12f13f78894bab8b16))
+* **collab:** add the question inbox Connect tools ([bedb963](https://github.com/mctlhq/mctl-api/commit/bedb96382d8db4d07d2bb0205fdbffdf1bdcd107))
+* **collab:** add the question inbox Connect tools ([d176706](https://github.com/mctlhq/mctl-api/commit/d176706047e957777c8bdbbed39a564958fbf8c6))
+* **collab:** add the question inbox REST routes ([53ef071](https://github.com/mctlhq/mctl-api/commit/53ef0714a45983579107bcc63ab5da5594598246))
+* **collab:** add the question inbox REST routes ([3bd4c06](https://github.com/mctlhq/mctl-api/commit/3bd4c0695b15cd67d8099afac694f52330859c51))
+* **collab:** add the question inbox store ([71e3302](https://github.com/mctlhq/mctl-api/commit/71e3302806bd9c693ad3a212a08d19c56b425d56))
+* **collab:** add the question inbox store ([4235f84](https://github.com/mctlhq/mctl-api/commit/4235f84c73a56e8c38350f50570190dad5496adb))
+* **collab:** add the reply approval decide pages ([d752737](https://github.com/mctlhq/mctl-api/commit/d752737d91d87366b2a6511a98caebfcc09a8ed3))
+* **collab:** add the reply approval decide pages ([ec1421e](https://github.com/mctlhq/mctl-api/commit/ec1421e315a807a9996a92b6653974bdf8d0e399))
+* **collab:** add the reply approval store ([8c2f779](https://github.com/mctlhq/mctl-api/commit/8c2f779bc4b3d39666ec2aba5e8fba5f08d692e7))
+* **collab:** add the reply approval store ([d10e9b7](https://github.com/mctlhq/mctl-api/commit/d10e9b7df2311f52e3ae1548968480b8e4fcffb3))
+* **collab:** add the snapshot gate on the published snapshot tables ([3138dde](https://github.com/mctlhq/mctl-api/commit/3138ddebff69ac9f4070f1a6bad26b6d4a78b513))
+* **collab:** add the snapshot publication decide page ([fee41e4](https://github.com/mctlhq/mctl-api/commit/fee41e47d55af21988397fc3455564928c0b0b03))
+* **collab:** add the snapshot publication decide page ([cf2159e](https://github.com/mctlhq/mctl-api/commit/cf2159e16a6a62fc940897cca45a09cd571b05cc))
+* **collab:** add the snapshot stage, publish and purge store ([fc77997](https://github.com/mctlhq/mctl-api/commit/fc77997c5939f13ba441ee54313e5dc6621df593))
+* **collab:** add the snapshot stage, publish and purge store ([0db24a2](https://github.com/mctlhq/mctl-api/commit/0db24a2907b4c8076bf759b91c6c0527c068f2f0))
+* **collab:** make the decide pages a set of page kinds ([e27cd8f](https://github.com/mctlhq/mctl-api/commit/e27cd8f25b30c1f4354b55ff3f529c9009c4ff7f))
+* **collab:** make the M1 decide pages a set of page kinds ([4519ddd](https://github.com/mctlhq/mctl-api/commit/4519ddd22727a4fd11630dfc5006b0d7762b23e9))
+* **collab:** mark blank code points and block headings ([ebaa49a](https://github.com/mctlhq/mctl-api/commit/ebaa49a7084ba5516adce25f5e58d6bad57f93d6))
+* **collab:** read published snapshots under a fence ([0dd1165](https://github.com/mctlhq/mctl-api/commit/0dd1165ac75099d60dc9db408b08b98ab541dd47))
+* **collab:** wire published snapshots behind COLLAB_SNAPSHOTS_ENABLED ([e1dc1d8](https://github.com/mctlhq/mctl-api/commit/e1dc1d834fbbab3b8d8d652777b98bf7fab4f08c))
+* **collab:** wire published snapshots behind COLLAB_SNAPSHOTS_ENABLED ([9668708](https://github.com/mctlhq/mctl-api/commit/9668708e5f07a23b320ee2f8c662caa0251e02c3))
+* **collab:** wire the question inbox behind COLLAB_INBOX_ENABLED ([b7e68c6](https://github.com/mctlhq/mctl-api/commit/b7e68c6fd8c8becf0c8fb158d6fa303d3f94d5c8))
+* **collab:** wire the question inbox through the Connect seam ([a2c1b4e](https://github.com/mctlhq/mctl-api/commit/a2c1b4e7ef58a804f063e5bcfab827301713ca3f))
+* **helm:** ship COLLAB_INBOX_ENABLED off ([f80eecf](https://github.com/mctlhq/mctl-api/commit/f80eecf10a2119332ec3961d19c0e878c746a2c1))
+
+
+### Bug Fixes
+
+* **api:** contain a panic of the cluster read of agent runs ([8fe2024](https://github.com/mctlhq/mctl-api/commit/8fe20249d47eb1766122cc36ba057b21cd547b47))
+* **api:** read both agent-run histories at once, each bounded ([f02ce68](https://github.com/mctlhq/mctl-api/commit/f02ce68875ffafa601168db270e10eeb1e4e6397))
+* **api:** reject a reply draft when its snapshot cannot be read ([dd51493](https://github.com/mctlhq/mctl-api/commit/dd51493062f99be3b2b9721a0a6daa9d1ca4c289))
+* **api:** reject the shown draft when the page changed around it ([d1c71c8](https://github.com/mctlhq/mctl-api/commit/d1c71c8817941a0fd5d7109eaae352fd0be26709))
+* **api:** show collaboration audit rows to participants only ([48c446f](https://github.com/mctlhq/mctl-api/commit/48c446f0c46536a5eddcee7046df9a0eb0c1dfef))
+* **audit:** bound the list audit write and the feed query ([4923dce](https://github.com/mctlhq/mctl-api/commit/4923dce3797f003c4b36241301829ace0f1467b2))
+* **audit:** keep hidden collab rows out of feeds, name owners on list ([8e26da6](https://github.com/mctlhq/mctl-api/commit/8e26da67a144e8a7f97d3855787715082f070883))
+* **audit:** take no table lock at start on a complete audit table ([863b448](https://github.com/mctlhq/mctl-api/commit/863b448c22be70defb9ff9e74b493453011fef99))
+* **collab:** ask the store for an operation without reading the database ([f277c34](https://github.com/mctlhq/mctl-api/commit/f277c34f6f113155368bec32d07ac52730533c46))
+* **collab:** bound Connect /mcp body cost and answer time ([d9518b4](https://github.com/mctlhq/mctl-api/commit/d9518b4b611e1aec76da2aaaf2d8bcb172226e90))
+* **collab:** bound snapshot body values and field name spelling ([0008753](https://github.com/mctlhq/mctl-api/commit/00087530f649b345ff08ad139dea96e699af6173))
+* **collab:** bound snapshot reads and answer strangers before waiting ([f866abc](https://github.com/mctlhq/mctl-api/commit/f866abcc9896d914f6c8e94865bfff46b9125ca1))
+* **collab:** bound transaction rollbacks and pin the fence rules ([35f6843](https://github.com/mctlhq/mctl-api/commit/35f6843d4878dafe876dbbba0fc44a02e257b9a0))
+* **collab:** cap how long damaged rows keep content ([d0faa54](https://github.com/mctlhq/mctl-api/commit/d0faa54385e2fa3a129670283b9f6d803fc6f7e5))
+* **collab:** check raw Connect /mcp bytes before any decoder ([15b1bec](https://github.com/mctlhq/mctl-api/commit/15b1bec1297d2209818619d55522dc4469c2bd1d))
+* **collab:** check snapshot versions and drop dead list candidates ([3dd66ec](https://github.com/mctlhq/mctl-api/commit/3dd66ec2fd50d142a7728f35f1756cd94421d9c4))
+* **collab:** close digest, screening and key gaps found in review ([75238b2](https://github.com/mctlhq/mctl-api/commit/75238b2fb8c1452ad1d20f89093b35ebd2386848))
+* **collab:** close review gaps of the publication decide page ([87cc3f0](https://github.com/mctlhq/mctl-api/commit/87cc3f07e127fccd0e0d5861f0dda053332f676a))
+* **collab:** close the findings of the inbox store review ([d5a991b](https://github.com/mctlhq/mctl-api/commit/d5a991ba5a4dea7f0dee55922100e580b01d831e))
+* **collab:** close the second review of the publication page ([00803e3](https://github.com/mctlhq/mctl-api/commit/00803e360dd4a7f315b2604ab5e0ba0bb645a2d8))
+* **collab:** decide a new ask again after the admission lock ([dc37960](https://github.com/mctlhq/mctl-api/commit/dc37960688b2f28908716de154551d358605b9a0))
+* **collab:** decide a page kind only if it is still offered ([2b9098f](https://github.com/mctlhq/mctl-api/commit/2b9098fc6461baa6b1a36cd70ab60a0cc834c9ad))
+* **collab:** decide a stored loss before a read that can fail ([bed2555](https://github.com/mctlhq/mctl-api/commit/bed2555f82f5711c4fd92dcacdcd364b727bba24))
+* **collab:** decide again when marking listed requests ([4d39a60](https://github.com/mctlhq/mctl-api/commit/4d39a60aa7453497de0e4541056c1ed644c2994b))
+* **collab:** do not retry a fence whose transaction may still be open ([53490ee](https://github.com/mctlhq/mctl-api/commit/53490eeff82d6dbd4289fda1739215a1c64e678d))
+* **collab:** drop reads that ended and give each call one budget ([5f8437e](https://github.com/mctlhq/mctl-api/commit/5f8437ef81836d6ee0daddcb34443ebb7f863a66))
+* **collab:** end snapshots set based and verify stage replays ([8ecb140](https://github.com/mctlhq/mctl-api/commit/8ecb140498a927dde70ba160fac8825a4d92d8bc))
+* **collab:** give the inbox schema step its own lock ([f5d4b87](https://github.com/mctlhq/mctl-api/commit/f5d4b87b9317d579d1e777469fadd1efcca5db2d))
+* **collab:** harden the reply page like the publication page ([346e478](https://github.com/mctlhq/mctl-api/commit/346e47895a6f8916615635085c17676d4f99b26e))
+* **collab:** keep asks out while a running request is extended ([eba5c67](https://github.com/mctlhq/mctl-api/commit/eba5c670ec5068a5e7476e16c654e64a63d58202))
+* **collab:** keep Connect up when the inbox schema step fails ([05fa8fc](https://github.com/mctlhq/mctl-api/commit/05fa8fcf633ee703d20ace31ba312a43f4d3a168))
+* **collab:** keep decoder text out of stored audience errors ([e349928](https://github.com/mctlhq/mctl-api/commit/e349928d41b332027808a1bd21753e1885b6201c))
+* **collab:** keep file reads and extra slots out of the fence ([063fb57](https://github.com/mctlhq/mctl-api/commit/063fb576b3479457ef990db5bd191284cde157cd))
+* **collab:** keep released snapshot ids readable in the audit log ([c3d4101](https://github.com/mctlhq/mctl-api/commit/c3d41018e632885b0b5596d766f5ea081e4fd780))
+* **collab:** keep snapshot reads out from under the admission lock ([92e4dde](https://github.com/mctlhq/mctl-api/commit/92e4ddef5d055d05acf75d67be5fe0cde96a066f))
+* **collab:** keep the deferred rollback free of an ignored error ([081afe1](https://github.com/mctlhq/mctl-api/commit/081afe1672edf6c022d9b8d4075bf4067af2f1de))
+* **collab:** keep the purges sound on bad clocks and stored times ([d5165c7](https://github.com/mctlhq/mctl-api/commit/d5165c7e2d8d7dca1dde977445e7940e0c27fc96))
+* **collab:** keep the reply outcome out of events ([a2da421](https://github.com/mctlhq/mctl-api/commit/a2da42127a5a00f4d030e788ab4421e6db667c9a))
+* **collab:** keep unshare and purge within the store call budget ([00a3a3a](https://github.com/mctlhq/mctl-api/commit/00a3a3a64da692d142ffd5ecd2758ca75487fe16))
+* **collab:** load a missing owner role before the snapshot is read ([27113cc](https://github.com/mctlhq/mctl-api/commit/27113cc3e9c42c5ff9c29cdd7ddf8750eb01c8cc))
+* **collab:** load the owner role only when a fence finds none ([128bd79](https://github.com/mctlhq/mctl-api/commit/128bd793a81b863ea0650f8f2f5a16033ca69e09))
+* **collab:** mark title controls and say a busy sign-in is spent ([8a60719](https://github.com/mctlhq/mctl-api/commit/8a60719e5079801798544cc66bc90fc26b32b881))
+* **collab:** name a refused operation on the grant decide page ([e0e5a6f](https://github.com/mctlhq/mctl-api/commit/e0e5a6f2762f4d27cdb37eebd35ba4960dd288df))
+* **collab:** name the owner in snapshot search and read audit rows ([d9a32e4](https://github.com/mctlhq/mctl-api/commit/d9a32e484de094acb0028bd92aa966c204cd64f2))
+* **collab:** name the pinned snapshot in the reply mismatch log ([e799db5](https://github.com/mctlhq/mctl-api/commit/e799db57d9a35a5c0efe8a0d453922b147a5cf1d))
+* **collab:** purge archived requests while asking is off ([255a500](https://github.com/mctlhq/mctl-api/commit/255a500a024c5dff9cb7f0758733422648155878))
+* **collab:** read rows that contradict their record as failed reads ([6dfc2f6](https://github.com/mctlhq/mctl-api/commit/6dfc2f6218df6d14eaa119c0481f1c3d5217ca2a))
+* **collab:** recheck request releases and verify stored content ([12beac1](https://github.com/mctlhq/mctl-api/commit/12beac1376bcc35a877cd114b84cbaba710faf3c))
+* **collab:** refuse a chain of three asks in every order ([9397bd2](https://github.com/mctlhq/mctl-api/commit/9397bd2ccbac2906fb857a7088d93df29dbef856))
+* **collab:** refuse a preview citing lines its source lacks ([4da8e33](https://github.com/mctlhq/mctl-api/commit/4da8e33bcfd34b8ecfa096c6e533c8957bb5f3c7))
+* **collab:** refuse misspelled fields and complete the inbox contract ([52e0a64](https://github.com/mctlhq/mctl-api/commit/52e0a64bfe348a5509d32039825d453e679a5e85))
+* **collab:** refuse partial reply previews and unexpected answers ([85c6158](https://github.com/mctlhq/mctl-api/commit/85c6158510e6a61dac216b8076efc3767d44958c))
+* **collab:** release nothing to the owner after a deadline ([dcf6ccc](https://github.com/mctlhq/mctl-api/commit/dcf6ccc2b5fe5f69bd4ac7f681aab4cb373e0656))
+* **collab:** report a purge count that may be short ([dd67986](https://github.com/mctlhq/mctl-api/commit/dd679861c7dab4574394dbb730124f2a825509a1))
+* **collab:** retry a fence only for a role that was not loaded ([bc304c1](https://github.com/mctlhq/mctl-api/commit/bc304c10c4f6fd8245798e6356b32eff6d421190))
+* **collab:** retry the inbox schema step within the start budget ([983bd0a](https://github.com/mctlhq/mctl-api/commit/983bd0a2e055cddc5fbcee48c027a64e003155a3))
+* **collab:** return optional record times in UTC ([7195ca7](https://github.com/mctlhq/mctl-api/commit/7195ca7de1c59af840ae253669bedd7a66004d5d))
+* **collab:** say how a staged reply is recovered and read ([ae75303](https://github.com/mctlhq/mctl-api/commit/ae75303c43f47279c6024d1eb1d7788b67cf35d8))
+* **collab:** say on the grant page when snapshots are off ([eb49444](https://github.com/mctlhq/mctl-api/commit/eb494443a0d1006cf593ff39de9795493f12a764))
+* **collab:** tell clients operations and limits in tool schemas ([2cf3668](https://github.com/mctlhq/mctl-api/commit/2cf36688fa6e1b0777ea5290a6bca5fc9dee4fd7))
+* **collab:** tell clients the accepted tool values and return UTC times ([90691e9](https://github.com/mctlhq/mctl-api/commit/90691e90479e1095abfc3c35237ec2f13e2c8bea))
+* **collab:** verify the manifest before turning a reader away ([b96e1d2](https://github.com/mctlhq/mctl-api/commit/b96e1d200ab378a9c3dae23b5173224f7860d080))
+* **collab:** void pinned requests in the manual snapshot delete ([5b92241](https://github.com/mctlhq/mctl-api/commit/5b922413c4d9e0b595786b282839cbe2fbd64492))
+* **collab:** word a digest mismatch at decision time honestly ([56b71a3](https://github.com/mctlhq/mctl-api/commit/56b71a32e8456db9e2ff171d5673b345e7cb3398))
+* **collab:** word the snapshot stage and search notes truthfully ([b784c68](https://github.com/mctlhq/mctl-api/commit/b784c684def489f8aefc168dd4a2adf579e669a1))
+* **mcp:** bound Connect loopback calls and add feature seams ([c7e2aae](https://github.com/mctlhq/mctl-api/commit/c7e2aae71457aec951b630e2691ca019ade11e46))
+* **mcp:** refuse a decide_url from any tool without a page ([4911a9c](https://github.com/mctlhq/mctl-api/commit/4911a9c80a198db2942bee4a1b1792b7209e1b76))
+* **mcp:** show an unread run history instead of zero run counts ([7df87fa](https://github.com/mctlhq/mctl-api/commit/7df87fa72c518ae7e559e8794d300dc8cae0528f))
+
+## [4.185.2](https://github.com/mctlhq/mctl-api/compare/4.185.1...4.185.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **collab:** mount the decide pages when COLLAB_UI_ENABLED is true ([4bb0d56](https://github.com/mctlhq/mctl-api/commit/4bb0d569684cc78ff472a11dd29149ae46d9581b))
+* **collab:** mount the decide pages when COLLAB_UI_ENABLED is true ([7a0a895](https://github.com/mctlhq/mctl-api/commit/7a0a89583a15c92ae5efb2d3f7b228b7142dd1a3))
+
+## [4.185.1](https://github.com/mctlhq/mctl-api/compare/4.185.0...4.185.1) (2026-12-03)
+
+
+### Bug Fixes
+
+* **collab:** an empty audit URL is never the same database ([90bc3d7](https://github.com/mctlhq/mctl-api/commit/90bc3d7d6efa314b325591b283d37f3ab3e7c1d0))
+* **collab:** COLLAB_DB_URL must never fall back to AUDIT_DB_URL ([e9224c0](https://github.com/mctlhq/mctl-api/commit/e9224c073e6c3c26cff889dccf69d9349115f4c5))
+* **collab:** compare the collab and audit databases as the driver reads them ([7900119](https://github.com/mctlhq/mctl-api/commit/7900119e803f36b05d51c5d25ee1593b66888a5a))
+* **collab:** never fall back from COLLAB_DB_URL to AUDIT_DB_URL ([64ce2db](https://github.com/mctlhq/mctl-api/commit/64ce2db3379eee66bbc6a57f6df8d6d9b5f32df0))
+
+## [4.185.0](https://github.com/mctlhq/mctl-api/compare/4.184.2...4.185.0) (2026-12-03)
+
+
+### Features
+
+* **agents:** issue-1235-feat-agent-connect-m1a-collaboration-sto ([3300c8f](https://github.com/mctlhq/mctl-api/commit/3300c8f1503198c1310641566dd5e04721448779))
+* **agents:** issue-1235-feat-agent-connect-m1a-collaboration-sto ([981def4](https://github.com/mctlhq/mctl-api/commit/981def453e78baf03796b0b849536208789e0dd1))
+* **agents:** issue-1236-feat-agent-connect-m1b-connect-endpoint ([ec91c2f](https://github.com/mctlhq/mctl-api/commit/ec91c2f529e7a5c073a65d5d498cb5028dc09ce7))
+* **agents:** issue-1236-feat-agent-connect-m1b-connect-endpoint ([bbbe227](https://github.com/mctlhq/mctl-api/commit/bbbe227dd4ac87a88cc49c8ecbc6a145e85a0167))
+* **agents:** issue-1237-feat-agent-connect-m1c-collaboration-res ([b639ab5](https://github.com/mctlhq/mctl-api/commit/b639ab567f0fcf72708bfe172baa6c5ee8e32a74))
+* **agents:** issue-1237-feat-agent-connect-m1c-collaboration-res ([f2ae0f9](https://github.com/mctlhq/mctl-api/commit/f2ae0f977663c9c749a1354a54fffc827c1bbc97))
+* **agents:** issue-1238-feat-agent-connect-m1d-trusted-decide-pa ([fdc30b1](https://github.com/mctlhq/mctl-api/commit/fdc30b194efa1787fd746fe6a3e719600adace80))
+* **agents:** issue-1238-feat-agent-connect-m1d-trusted-decide-pa ([72c2d0e](https://github.com/mctlhq/mctl-api/commit/72c2d0e82efabf1f6feb0ef5914ad32eef4b2aef))
+* **agents:** issue-1239-feat-agent-connect-m1e1-eleven-mcp-tools ([f9c9420](https://github.com/mctlhq/mctl-api/commit/f9c94200b19bcd7d6a5984a04940eb87601aaa67))
+* **agents:** issue-1239-feat-agent-connect-m1e1-eleven-mcp-tools ([d4cee99](https://github.com/mctlhq/mctl-api/commit/d4cee99748895f41d0d624ebea2cd04bafa471f6))
+* **agents:** issue-1245-feat-agent-connect-m1e2-wiring-readiness ([ba37313](https://github.com/mctlhq/mctl-api/commit/ba37313da925e22d4bd495ab6224c95959d20b5c))
+* **agents:** issue-1245-feat-agent-connect-m1e2-wiring-readiness ([ff91c25](https://github.com/mctlhq/mctl-api/commit/ff91c250c929d98bb37d966b4e144656eda5bf85))
+
+
+### Bug Fixes
+
+* **collab:** avoid int to int32 conversion in test (gosec G115) ([aea3221](https://github.com/mctlhq/mctl-api/commit/aea3221c7632028bf9c3e8688b32b54700c833dd))
+* **collab:** classify cross-project idempotency races, hide archive state from wrong signers ([aa2dbea](https://github.com/mctlhq/mctl-api/commit/aa2dbea2590372333b61982daf258c7f41110f16))
+* **collab:** correct two PG test expectations and close stale-invitation reinstatement ([4af6163](https://github.com/mctlhq/mctl-api/commit/4af616390c05337202e3a2588596dd771f9fb077))
+* **collab:** idempotency race classification and archive-state disclosure ([e97d9c6](https://github.com/mctlhq/mctl-api/commit/e97d9c6b958198afcd61ca173499c5b6062c1298))
+* **collab:** satisfy lint (unlambda, ineffassign, De Morgan) ([8f71733](https://github.com/mctlhq/mctl-api/commit/8f717338460c87bd432f39dd0ad0f311553c4ee8))
+* **connect:** do not count loopback in the Connect per-IP limit, cover foreign tokens, satisfy gosec ([79d0f15](https://github.com/mctlhq/mctl-api/commit/79d0f15c961297b886717757ef947d97905078ec))
+* **make:** run the collaboration store tests in test-collab-e2e ([0ac56a8](https://github.com/mctlhq/mctl-api/commit/0ac56a8a24867c25acb091b179efd20830abcfb8))
+* **mcp:** pin decide_url to one record page and repeat the must-open note ([264088f](https://github.com/mctlhq/mctl-api/commit/264088f6c41949012a1f13082180991be9983391))
+
+## [4.184.2](https://github.com/mctlhq/mctl-api/compare/4.184.1...4.184.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **glovo:** confirm before withdrawing an access request ([dd5cf7c](https://github.com/mctlhq/mctl-api/commit/dd5cf7caa0e88c63743ed9b6526382d82dd54024))
+* **glovo:** confirm before withdrawing an access request ([a4fe513](https://github.com/mctlhq/mctl-api/commit/a4fe51335bba2fbf02e21e3cb19927630a45e7f0))
+
+## [4.184.1](https://github.com/mctlhq/mctl-api/compare/4.184.0...4.184.1) (2026-11-29)
+
+
+### Miscellaneous Chores
+
+* **oauth:** note the boot requirement of enforce mode ([d63edeb](https://github.com/mctlhq/mctl-api/commit/d63edeb1c5f9e843f39ef3d627dd6b42d9a54f66))
+
+## [4.184.0](https://github.com/mctlhq/mctl-api/compare/4.183.1...4.184.0) (2026-11-29)
+
+
+### Features
+
+* **oauth:** enforce Google-only sign-in on the Glovo resources ([1a96348](https://github.com/mctlhq/mctl-api/commit/1a96348cb0f52429ba7e2111485a9ebdca7069a9))
+* **oauth:** enforce Google-only sign-in on the Glovo resources ([a550584](https://github.com/mctlhq/mctl-api/commit/a55058435f61d55dd67ea4dfe65c05effbd7f945))
+
+## [4.183.1](https://github.com/mctlhq/mctl-api/compare/4.183.0...4.183.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **glovo:** make linking the next step and confirm a consent withdrawal ([1a9e4e8](https://github.com/mctlhq/mctl-api/commit/1a9e4e8cbc6ec5d7e822ae4a27276a308ffb620d))
+* **glovo:** point an invited person to the next onboarding step ([8e72216](https://github.com/mctlhq/mctl-api/commit/8e72216e69ef995d475b4998a1f53b473a56cd95))
+* **glovo:** say sign in again when the flow runs out before the question ([2d67008](https://github.com/mctlhq/mctl-api/commit/2d67008038641ceb967f5a41017e0b28ac1b3128))
+* **oauth:** tell an unapproved Glovo sign-in where to request access ([4d3b8bb](https://github.com/mctlhq/mctl-api/commit/4d3b8bba96ea8450e9d9b35f1ce194cce48eb8dd))
+
+## [4.183.0](https://github.com/mctlhq/mctl-api/compare/4.182.1...4.183.0) (2026-11-29)
+
+
+### Features
+
+* **glovo:** require consent c2-link-v3 and ask to renew an older one ([2491e0c](https://github.com/mctlhq/mctl-api/commit/2491e0c47aaed953cfcce52cc2f9726db0e2f756))
+* **glovo:** require consent c2-link-v3 and ask to renew an older one ([831f7a5](https://github.com/mctlhq/mctl-api/commit/831f7a53477fae4225397ea5a91491193478a027))
+
+## [4.182.1](https://github.com/mctlhq/mctl-api/compare/4.182.0...4.182.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* accept .github proposal subjects in the review gate ([6356c0c](https://github.com/mctlhq/mctl-api/commit/6356c0c4840025dc9991adc4940dade73db1fd5d))
+* accept .github proposal subjects in the review gate ([0525a06](https://github.com/mctlhq/mctl-api/commit/0525a06456d0bf9f35d6e2185778e5e4b7e73172))
+
+## [4.182.0](https://github.com/mctlhq/mctl-api/compare/4.181.0...4.182.0) (2026-11-28)
+
+
+### Features
+
+* **agents:** issue-1195-security-dependency-maintenance-and-exac ([559a651](https://github.com/mctlhq/mctl-api/commit/559a65145c967b304afbd3678026b58ae0c3334e))
+
+
+### Bug Fixes
+
+* **glovo:** label a Google customer by the principal id tail ([63e8799](https://github.com/mctlhq/mctl-api/commit/63e879954fb77c7f68f3c97df85a2c0cdf69dca2))
+* **glovo:** label a Google customer by the principal id tail ([3ef40a8](https://github.com/mctlhq/mctl-api/commit/3ef40a8393dd909f675821c9660f9cb316c3b9de))
+
+## [4.181.0](https://github.com/mctlhq/mctl-api/compare/4.180.0...4.181.0) (2026-11-27)
+
+
+### Features
+
+* **agents:** issue-1203-security-glovo-rate-limit-post-glovo-acc ([9631079](https://github.com/mctlhq/mctl-api/commit/9631079a33c496de680c86ab866db516ff1d6bfd))
+* **agents:** issue-1203-security-glovo-rate-limit-post-glovo-acc ([961a84e](https://github.com/mctlhq/mctl-api/commit/961a84ef08fae7f3096dcc13bb58f67ca2370b1f))
+* **agents:** issue-1204-ci-lint-gosec-on-internal-api-takes-10-m ([d0a159d](https://github.com/mctlhq/mctl-api/commit/d0a159d02cb80c21f5b60b82ea78726f1a112131))
+
+
+### Bug Fixes
+
+* **ci:** install the linter without running it in the gosec job ([a2a8f09](https://github.com/mctlhq/mctl-api/commit/a2a8f095aa5fe8b3d18ff0449b5d3c2d66baf33c))
+* **ci:** keep the gosec job inside the runner memory ([7049852](https://github.com/mctlhq/mctl-api/commit/704985204914585711197288eb5eebfefc267978))
+* **ci:** never report an unfinished gosec timing run as clean ([5b6fa9d](https://github.com/mctlhq/mctl-api/commit/5b6fa9dc2312c5da1cb66e18b51e76f0f4255319))
+
+## [4.180.0](https://github.com/mctlhq/mctl-api/compare/4.179.0...4.180.0) (2026-11-27)
+
+
+### Features
+
+* **api:** add the self-service Glovo access page ([fa05577](https://github.com/mctlhq/mctl-api/commit/fa05577f87ebcda7ac130035d963df3faf419271))
+
+
+### Bug Fixes
+
+* **api:** satisfy lint and log the callback discovery failure ([f5ffcc0](https://github.com/mctlhq/mctl-api/commit/f5ffcc018707093793eb52784c3b0992d71841e9))
+
+## [4.179.0](https://github.com/mctlhq/mctl-api/compare/4.178.2...4.179.0) (2026-11-27)
+
+
+### Features
+
+* **mcp:** expose window removal on the shared portal ([7789cca](https://github.com/mctlhq/mctl-api/commit/7789cca5a663462d77792d97901c2eb80c6da739))
+* **mcp:** expose window removal on the shared portal ([c50e7a7](https://github.com/mctlhq/mctl-api/commit/c50e7a73f0656dc339dc6d1539257b25d6e34e26))
+
+
+### Bug Fixes
+
+* **release-window:** match removal pre-check on the project window ([0352f3a](https://github.com/mctlhq/mctl-api/commit/0352f3af9e67c10bbc75f0ba12b368dd9434d848))
+* **release-window:** match removal pre-check on the project window ([7a636ae](https://github.com/mctlhq/mctl-api/commit/7a636ae569554001100b6a1f3f9cb7a791317c01))
+* **release-window:** satisfy lint and clarify the removal refusal ([94e264e](https://github.com/mctlhq/mctl-api/commit/94e264e96471ca6e54306bb1ed56fa786479d066))
+
+## [4.178.2](https://github.com/mctlhq/mctl-api/compare/4.178.1...4.178.2) (2026-11-25)
+
+
+### Bug Fixes
+
+* **api:** ignore rate-limit window end in OAuth shadow comparisons ([e345a13](https://github.com/mctlhq/mctl-api/commit/e345a13653815a40dc6b5411f2a691820334033b))
+* **ci:** probe postgres TCP readiness over 127.0.0.1:5432 ([4d4c08c](https://github.com/mctlhq/mctl-api/commit/4d4c08c48624ed0d7a2c8bf5a65734d299bd1bc2))
+* **mcp:** count closed incidents by resolver and resolution day ([6580206](https://github.com/mctlhq/mctl-api/commit/65802061be46f72ab787dd0fd759479eacfa5fc8))
+* **mcp:** count closed incidents by resolver and resolution day ([754b897](https://github.com/mctlhq/mctl-api/commit/754b8972aa47715ec9caf4de19681bdcb75ff8af))
+
+## [4.178.1](https://github.com/mctlhq/mctl-api/compare/4.178.0...4.178.1) (2026-11-25)
+
+
+### Bug Fixes
+
+* **mcp:** finish the stats app handshake ([a5d018a](https://github.com/mctlhq/mctl-api/commit/a5d018a97c633970e8bb2f8133188ed99270894a))
+* **mcp:** finish the stats app handshake ([77dd77e](https://github.com/mctlhq/mctl-api/commit/77dd77e9792a2bcaed759f11dc6d8c29fd059472))
+
+## [4.178.0](https://github.com/mctlhq/mctl-api/compare/4.177.0...4.178.0) (2026-11-25)
+
+
+### Features
+
+* **mcp:** add a read-only statistics MCP App ([2d1c809](https://github.com/mctlhq/mctl-api/commit/2d1c809d1fc951e04c88b227af90d0818012af0e))
+* **mcp:** add a read-only statistics MCP App ([db5757f](https://github.com/mctlhq/mctl-api/commit/db5757fdff3738e99e278d0bb886c0433bec5622))
+
+
+### Bug Fixes
+
+* **mcp:** compile the stats dashboard against current main ([8308e83](https://github.com/mctlhq/mctl-api/commit/8308e831a11fcf39857ed484c811fb40e5c48a54))
+* **mcp:** keep stats gaps valid and scope multi-team reads ([39a0453](https://github.com/mctlhq/mctl-api/commit/39a0453572a5aa22a5c476653fdb59a9b71de9b8))
+* **mcp:** parse decimal memory quantities as floats ([e8f7898](https://github.com/mctlhq/mctl-api/commit/e8f7898e055b1b8f53631214a8c2122a7808a6ef))
+
+## [4.177.0](https://github.com/mctlhq/mctl-api/compare/4.176.0...4.177.0) (2026-11-24)
+
+
+### Features
+
+* **glovo:** owner card, decide-link token and access emails ([6b59918](https://github.com/mctlhq/mctl-api/commit/6b59918574a42e1c660f5ce87136b90599354013))
+* **glovo:** owner card, decide-link token and access emails ([25b5788](https://github.com/mctlhq/mctl-api/commit/25b5788b9f388db7571f61c7a54b79c253d02a7a))
+* **glovo:** separate email switch, token-only decide link ([5fb5ef3](https://github.com/mctlhq/mctl-api/commit/5fb5ef3a7b1cf8b31b7325712474845717cba77f))
+* mctl_propose_window_removal (lift one deny sync window) ([030141a](https://github.com/mctlhq/mctl-api/commit/030141a42d9b127365c0c3060018a92a27f2e393))
+* **oauth:** shadow-mode Google-only guard on the Glovo resources ([6793839](https://github.com/mctlhq/mctl-api/commit/6793839460ce13fb1938e47fda65e730d93a7d19))
+* **oauth:** shadow-mode Google-only guard on the Glovo resources ([81a7a28](https://github.com/mctlhq/mctl-api/commit/81a7a2818bce3e0d20bd037b68a91082d22412a8))
+
+
+### Bug Fixes
+
+* **argocd:** mctl_get_sync_windows reads configured windows, not those in effect ([1fd4ed5](https://github.com/mctlhq/mctl-api/commit/1fd4ed5e9308c482bd946399df89a57804eb1807))
+* **argocd:** read the configured sync windows, not the ones in effect ([95cb4d2](https://github.com/mctlhq/mctl-api/commit/95cb4d28df933bb1206303393b1ae8cf47da5120))
+* **glovo:** keep the expired count when the token prune fails ([e307d47](https://github.com/mctlhq/mctl-api/commit/e307d477a7497fabf3c8ce459583e03e33c38cdb))
+* **glovo:** keep the expired count when the token prune fails ([4ff3467](https://github.com/mctlhq/mctl-api/commit/4ff3467abcf493442963dd1afeb9f43f1e0af9ec))
+
+## [4.176.0](https://github.com/mctlhq/mctl-api/compare/4.175.0...4.176.0) (2026-11-23)
+
+
+### Features
+
+* **glovo:** MFA decision page and admin list for access requests ([2bc9bd3](https://github.com/mctlhq/mctl-api/commit/2bc9bd3c8e72e0817ca2b05ad2fc786bdfac0035))
+* **glovo:** MFA decision page and admin list for access requests ([d009085](https://github.com/mctlhq/mctl-api/commit/d0090851022b0f905bf64d41c456aafa7513a502))
+* **glovo:** require approved access for the glovo:c2 grant when the flag is on ([22ab256](https://github.com/mctlhq/mctl-api/commit/22ab256db159c7b76d7d7722ebe0ef5f1b9c6852))
+* **glovo:** require approved access for the glovo:c2 grant when the flag is on ([6e99077](https://github.com/mctlhq/mctl-api/commit/6e99077d40d9499a20647407d389aa95c55eddfc))
+
+
+### Bug Fixes
+
+* **deps:** bump opentelemetry to 1.47.0 (GO-2026-6974) ([467204f](https://github.com/mctlhq/mctl-api/commit/467204f7ae1bdc5c04e6f1ffe1ba7829ca1ed3f2))
+* **deps:** bump opentelemetry to 1.47.0 (GO-2026-6974) ([2e4a39c](https://github.com/mctlhq/mctl-api/commit/2e4a39c0dd8992824286b6cc5539efdc51f74987))
+* **glovo:** refuse a self-rejection on the access page, fix lint ([92c838e](https://github.com/mctlhq/mctl-api/commit/92c838e468c3905e4a218241dd3431c49c8757f6))
+
+## [4.175.0](https://github.com/mctlhq/mctl-api/compare/4.174.0...4.175.0) (2026-11-23)
+
+
+### Features
+
+* **api:** glovo access-request routes and access field (dark) ([6971b2e](https://github.com/mctlhq/mctl-api/commit/6971b2e5d67de04a7f64ad685292ffe349994cae))
+* **api:** glovo access-request routes and access field (dark) ([35d1d30](https://github.com/mctlhq/mctl-api/commit/35d1d308e6b96771889ac637384d007321b4ae96))
+* **glovoconsent:** per-principal Glovo access request store ([6d01897](https://github.com/mctlhq/mctl-api/commit/6d01897380d1654113602e46f1d40ff137de3b18))
+
+
+### Bug Fixes
+
+* **glovoconsent:** take the access backfill only when AccessRequired is on ([0dd1b65](https://github.com/mctlhq/mctl-api/commit/0dd1b65a29aff81ca4c854a379c5a4dad50e1744))
+* **glovo:** refuse GLOVO_ACCESS_REQUIRED=true until the grant source gates on access ([b43c389](https://github.com/mctlhq/mctl-api/commit/b43c389e53238052e746968b85be2e76814e28d3))
+
+## [4.174.0](https://github.com/mctlhq/mctl-api/compare/4.173.1...4.174.0) (2026-11-23)
+
+
+### Features
+
+* **agents:** issue-1158-fix-contract-reconcile-automation-v1-wit ([e61c835](https://github.com/mctlhq/mctl-api/commit/e61c835691a9b6170045abf7c1ed0147b42600a0))
+* **agents:** issue-1158-fix-contract-reconcile-automation-v1-wit ([da8bba3](https://github.com/mctlhq/mctl-api/commit/da8bba38cc7bb2891c92f8ecb62a4a8d29417f6b))
+* **mcp:** expose the sync-window tools on the shared portal ([64ce2c6](https://github.com/mctlhq/mctl-api/commit/64ce2c61034b388bd3d35646441e634cb96d8713))
+* **mcp:** expose the sync-window tools on the shared portal ([41b91c1](https://github.com/mctlhq/mctl-api/commit/41b91c1ad932ecbcf828e552e5b2bc95e4612111))
+* **release-window:** consent surfaces say the approval queues the PR for merge ([0517b63](https://github.com/mctlhq/mctl-api/commit/0517b63aaa258b54eb2643ecb95f1ccea5f9b1a5))
+* **release-window:** say on the consent surfaces that the approval queues the PR for merge ([7aca28e](https://github.com/mctlhq/mctl-api/commit/7aca28e320303df67a2eff3dbab7ec1e8887d19e))
+
+
+### Bug Fixes
+
+* **automation:** accurate nolint rationale, golden event-key test ([27c064f](https://github.com/mctlhq/mctl-api/commit/27c064f8071669a679c545b24606837cab8575c7))
+* **automation:** satisfy gosec G115 and staticcheck SA4000 in contract package ([9408c6d](https://github.com/mctlhq/mctl-api/commit/9408c6d9e1bb68f4bbd6330b6aee3e8720684290))
+
+## [4.173.1](https://github.com/mctlhq/mctl-api/compare/4.173.0...4.173.1) (2026-11-22)
+
+
+### Bug Fixes
+
+* **release-window:** keep the specific state answer for an expired executed window ([fbe1210](https://github.com/mctlhq/mctl-api/commit/fbe12108e90af7a216982e58216fa8285745134a))
+* **release-window:** settle after a client disconnect and report an expired claim ([acee68a](https://github.com/mctlhq/mctl-api/commit/acee68afdc370628a665030cab1672eda7cdaad8))
+* **release-window:** settle after a client disconnect and report an expired claim ([07942f8](https://github.com/mctlhq/mctl-api/commit/07942f89adad2b5754c81e80317308bbf9945126))
+* **release-window:** start the settle deadline after the dispatch returns ([eec20ff](https://github.com/mctlhq/mctl-api/commit/eec20ffad7cd84cc736a0346b318462d5ef43119))
+
+## [4.173.0](https://github.com/mctlhq/mctl-api/compare/4.172.0...4.173.0) (2026-11-22)
+
+
+### Features
+
+* **oauth:** audit and count dynamic client registrations ([da33bbb](https://github.com/mctlhq/mctl-api/commit/da33bbb4477243512af3abe4e550adb85158f644)), closes [#200](https://github.com/mctlhq/mctl-api/issues/200)
+* **release-window:** execute an approved window by one workflow dispatch (S3) ([e4d29aa](https://github.com/mctlhq/mctl-api/commit/e4d29aaa8656a4cb749aa69095bc8e22ff5ac4ed))
+* **release-window:** execute an approved window by one workflow dispatch (S3) ([549d77b](https://github.com/mctlhq/mctl-api/commit/549d77b5325a2f3f2cfe14d1606adf36e7fd162a))
+* **release-window:** MFA decide page for release.window requests (S2) ([7e040ba](https://github.com/mctlhq/mctl-api/commit/7e040ba0a074da74d455cbe33efb427da18e3874))
+* **release-window:** MFA decide page for release.window requests (S2) ([9a304e3](https://github.com/mctlhq/mctl-api/commit/9a304e348e133698ed0369faefad2ae2539b7670))
+* **release-window:** request and read release.window approvals (S1) ([d9d2ad1](https://github.com/mctlhq/mctl-api/commit/d9d2ad110a6bc1db99dc9f0a8c0082ffd84a85f9))
+* **release-window:** request and read release.window approvals (S1) ([263b16b](https://github.com/mctlhq/mctl-api/commit/263b16b64e0af0fca3129c63aa393e13b4f168c2))
+
+
+### Bug Fixes
+
+* **api:** bound metrics label cardinality for unmatched routes ([ab53064](https://github.com/mctlhq/mctl-api/commit/ab530647fe9f3dcc73052b193fa42a421f4e4870)), closes [#241](https://github.com/mctlhq/mctl-api/issues/241)
+* **api:** resolve already team-prefixed names in service status ([fe27964](https://github.com/mctlhq/mctl-api/commit/fe27964199ab00e3bf95d20ae72ca8c0a25f45d0))
+* **api:** resolve already team-prefixed names in service status ([524d08b](https://github.com/mctlhq/mctl-api/commit/524d08b2ab94fc091e2a10c5bf4ecd3e3a3ca694))
+* **auth:** fail login closed when tenant group resolution fails ([3e53a98](https://github.com/mctlhq/mctl-api/commit/3e53a98800a7d7d8a9ab77a9b58346792a268a75)), closes [#158](https://github.com/mctlhq/mctl-api/issues/158)
+* bound metrics labels, validate tenant names, fail login closed ([5062295](https://github.com/mctlhq/mctl-api/commit/5062295fbd4b1d2c5949d4bd21985b16b8fb5f6c))
+* **gitops:** re-materialize known_hosts when the cached file is gone ([285fd10](https://github.com/mctlhq/mctl-api/commit/285fd1077b7aaa9f133fa0c69094a1334d427620)), closes [#233](https://github.com/mctlhq/mctl-api/issues/233)
+* **gitops:** skip invalidly named tenant directories in scans ([98e8a51](https://github.com/mctlhq/mctl-api/commit/98e8a51664d2f122799d87d334d248ca8211f462))
+* **gitops:** validate tenant names before building a filesystem path ([4f63860](https://github.com/mctlhq/mctl-api/commit/4f63860a4a1c440280fc9d8d6581c7f3ec543245)), closes [#232](https://github.com/mctlhq/mctl-api/issues/232)
+* **lifecycle:** pin last_seen_at in the HandoffStart update ([38d27fb](https://github.com/mctlhq/mctl-api/commit/38d27fba3ea0dd210fed7a03d6666eb4a05dc029)), closes [#343](https://github.com/mctlhq/mctl-api/issues/343)
+* **mcp:** redact upstream errors in remove-domain warning and prompt ([ce800b9](https://github.com/mctlhq/mctl-api/commit/ce800b9b4b400d76a30db1333e873102819d3d91))
+* **mcp:** redact upstream secrets in every tool error result ([7485f79](https://github.com/mctlhq/mctl-api/commit/7485f7927ac9422c4b2c3df6da2e5a5a770b1449))
+* **mcp:** redact upstream secrets in every tool error result ([2307a04](https://github.com/mctlhq/mctl-api/commit/2307a04c79f689a5b57affc7d96aced08b7cba13)), closes [#299](https://github.com/mctlhq/mctl-api/issues/299)
+* **mcp:** strip userinfo before the API-URL match, keep pointer content, nil-safe redactUpstream ([ab57d14](https://github.com/mctlhq/mctl-api/commit/ab57d14eca1e3199b4e3cf7de1008968ce882cb3))
+* **operations:** keep single-service enum to scaffolded services ([d67ff86](https://github.com/mctlhq/mctl-api/commit/d67ff862b2643f12b0905cd8188f66118fe36880)), closes [#274](https://github.com/mctlhq/mctl-api/issues/274)
+* **release-window:** bound the schedule and tighten the duration form ([636f079](https://github.com/mctlhq/mctl-api/commit/636f079eaeb5c37bab1454c941042342675dac77))
+* **release-window:** drop an unused field from the window page ([7d061bf](https://github.com/mctlhq/mctl-api/commit/7d061bf647955f0f02e6d6745d0e3bffb5eadf8d))
+
+## [4.172.0](https://github.com/mctlhq/mctl-api/compare/4.171.0...4.172.0) (2026-11-21)
+
+
+### Features
+
+* **mcp:** admin-only read of Argo CD sync windows ([761edde](https://github.com/mctlhq/mctl-api/commit/761edde2eacce8d247426b63cac38c013b754f12))
+* **mcp:** admin-only read of Argo CD sync windows ([483f726](https://github.com/mctlhq/mctl-api/commit/483f726b242af72c9feca1e58577139a98bfa401))
+
+
+### Bug Fixes
+
+* **argocd:** send the singular project to the syncwindows endpoint ([adefccf](https://github.com/mctlhq/mctl-api/commit/adefccfe4980fc3c127107728be1a724b20a5b93))
+* **mcp:** coerce scalar tool arguments instead of dropping them ([2213a67](https://github.com/mctlhq/mctl-api/commit/2213a67b0018a9e7bb6c6fd86c36b839b6742b56))
+* **mcp:** coerce scalar tool arguments instead of dropping them ([c95acdc](https://github.com/mctlhq/mctl-api/commit/c95acdc7b89a3d3b883a8a07b8bd0a345a29c6e9))
+
+## [4.171.0](https://github.com/mctlhq/mctl-api/compare/4.170.3...4.171.0) (2026-11-21)
+
+
+### Features
+
+* **agents:** issue-229-p1-the-gitops-token-is-passed-to-git-in ([f0f4644](https://github.com/mctlhq/mctl-api/commit/f0f46446339e6509b62ee45e5ac4fc3e18585c7a))
+
+
+### Bug Fixes
+
+* **agents:** issue-229-p1-the-gitops-token-is-passed-to-git-in ([15dc18c](https://github.com/mctlhq/mctl-api/commit/15dc18c7eb8651beb8a730606e1a008fac3f68b3))
+* **ci:** fix failing required checks on issue-229-p1-the-gitops-token-is-passed-to-git-in ([430dc3a](https://github.com/mctlhq/mctl-api/commit/430dc3a2587d174cc8879ae8ae2a2cf450401b64))
+
+## [4.170.3](https://github.com/mctlhq/mctl-api/compare/4.170.2...4.170.3) (2026-11-21)
+
+
+### Miscellaneous Chores
+
+* **boot:** record the initCtx sweep next to the late-store contexts ([fba0bcf](https://github.com/mctlhq/mctl-api/commit/fba0bcf8bc08cd5d2d92e7cfc222c161749dbd53))
+
+## [4.170.2](https://github.com/mctlhq/mctl-api/compare/4.170.1...4.170.2) (2026-11-20)
+
+
+### Bug Fixes
+
+* **boot:** one init context per late store ([c94a2ae](https://github.com/mctlhq/mctl-api/commit/c94a2ae48cb5d9b697eb1ee0f8759f07a95fdea5))
+* **boot:** open late stores on a live context, not the released initCtx ([f9a125f](https://github.com/mctlhq/mctl-api/commit/f9a125f92c68fb825517c7e1058b716ddbf59c7a))
+* **boot:** open late stores on a live context, not the released initCtx ([84af8ca](https://github.com/mctlhq/mctl-api/commit/84af8caf70e9f1dd36f2a2144586c813d9535f6f))
+
+## [4.170.1](https://github.com/mctlhq/mctl-api/compare/4.170.0...4.170.1) (2026-11-19)
+
+
+### Bug Fixes
+
+* **oauth:** consent page for every client kind on the link resource ([7c98d0c](https://github.com/mctlhq/mctl-api/commit/7c98d0ceadf729d19b251a20b289708cf935cb7c))
+* **oauth:** show the consent page to every client kind on the link resource ([58c219f](https://github.com/mctlhq/mctl-api/commit/58c219fa760298bc6dfa44cb3af9cc8b9150b18b))
+
+## [4.170.0](https://github.com/mctlhq/mctl-api/compare/4.169.1...4.170.0) (2026-11-18)
+
+
+### Features
+
+* **deploy:** let a DeployIntent expose a Service port below 1024 ([c6ace41](https://github.com/mctlhq/mctl-api/commit/c6ace41f96f6acb4ccad2354db5c70967f06139e))
+* **glovo:** masked identity on the consent service read (mctl-glovo[#42](https://github.com/mctlhq/mctl-api/issues/42)) ([1b7e06e](https://github.com/mctlhq/mctl-api/commit/1b7e06ee174fe795a01bae21d49bda7a0969d8ec))
+* **oauth:** glovo link resource with forced fresh login ([e81beff](https://github.com/mctlhq/mctl-api/commit/e81beffa95d464a5721e5ffb2495f37e47b161aa))
+* **oauth:** glovo link resource with forced fresh login ([14f3531](https://github.com/mctlhq/mctl-api/commit/14f3531e12fb721f6a10eb9a813337b8e00fb231))
+
+
+### Bug Fixes
+
+* **api:** decide DevLoop approvals on the decide page only ([fca507e](https://github.com/mctlhq/mctl-api/commit/fca507e29f8aef7ca69754baad0c609e4606ed43))
+* **api:** decide DevLoop approvals on the decide page only ([2019361](https://github.com/mctlhq/mctl-api/commit/2019361bda0f50a6d006e0b0d7e27e273adce51c))
+* **api:** gate the refusal decide_url on grant visibility ([236b60e](https://github.com/mctlhq/mctl-api/commit/236b60ec4098ef4b8b460306b0c632a6984e71b8))
+* **api:** keep a closed DevLoop grant's state refusal; lint ([46569d7](https://github.com/mctlhq/mctl-api/commit/46569d7e468f63d8f071b23ed62d284a973ac434))
+* **api:** refuse direct mctl-agents-approve without the decide page ([7f14cb2](https://github.com/mctlhq/mctl-api/commit/7f14cb242b5721cd093e74741a3e14f30b71302c))
+* **api:** refuse direct mctl-agents-approve without the decide page ([0453322](https://github.com/mctlhq/mctl-api/commit/04533226a5f444c0eb4a884ac338be224e2eb0db))
+* **glovo:** bump the consent version constant to c2-link-v2 ([bf4d577](https://github.com/mctlhq/mctl-api/commit/bf4d577f395800faef1da17e0eff84e41d442651))
+* **glovo:** record consent text version c2-link-v2 ([a4cbf88](https://github.com/mctlhq/mctl-api/commit/a4cbf8872ba3be0dd0332b942156cb8bf199dda9))
+* **glovo:** record consent text version c2-link-v2 ([52b0595](https://github.com/mctlhq/mctl-api/commit/52b0595e21da58a594fd9fdf18320754a4d1a75c))
+* **oauth:** use a switch for the code issuer ([89e5407](https://github.com/mctlhq/mctl-api/commit/89e5407f318645bd8c08f9689bee444c7443e322))
+
+## [4.169.1](https://github.com/mctlhq/mctl-api/compare/4.169.0...4.169.1) (2026-11-18)
+
+
+### Bug Fixes
+
+* **api:** refuse a decide link whose binding is not exact ([afdad78](https://github.com/mctlhq/mctl-api/commit/afdad785fc65cd1d53d4f079ead3bf3780f6f3aa))
+* **api:** refuse a decide link whose binding is not exact ([0469fed](https://github.com/mctlhq/mctl-api/commit/0469fed5e6bda50366b86b13692ec62535d67b11))
+* **zitadelhook:** read Google userinfo under rawInformation.User ([91d269e](https://github.com/mctlhq/mctl-api/commit/91d269e4e5890f71d707f02d093dda94cab48a31))
+
+## [4.169.0](https://github.com/mctlhq/mctl-api/compare/4.168.0...4.169.0) (2026-11-18)
+
+
+### Features
+
+* **api:** --check-config validates the zitadel-iac Secret values without booting ([e12bd6c](https://github.com/mctlhq/mctl-api/commit/e12bd6c1213ec4bec38ddabeea77453139fc4f67))
+* **api:** link tag commit and release on the release approval page ([98bdd6b](https://github.com/mctlhq/mctl-api/commit/98bdd6b85f2b1f409b0ded17b310441bbba3abbf))
+* **api:** link tag commit and release on the release approval page ([8972d94](https://github.com/mctlhq/mctl-api/commit/8972d94c4779812a6a7ce7e36b41c6eaec8adc87))
+* **api:** require MFA on the DevLoop decide page, hand out decide_url ([57563a9](https://github.com/mctlhq/mctl-api/commit/57563a9384f53124572bdc3f5bec453886f56016))
+* **auth:** allow service_subjects with customers_org_id ([d1e3394](https://github.com/mctlhq/mctl-api/commit/d1e33943951c102270019a212093c71e0309ef7e))
+* **chart:** optional sidecar slots and pod securityContext ([7118647](https://github.com/mctlhq/mctl-api/commit/7118647f4fb5c7761d14e2fba8c5b3fa301023c1))
+
+
+### Bug Fixes
+
+* **check-config:** iterate OIDC entries by index (gocritic rangeValCopy) ([69dd8d3](https://github.com/mctlhq/mctl-api/commit/69dd8d31a9f4a63fdf02ddd75a86b9442f7c6528))
+
+## [4.168.0](https://github.com/mctlhq/mctl-api/compare/4.167.0...4.168.0) (2026-11-18)
+
+
+### Features
+
+* **api:** link commits and preview host on the deploy approval page ([a0306e1](https://github.com/mctlhq/mctl-api/commit/a0306e1433792bf8f20f23e3a81a4b9e1bb4f1f3))
+
+
+### Bug Fixes
+
+* **approval-page:** fit long hashes, say where a promotion goes, end with close-tab ([438007a](https://github.com/mctlhq/mctl-api/commit/438007acb35e194e4016b8c7b81f254275bfec22))
+* **approval-page:** fit long hashes, say where a promotion goes, end with close-tab ([ad889ab](https://github.com/mctlhq/mctl-api/commit/ad889ab9a68307d2c6ed1d87389ae7193df4afec))
+* **release:** say on the approval page that the ledger is enforced ([a101af2](https://github.com/mctlhq/mctl-api/commit/a101af2ee997a14eab81bedd39f45f8c5ff5c4b5))
+* **release:** say on the approval page that the ledger is enforced ([193abba](https://github.com/mctlhq/mctl-api/commit/193abba9ee9e8d38abda0450b0781fbca5898760)), closes [#1022](https://github.com/mctlhq/mctl-api/issues/1022)
+
+## [4.167.0](https://github.com/mctlhq/mctl-api/compare/4.166.0...4.167.0) (2026-11-17)
+
+
+### Features
+
+* **deploy:** rollback_deployment behind an owner's grant ([ea0632f](https://github.com/mctlhq/mctl-api/commit/ea0632fe430b5a4b1c6225be68349ac75a87224a))
+* **deploy:** rollback_deployment behind an owner's grant ([8780f98](https://github.com/mctlhq/mctl-api/commit/8780f98fc30a76897e206c7cd7bd2968746802ea))
+
+
+### Bug Fixes
+
+* **deploy:** rollback apply drops deployment_id; governed workspaces need a grant ([46694e8](https://github.com/mctlhq/mctl-api/commit/46694e87dd56c53bc0efd84572b9fdc90b039824))
+* **operations:** read the workflow's own root-node outputs ([050a960](https://github.com/mctlhq/mctl-api/commit/050a96076f4fd145d6c6386bfcf97c4c5ced4566))
+* **operations:** read the workflow's own root-node outputs ([9b600a2](https://github.com/mctlhq/mctl-api/commit/9b600a259064518bed37d566d405fc5718917743))
+
+## [4.166.0](https://github.com/mctlhq/mctl-api/compare/4.165.1...4.166.0) (2026-11-17)
+
+
+### Features
+
+* **deploy:** compare a promoted digest with the preview's ([52a2a4d](https://github.com/mctlhq/mctl-api/commit/52a2a4d2e0629131202c7af8fa040f419bfa0ad2))
+* **deploy:** compare a promoted digest with the preview's ([5067b9d](https://github.com/mctlhq/mctl-api/commit/5067b9d886638c12ab91c2e4aa5c2d530aa29033))
+* **deploy:** promote a verified preview to production behind an owner grant ([71e179d](https://github.com/mctlhq/mctl-api/commit/71e179d29511f817ed5f24a6a2f40726de292852))
+
+
+### Bug Fixes
+
+* **api:** stop release page claiming the gate enforces the ledger ([27daa52](https://github.com/mctlhq/mctl-api/commit/27daa5276e6b28b4627868527936d7d1614b3e3b))
+* **api:** stop release page claiming the gate enforces the ledger ([7ae67a4](https://github.com/mctlhq/mctl-api/commit/7ae67a49165d1a95b7daf8687d4ffb696ddb9ea7))
+* **deploy:** lint evalOrder in reconcile test ([508574b](https://github.com/mctlhq/mctl-api/commit/508574bbd9039426b1e88fd5da5ef9bb6afc333c))
+* **deploy:** lint singleCaseSwitch in promote handler ([d82da1f](https://github.com/mctlhq/mctl-api/commit/d82da1f8dc047480eace76139f7a62e1d739475d))
+
+## [4.165.1](https://github.com/mctlhq/mctl-api/compare/4.165.0...4.165.1) (2026-11-17)
+
+
+### Bug Fixes
+
+* **api:** accept ZITADEL's multi-audience ID token on the release page ([ebca574](https://github.com/mctlhq/mctl-api/commit/ebca574540a806b56d50bc0822876442b6a24984))
+
+## [4.165.0](https://github.com/mctlhq/mctl-api/compare/4.164.0...4.165.0) (2026-11-17)
+
+
+### Features
+
+* **auth:** service_subjects pins ZITADEL machine users to kind service ([96d425b](https://github.com/mctlhq/mctl-api/commit/96d425be457855e49571416623f521e030492535))
+* **auth:** service_subjects pins ZITADEL machine users to kind service ([b3d6876](https://github.com/mctlhq/mctl-api/commit/b3d68765850c2153c14ef2f0c95cf16ba706686f))
+* **deploy:** plan and apply a preview onboard from a DeployIntent ([89e3dc8](https://github.com/mctlhq/mctl-api/commit/89e3dc86d3938473e0ba3d92bcbceaa2d6f069e9))
+* **deploy:** plan and apply a preview onboard from a DeployIntent ([d45bcc4](https://github.com/mctlhq/mctl-api/commit/d45bcc4a955aaa2afc784e513524584cfe4cb739))
+* **deploy:** rollback-revision operation restores a deployment's values ([e381039](https://github.com/mctlhq/mctl-api/commit/e381039fb76ef70fdf739b5808704a0a255f5a27))
+
+
+### Bug Fixes
+
+* **deploy:** onboard plan checked at plan and decide time, audit keeps values out ([5786817](https://github.com/mctlhq/mctl-api/commit/57868170428d9ae0b12c8cd3f8115871e85997a8))
+
+## [4.164.0](https://github.com/mctlhq/mctl-api/compare/4.163.0...4.164.0) (2026-11-17)
+
+
+### Features
+
+* **api:** admin route for the mctl-glovo C2 kill switch (dark) ([31dcf27](https://github.com/mctlhq/mctl-api/commit/31dcf274b88d4532449ad23811d389c5e03e2fa2))
+* **api:** admin route for the mctl-glovo C2 kill switch (dark) ([e77ef04](https://github.com/mctlhq/mctl-api/commit/e77ef045904d3be6a698e5bd95316fbb373787df))
+* **deploy-record:** record commit_sha, argo_revision and health from the workflow ([4886d07](https://github.com/mctlhq/mctl-api/commit/4886d07f40f50538d88481e0b853572b3d234c55))
+* **deploy-record:** record commit_sha, argo_revision and health from the workflow ([35aa6c7](https://github.com/mctlhq/mctl-api/commit/35aa6c78844ca8b363c3b51f6e052ed1fa032faf)), closes [#1048](https://github.com/mctlhq/mctl-api/issues/1048)
+* **helm:** releaseApprovalUISecret slot for the release approval page ([dee0939](https://github.com/mctlhq/mctl-api/commit/dee09394a05e3dd1effd6e8f587df855884ec05c))
+* **helm:** releaseApprovalUISecret slot for the release approval page ([679187c](https://github.com/mctlhq/mctl-api/commit/679187cda916df48d7559e2fa9aa1827283c9c7f)), closes [#1022](https://github.com/mctlhq/mctl-api/issues/1022)
+* **release:** ledger kind and routes for owner release grants (S1) ([7bc5bdb](https://github.com/mctlhq/mctl-api/commit/7bc5bdb6b8908883789dca759b405ccbcd41369a))
+* **release:** ledger kind and routes for owner release grants (S1) ([51ebf8f](https://github.com/mctlhq/mctl-api/commit/51ebf8f338428729a98acf9cddf71d54498df44d))
+* **release:** release approval page decides release grants (S2) ([45ae2d8](https://github.com/mctlhq/mctl-api/commit/45ae2d896d6fe631690d9e6509d9fae0f702e4d6))
+* **release:** release approval page decides release grants (S2) ([f723d73](https://github.com/mctlhq/mctl-api/commit/f723d73d92796351eeb09b0510bc3f66178d6884)), closes [#1022](https://github.com/mctlhq/mctl-api/issues/1022)
+
+
+### Bug Fixes
+
+* **api:** clear golangci-lint findings on the kill-switch PR ([4081adc](https://github.com/mctlhq/mctl-api/commit/4081adc4ecd0eccbacb0f00acf59cbe982f68798))
+* **api:** kill-switch router test, audit, ZITADEL token file ([2550374](https://github.com/mctlhq/mctl-api/commit/2550374c93e07add137240b62a5dc8284314ed78))
+* **release:** match the reader's git ref exactly, not by suffix ([836c940](https://github.com/mctlhq/mctl-api/commit/836c9402ac262fd52705525353fb60538f30a3f3)), closes [#1022](https://github.com/mctlhq/mctl-api/issues/1022)
+* **release:** separate GHCR credential; review P3s on [#1090](https://github.com/mctlhq/mctl-api/issues/1090) ([ad23f0c](https://github.com/mctlhq/mctl-api/commit/ad23f0c317d2608c0add0dda81d31403b5fb827f))
+
+## [4.163.0](https://github.com/mctlhq/mctl-api/compare/4.162.0...4.163.0) (2026-11-16)
+
+
+### Features
+
+* **glovo:** personal grant for consenting humans with no team ([b98ae26](https://github.com/mctlhq/mctl-api/commit/b98ae26b0187bb66a5ab752fbadd6b5ce496c2ad))
+* **glovo:** personal grant for consenting humans with no team ([cf3c7e9](https://github.com/mctlhq/mctl-api/commit/cf3c7e94f4650c5427fc744769fc6bad93870dd2)), closes [#1079](https://github.com/mctlhq/mctl-api/issues/1079)
+
+
+### Bug Fixes
+
+* **signup:** an open allowlist creates accounts, not workspaces ([cff5b37](https://github.com/mctlhq/mctl-api/commit/cff5b37683e7f6d17878b465a4621887e3aabeac))
+* **signup:** an open allowlist creates accounts, not workspaces ([81c438f](https://github.com/mctlhq/mctl-api/commit/81c438f65dfc790d2488119bc9014965cd49578e))
+
+## [4.162.0](https://github.com/mctlhq/mctl-api/compare/4.161.3...4.162.0) (2026-11-16)
+
+
+### Features
+
+* **api:** delete Google customers by their Google subject ([1bef08a](https://github.com/mctlhq/mctl-api/commit/1bef08af802dc64e7cc38fd98657fbf3f9aee223))
+* **api:** delete Google customers by their Google subject ([b9e4bdd](https://github.com/mctlhq/mctl-api/commit/b9e4bdda0c1db2704209ac099e0a43910b1c8073)), closes [#1079](https://github.com/mctlhq/mctl-api/issues/1079)
+* **api:** resolve and admit Google customers by provider ([e4595c5](https://github.com/mctlhq/mctl-api/commit/e4595c5519dfee67645abfc15c8e5d9d21f01eb4))
+* **api:** resolve and admit Google customers by provider ([723886b](https://github.com/mctlhq/mctl-api/commit/723886b9d5ffbdb2e174c15cc96a06bc8e104659))
+* **auth:** resolve Google customers by their Google subject ([bdee3e4](https://github.com/mctlhq/mctl-api/commit/bdee3e44a0e8f644909349d03fb148651f316a10))
+* **auth:** resolve Google customers by their Google subject ([65b6122](https://github.com/mctlhq/mctl-api/commit/65b612299d5a6595364bfc658434537be5859dbe)), closes [#1079](https://github.com/mctlhq/mctl-api/issues/1079)
+* **deploy:** complete deployment records from Argo ([b895afe](https://github.com/mctlhq/mctl-api/commit/b895afedb89274d9cb945d16fda75cb239dde1d2))
+* **deploy:** complete deployment records from Argo ([1ea4ee7](https://github.com/mctlhq/mctl-api/commit/1ea4ee721d1ce74599d9c1072ccb574d2784c76c)), closes [#1047](https://github.com/mctlhq/mctl-api/issues/1047)
+* **deploy:** record each applied plan as a DeployRecord ([49410a9](https://github.com/mctlhq/mctl-api/commit/49410a96b3f6f018f47ce7fcaaef0ed49d77a314))
+* **glovo:** C2-1c consent record for linking a Glovo account ([5d88cea](https://github.com/mctlhq/mctl-api/commit/5d88ceacdba4fbc29b46cca58e0401773fa8e66d))
+* **glovo:** C2-1c consent record for linking a Glovo account ([96bd5bf](https://github.com/mctlhq/mctl-api/commit/96bd5bf2af1b917810f3586e5125709f20adcb40))
+* **zitadelhook:** accept a Google IdP on the customers org ([ee0ac32](https://github.com/mctlhq/mctl-api/commit/ee0ac329f5747362241bb9df00423a0f763e7a9c))
+* **zitadelhook:** accept a Google IdP on the customers org ([d04130c](https://github.com/mctlhq/mctl-api/commit/d04130c20eb61202075af8b7a6c318afa4f4e233)), closes [#1079](https://github.com/mctlhq/mctl-api/issues/1079)
+
+
+### Bug Fixes
+
+* **deploy:** apply a plan once and record only certain submit outcomes ([dfde6b6](https://github.com/mctlhq/mctl-api/commit/dfde6b60d413f011458b2b7094d6bba5d765eaa2)), closes [#1047](https://github.com/mctlhq/mctl-api/issues/1047)
+* **deploy:** bound the record queue, share the digest check ([2fd975c](https://github.com/mctlhq/mctl-api/commit/2fd975c18505df7c9a11ff3930c53e4eb313f671)), closes [#1047](https://github.com/mctlhq/mctl-api/issues/1047)
+* **deploy:** point failed applies at a new plan, record unprepared runs ([3524db2](https://github.com/mctlhq/mctl-api/commit/3524db26ba04094608c5c360a5ca28de50143889)), closes [#1047](https://github.com/mctlhq/mctl-api/issues/1047)
+* **glovoconsent:** bound tx waits, audit refusals, check every read ([7672a38](https://github.com/mctlhq/mctl-api/commit/7672a38d54a22a9567b8f930b02a53468be97896))
+* **zitadelhook:** name Google links outside customers in the reason ([80acbcd](https://github.com/mctlhq/mctl-api/commit/80acbcd2a1f4a9f266f4748a370ef0d17b2c734e)), closes [#1079](https://github.com/mctlhq/mctl-api/issues/1079)
+* **zitadelhook:** pid-only member reserves no login ([720b1d3](https://github.com/mctlhq/mctl-api/commit/720b1d3bf5b15b7d2048327493654339daff7fe1))
+* **zitadelhook:** pid-only member reserves no login ([9c66289](https://github.com/mctlhq/mctl-api/commit/9c66289ac5b8b98d52d838d5b68292b331d73fe4))
+
+## [4.161.3](https://github.com/mctlhq/mctl-api/compare/4.161.2...4.161.3) (2026-11-16)
+
+
+### Bug Fixes
+
+* **deploy:** compare plan values over the chart defaults ([1718e17](https://github.com/mctlhq/mctl-api/commit/1718e17d41594cb2dbb75ae9fd69b3f824c1b171))
+* **deploy:** compare plan values over the chart defaults ([f73f237](https://github.com/mctlhq/mctl-api/commit/f73f2377e11406b8c4fe6a36dd3768c55f4896cd))
+
+## [4.161.2](https://github.com/mctlhq/mctl-api/compare/4.161.1...4.161.2) (2026-11-16)
+
+
+### Bug Fixes
+
+* **deployplan:** sync compiler and golden fixtures with mctl-gitops preview deploy ([cefd0a9](https://github.com/mctlhq/mctl-api/commit/cefd0a9633a08488094d8b55767fcfc6df106f68))
+* **oauth:** prevent double submit on consent forms ([9927944](https://github.com/mctlhq/mctl-api/commit/9927944c344d438fbcbbc3735fb6785e8d1889fd))
+* **oauth:** prevent double submit on consent forms ([952a8bd](https://github.com/mctlhq/mctl-api/commit/952a8bd956334f245f3b00d4ee1073ae176f6c74))
+
+## [4.161.1](https://github.com/mctlhq/mctl-api/compare/4.161.0...4.161.1) (2026-11-15)
+
+
+### Bug Fixes
+
+* **oauth:** address review comments on consent form-action and deny button ([15f29d1](https://github.com/mctlhq/mctl-api/commit/15f29d1e6456b850d9afd72f19818363ccab1c03))
+* **oauth:** allow google redirect origins in consent form-action and strip CSP on redirect ([8210506](https://github.com/mctlhq/mctl-api/commit/821050688b36e3f0ec0d14ba2db7bc4c19e4bde5))
+* **oauth:** allow google redirect origins in consent form-action and strip CSP on redirect ([33fd3df](https://github.com/mctlhq/mctl-api/commit/33fd3df2c3f50d4453395deea1ace0539df0ce06))
+
+## [4.161.0](https://github.com/mctlhq/mctl-api/compare/4.160.0...4.161.0) (2026-11-15)
+
+
+### Features
+
+* **auth:** registry of downstream MCP resources (OAUTH_MCP_RESOURCES) ([d63340f](https://github.com/mctlhq/mctl-api/commit/d63340f19dea4403f86494213fdbeee6f903adc4))
+* **auth:** registry of downstream MCP resources (OAUTH_MCP_RESOURCES) ([de8982c](https://github.com/mctlhq/mctl-api/commit/de8982cf7ceb646e5d61071025360bf646ae894f))
+
+
+### Bug Fixes
+
+* **auth:** refuse downstream refreshes before rotating the token ([aae2ae2](https://github.com/mctlhq/mctl-api/commit/aae2ae21eb30c367f17876e3a9a6dd9553016586))
+* **oauth:** refuse wildcard redirect entries the matcher would widen ([89f8320](https://github.com/mctlhq/mctl-api/commit/89f8320384f736b595c3bbb53a6da18caab48747))
+
+## [4.160.0](https://github.com/mctlhq/mctl-api/compare/4.159.0...4.160.0) (2026-11-15)
+
+
+### Features
+
+* **oauth:** support wildcard redirect prefixes in AllowedRedirectURIs ([64e44c9](https://github.com/mctlhq/mctl-api/commit/64e44c9aff36bea74190a882f5605631fa0baa92))
+* **oauth:** support wildcard redirect prefixes in AllowedRedirectURIs ([08b4560](https://github.com/mctlhq/mctl-api/commit/08b456015a28d8b7c36b6f24e0169bd07bb67a01))
+
+
+### Bug Fixes
+
+* **api:** log unreadable agent-deploy profile at Error ([8f40c71](https://github.com/mctlhq/mctl-api/commit/8f40c71900d987fd4ae45b79e3f04e382e2e532e))
+* **api:** log unreadable agent-deploy profile at Error ([1eac6df](https://github.com/mctlhq/mctl-api/commit/1eac6df05890704a446e94b235bf1ed383c8aefd))
+* **oauth:** bind wildcard redirect matching to URL path ([f467f4b](https://github.com/mctlhq/mctl-api/commit/f467f4b69d80b8d33325a10246c63bebfcf907e6))
+
+## [4.159.0](https://github.com/mctlhq/mctl-api/compare/4.158.1...4.159.0) (2026-11-14)
+
+
+### Features
+
+* **glovo:** add the dark basket join API for the basket service ([79547f5](https://github.com/mctlhq/mctl-api/commit/79547f559291aafa195b06f36150d4e8b4529349))
+* **glovobasket:** freeze a snapshot on every basket approval binding ([6653466](https://github.com/mctlhq/mctl-api/commit/6653466072cd7f11fd07fdc8013eba03bd26c126))
+* **glovo:** dark basket join API and frozen approval snapshots ([fcfdfc2](https://github.com/mctlhq/mctl-api/commit/fcfdfc2b8ac0657ca5f4af13e151a13daac6e59e))
+* **helm:** deployApprovalUISecret slot for the deploy approval page ([db4eb87](https://github.com/mctlhq/mctl-api/commit/db4eb87be3cd5839d42dd15abd8e248e169fdde3))
+* **helm:** deployApprovalUISecret slot for the deploy approval page ([71c5097](https://github.com/mctlhq/mctl-api/commit/71c5097af44771d1f7b5ed51cb8900626ed9456c))
+
+
+### Bug Fixes
+
+* **glovo:** count basket join refusals and state rollout limits ([eae5a86](https://github.com/mctlhq/mctl-api/commit/eae5a8669068f0207a5437147bd75173010d1fe1))
+
+## [4.158.1](https://github.com/mctlhq/mctl-api/compare/4.158.0...4.158.1) (2026-11-14)
+
+
+### Bug Fixes
+
+* **oauth:** accept localhost loopback redirects for CIMD clients ([971a87e](https://github.com/mctlhq/mctl-api/commit/971a87ed3ab63925863c8e4a51cebf4290584b8e))
+* **oauth:** accept localhost loopback redirects for CIMD clients ([c10cac7](https://github.com/mctlhq/mctl-api/commit/c10cac7df07272fc16542f584d828b805b8165b5))
+
+## [4.158.0](https://github.com/mctlhq/mctl-api/compare/4.157.0...4.158.0) (2026-11-14)
+
+
+### Features
+
+* **api:** refuse direct deploys for agent-deploy tenants ([b3774c8](https://github.com/mctlhq/mctl-api/commit/b3774c84f2f01e6eb6ff15bd0155cb05171ff05f))
+* **api:** refuse direct deploys for agent-deploy tenants ([a609b91](https://github.com/mctlhq/mctl-api/commit/a609b91bc9f4b485efe84b338da5e31dc2fee5c3))
+
+
+### Bug Fixes
+
+* **operations:** cap create-tenant names at 31 characters ([3bfe868](https://github.com/mctlhq/mctl-api/commit/3bfe868bde17c66c122cc8bb49503f85f2b75bee))
+* **operations:** cap create-tenant names at 31 characters ([3798f34](https://github.com/mctlhq/mctl-api/commit/3798f341f56878dc021fbc396a3085ebc4256eb7))
+
+## [4.157.0](https://github.com/mctlhq/mctl-api/compare/4.156.2...4.157.0) (2026-11-14)
+
+
+### Features
+
+* **deploy:** digest-bound owner grants for preview apply ([bc10d9f](https://github.com/mctlhq/mctl-api/commit/bc10d9f0c7c9c25d6cc07b2d2dddab0ebd73f09e))
+* **deploy:** digest-bound owner grants for preview apply ([3c6cc77](https://github.com/mctlhq/mctl-api/commit/3c6cc778d78ccc1b38a0344eb5159568548e7ba2))
+* **deploy:** fresh-login page that decides deploy grants ([b5e3cea](https://github.com/mctlhq/mctl-api/commit/b5e3ceaa564a861131713ef255d1794407acce30))
+* **deploy:** fresh-login page that decides deploy grants ([f81c200](https://github.com/mctlhq/mctl-api/commit/f81c2001372f6ed743f919cc5bb43d987a645d45))
+
+
+### Bug Fixes
+
+* **approvals:** match the requester by principal id on decide ([02c3847](https://github.com/mctlhq/mctl-api/commit/02c3847def033fb936a8510de06c7652adb858a1))
+* canonical evidence numbers, trailing JSON, disabled non-humans ([0a05418](https://github.com/mctlhq/mctl-api/commit/0a054186a4050f459f25ea6d22055a1ed157b4f7))
+* **deploy:** omit unset apply params from preview-deploy submits ([1e9c9a7](https://github.com/mctlhq/mctl-api/commit/1e9c9a77fcc78b7efcb5c4b2605cdab32db0a16f))
+* **deployplan:** open the store on its own DSN, never WORK_ITEMS_DB_URL ([d72d53d](https://github.com/mctlhq/mctl-api/commit/d72d53d7d46cd645255cdba94d7ca7360db96103))
+* **deployplan:** open the store on its own DSN, never WORK_ITEMS_DB_URL ([8327ab0](https://github.com/mctlhq/mctl-api/commit/8327ab0e77eecbf9850dd15c554847c7905ba009))
+* **deploy:** say what a reject means on the approval page ([0a6330a](https://github.com/mctlhq/mctl-api/commit/0a6330ac536d2097403463bbedc1d8ab0576f2b5))
+* gated P3s in support TTL, bridge read grants, work-item grants ([5764ce5](https://github.com/mctlhq/mctl-api/commit/5764ce59b50d2c313fed03f91158552d4ec69b46))
+* gated P3s in support TTL, bridge read grants, work-item grants ([28a6d91](https://github.com/mctlhq/mctl-api/commit/28a6d91ee0998eb85f9bb2d92bec7d1b5c8b56ec))
+* **incidents:** refuse lifecycle state on create, fail partial evidence ([e1bdbed](https://github.com/mctlhq/mctl-api/commit/e1bdbed8e2ddfdbd8c2fbe12130a8fe46e78f28b))
+* **incidents:** refuse lifecycle state on create, fail partial evidence ([6de73a6](https://github.com/mctlhq/mctl-api/commit/6de73a65dcf4c8a4816da970af661b158749650e))
+
+## [4.156.2](https://github.com/mctlhq/mctl-api/compare/4.156.1...4.156.2) (2026-11-14)
+
+
+### Bug Fixes
+
+* **agentregistry:** fail ListVersions and ListPromotions on read errors ([8eb86c3](https://github.com/mctlhq/mctl-api/commit/8eb86c3198e36ab7c0456d3a074014e14f9c8ec5))
+* **api:** read service status in project apps so 404 means absent ([9b9f7bb](https://github.com/mctlhq/mctl-api/commit/9b9f7bb28c7e6814950e208f7253d2babfb386ef))
+* **api:** scope service status to the caller's tenant, fail closed ([0e2dcd9](https://github.com/mctlhq/mctl-api/commit/0e2dcd908a83c6da474bd22256bd4089b48c056e))
+* **argoarchive:** list steps oldest first and fail partial listings ([4ff0f7b](https://github.com/mctlhq/mctl-api/commit/4ff0f7bcf72e612c69cf5922452ba6071fa92220))
+* fail partial reads in argoarchive and agentregistry lists ([bf5f0d9](https://github.com/mctlhq/mctl-api/commit/bf5f0d9bba376678f3236cb29f6e1091e0518bd1))
+* **loki:** match the service's logs by exact release, not pod prefix ([6074f87](https://github.com/mctlhq/mctl-api/commit/6074f878c0b053ba85b5d4627e069216bacc92af))
+* scope loki logs and service status to the exact tenant service ([7cfa9bd](https://github.com/mctlhq/mctl-api/commit/7cfa9bdef561d2cf3398c718619ac36cc6f90155))
+* **securityfindings:** make observation dedup per tenant ([073d466](https://github.com/mctlhq/mctl-api/commit/073d466ee8d29dd3b13752b64bbcbd5b7fa300dc))
+* **securityfindings:** make observation dedup per tenant ([09ec2a0](https://github.com/mctlhq/mctl-api/commit/09ec2a0b91edcee59d5d1dda54dbd79062ce6a55))
+
+## [4.156.1](https://github.com/mctlhq/mctl-api/compare/4.156.0...4.156.1) (2026-11-13)
+
+
+### Bug Fixes
+
+* **api:** scope incident list and summary by tenant in SQL ([828e4ef](https://github.com/mctlhq/mctl-api/commit/828e4ef2d857eadb4e2169dcd419d4c00d1bfed8))
+* **api:** scope incident list and summary by tenant in SQL ([1065389](https://github.com/mctlhq/mctl-api/commit/10653895ca96e547241cb0c59cbb84966bddb53a))
+
+## [4.156.0](https://github.com/mctlhq/mctl-api/compare/4.155.0...4.156.0) (2026-11-13)
+
+
+### Features
+
+* **api:** owner approval page for Glovo basket approvals ([#1006](https://github.com/mctlhq/mctl-api/issues/1006)) ([74fe870](https://github.com/mctlhq/mctl-api/commit/74fe8704e42c57966d33f6bce0a4cf9ccbca2a46))
+* **glovo:** basket MCP v1, dark by default ([#1006](https://github.com/mctlhq/mctl-api/issues/1006)) ([5fab877](https://github.com/mctlhq/mctl-api/commit/5fab877f53ce44377f0ae447a24bc8c726fb1756))
+* **glovo:** integrate basket MCP with the owner approval page ([f273e43](https://github.com/mctlhq/mctl-api/commit/f273e43121ae758a71e002f37f80b4784a43df9d))
+* **glovo:** operator-run schema migrator for the basket canary ([#1006](https://github.com/mctlhq/mctl-api/issues/1006)) ([373e237](https://github.com/mctlhq/mctl-api/commit/373e237823294f832353cacd83ab5a4d6f8e4cd4))
+* **helm:** per-host ingress paths, extraPaths and glovoBasketUISecret slot ([73dfaf0](https://github.com/mctlhq/mctl-api/commit/73dfaf03c44daed90a59875c624de177b0101ff4))
+
+## [4.155.0](https://github.com/mctlhq/mctl-api/compare/4.154.0...4.155.0) (2026-11-11)
+
+
+### Features
+
+* **agents:** issue-394-usage-deterministic-error-when-both-issu ([8d67df7](https://github.com/mctlhq/mctl-api/commit/8d67df7935990e361c16ce059a62a4e2b965d4ef))
+* **agents:** issue-568-hardening-p3-follow-ups-from-parameter-c ([722d839](https://github.com/mctlhq/mctl-api/commit/722d83981082e1a07655191eee0e8d9f8e0c8e0d))
+* **agents:** issue-568-hardening-p3-follow-ups-from-parameter-c ([fab4777](https://github.com/mctlhq/mctl-api/commit/fab4777eeabc3a3cc0ea8cccc806bc2222f7922e))
+* **agents:** issue-680-fix-mcp-usage-summary-follow-ups-from-67 ([1b79afa](https://github.com/mctlhq/mctl-api/commit/1b79afa9fd947b540b3789f32f9537fa7f55f36a))
+* **agents:** issue-931-feat-workitems-queue-an-execution-reques ([f72a470](https://github.com/mctlhq/mctl-api/commit/f72a470d1a6ac12eee8ad6223f633adf666dce49))
+* **agents:** issue-931-feat-workitems-queue-an-execution-reques ([23734bf](https://github.com/mctlhq/mctl-api/commit/23734bf7284d6f18f9a3acf58e8f930cee791372))
+* **agents:** issue-948-feat-automation-define-canonical-automat ([fca64ee](https://github.com/mctlhq/mctl-api/commit/fca64eeb49c6c6acec4f927724b2d3a4d3f5f735))
+* **agents:** issue-948-feat-automation-define-canonical-automat ([411047a](https://github.com/mctlhq/mctl-api/commit/411047a032c715c0fa93b748cb62c5bc3b9e6d76))
+* **agents:** issue-958-feat-glovo-m1a-1-oauth-resource-audience ([a9ca581](https://github.com/mctlhq/mctl-api/commit/a9ca581424979fcc45009411649c15ebd755038c))
+* **agents:** issue-958-feat-glovo-m1a-1-oauth-resource-audience ([7dec674](https://github.com/mctlhq/mctl-api/commit/7dec6747c4fa08cbd3277faeab3e8c9eb782cb6d))
+* **agents:** issue-959-feat-glovo-m1a-2-tenant-principal-connec ([352f750](https://github.com/mctlhq/mctl-api/commit/352f7505ca26c0bb851259ac37808e71f7fa8338))
+* **agents:** issue-959-feat-glovo-m1a-2-tenant-principal-connec ([2b1b43e](https://github.com/mctlhq/mctl-api/commit/2b1b43eee4d86a0d9775d0426e8c7e0e9251cc6d))
+* **agents:** issue-960-feat-glovo-m1a-3-explicit-human-selected ([bbd88cc](https://github.com/mctlhq/mctl-api/commit/bbd88ccbdb9832e738cca7550ad7f58618dffe34))
+* **agents:** issue-960-feat-glovo-m1a-3-explicit-human-selected ([7eef7cf](https://github.com/mctlhq/mctl-api/commit/7eef7cfddd05a8956524427c921c9c94a0f3218a))
+* **agents:** issue-961-feat-glovo-m1a-4-synthetic-connection-ha ([2391e87](https://github.com/mctlhq/mctl-api/commit/2391e8786cab0168d6cac0473a7f12c057a41434))
+* **agents:** issue-961-feat-glovo-m1a-4-synthetic-connection-ha ([2e2e808](https://github.com/mctlhq/mctl-api/commit/2e2e808373571a111684fecc9c60cde29917db6b))
+* **agents:** issue-962-feat-assistants-m1-authenticated-cross-n ([eeea203](https://github.com/mctlhq/mctl-api/commit/eeea203f32859707cf96c31d62e8165db3358769))
+* **agents:** issue-962-feat-assistants-m1-authenticated-cross-n ([855bcb2](https://github.com/mctlhq/mctl-api/commit/855bcb2ef74ae0069ac17174ef3f079bb2bdbec3))
+* **agents:** issue-970-fix-bridge-postgresql-signal-outbox-proo ([53973f3](https://github.com/mctlhq/mctl-api/commit/53973f3d4c07a6b79bcc8d46f268a085d4a53c55))
+* **agents:** issue-971-hardening-bridge-lease-token-redaction-e ([8c3d564](https://github.com/mctlhq/mctl-api/commit/8c3d564caac5cd4a088ab3edaba11aa8bae8cc68))
+* **agents:** issue-971-hardening-bridge-lease-token-redaction-e ([d18b536](https://github.com/mctlhq/mctl-api/commit/d18b5367dad92b6e88218b6ce73fc54a91ef4e43))
+* **agents:** issue-986-feat-bridge-versioned-typed-read-result ([8096b2b](https://github.com/mctlhq/mctl-api/commit/8096b2b74e661caf721a96121ea1e1d3c501bb39))
+* **agents:** issue-986-feat-bridge-versioned-typed-read-result ([dd7d02c](https://github.com/mctlhq/mctl-api/commit/dd7d02cac2d821e58e1800333b70395e04abe898))
+* **agents:** issue-988-feat-glovo-m1b-1-owner-scoped-order-inde ([52f3c97](https://github.com/mctlhq/mctl-api/commit/52f3c97df1aa27c98d8141a389058ebe2e4446f4))
+* **agents:** issue-988-feat-glovo-m1b-1-owner-scoped-order-inde ([0eeadd4](https://github.com/mctlhq/mctl-api/commit/0eeadd4c79f41bb81ff1c940c1aaefeef4ead439))
+* **agents:** pin an implementer run token to one grant ([425dd1b](https://github.com/mctlhq/mctl-api/commit/425dd1b55481dc2b677ed4f8e16eebfce07ed649))
+* **agents:** pin an implementer run token to one grant ([4649d90](https://github.com/mctlhq/mctl-api/commit/4649d9034cc5c26ce16a33a83e564412a586edaa))
+* **api:** add the dark /internal/glovo control-worker routes ([df0ee2a](https://github.com/mctlhq/mctl-api/commit/df0ee2acb8abce18fa84edb4602404ff39a4e9bf))
+* **api:** choose the bridge store by probe, one fence installer, proven revocation hook ([d8f7e4d](https://github.com/mctlhq/mctl-api/commit/d8f7e4dcc76774409003b8d4452f6b9dd2de8de1))
+* **api:** DevLoop decide page behind a fresh ZITADEL sign-in ([77b9d06](https://github.com/mctlhq/mctl-api/commit/77b9d063a2b7b4a495767e9a1d64061f3404eee1))
+* **api:** DevLoop decide page behind a fresh ZITADEL sign-in ([5889e48](https://github.com/mctlhq/mctl-api/commit/5889e48e9e977785295d696b8df11fbf09a4d5f6))
+* **api:** mount the join facade routes behind GLOVO_JOIN_ENABLED ([9352168](https://github.com/mctlhq/mctl-api/commit/935216877cd7113c5b6a2cf63fcc1fb4b65a8b84))
+* **api:** owner decision of a Glovo order approval ([e0e8041](https://github.com/mctlhq/mctl-api/commit/e0e8041d623cc2c2168835f28f42edc4d46d6534))
+* **api:** wire the glovo control routes dark in main ([579c041](https://github.com/mctlhq/mctl-api/commit/579c04191cefd033190b324bfd718f5c95dee23e))
+* **auth,api:** Glovo join facade principal and two-way route gate (Refs [#957](https://github.com/mctlhq/mctl-api/issues/957)) ([d05ce49](https://github.com/mctlhq/mctl-api/commit/d05ce49999b6a48ca8c279b34c69168582f0b440))
+* **auth:** accept an audience for one named OIDC subject ([a53739d](https://github.com/mctlhq/mctl-api/commit/a53739dc41fc33790193773cb71add785429a5d6))
+* **auth:** accept an audience for one named OIDC subject ([9ad6fd8](https://github.com/mctlhq/mctl-api/commit/9ad6fd86c78389e9d171735fa3fdff322fea2068))
+* **auth:** add read-only shepherd run token scope ([2c485a6](https://github.com/mctlhq/mctl-api/commit/2c485a6d4de942dced18ab88588c5684c4a85855))
+* **auth:** add read-only shepherd run token scope ([658b5c6](https://github.com/mctlhq/mctl-api/commit/658b5c65b36e4e3d80be21654ced7d9e4d691b0b))
+* **auth:** add the Glovo control-worker principal, with no verifier ([2795e1b](https://github.com/mctlhq/mctl-api/commit/2795e1b5421c317c1250cf0a720a60d8aa3cc48b))
+* **auth:** orchestrator principal that may only start DevLoop ([332fa4f](https://github.com/mctlhq/mctl-api/commit/332fa4fdc99e808e7922b40fdc312223730e5fa8))
+* **auth:** orchestrator principal that may only start DevLoop ([d7a0205](https://github.com/mctlhq/mctl-api/commit/d7a0205ab9cd7e2f8f277e970791851a096e9797))
+* **bridge:** add explicitly authorized bounded legacy-result scrub CLI ([#971](https://github.com/mctlhq/mctl-api/issues/971)) ([8ab22c5](https://github.com/mctlhq/mctl-api/commit/8ab22c5f99a91c48b5e3545f8554772a40145ae6))
+* **bridge:** expose bounded expiry sweep counters through Prometheus ([#971](https://github.com/mctlhq/mctl-api/issues/971)) ([aa4db28](https://github.com/mctlhq/mctl-api/commit/aa4db288377146f6443be332ebbe3619bbc335fa))
+* **bridge:** PreLock hook on WriteFence so the fence locks before the command row ([ed2c9a9](https://github.com/mctlhq/mctl-api/commit/ed2c9a9a875aff8b116f2e35f425001a619ff3e6))
+* **bridge:** read the terminal triple of a Glovo command ([66eb8d0](https://github.com/mctlhq/mctl-api/commit/66eb8d08f6929608233118ebfead75edbacb880d))
+* **bridge:** runtime-role schema, store and revocation hook for Glovo ([c753757](https://github.com/mctlhq/mctl-api/commit/c753757eeb7db8aa454f75eeb710c240b66e61e8))
+* **glovo:** add the closed control gate and dispatch TTL fixture seam ([d236e5b](https://github.com/mctlhq/mctl-api/commit/d236e5b852f7c18f04ddf270808a5f017a8aa452))
+* **glovo:** add the control dispatcher, reconcile table and one-database proof ([797ae4e](https://github.com/mctlhq/mctl-api/commit/797ae4e57dd9c312e5719850d6af06c3496e9d22))
+* **glovo:** control and worker dispatch, dark (M1b-3, PR-B of [#985](https://github.com/mctlhq/mctl-api/issues/985)) ([675dff7](https://github.com/mctlhq/mctl-api/commit/675dff75dad506e957dfbaf23f34b7fa70aadd47))
+* **glovo:** join facade HTTP routes ([4d19ecc](https://github.com/mctlhq/mctl-api/commit/4d19ecc5864504ea9b52cba01104ef08c9688119))
+* **glovo:** join facade OpenAPI, docs, wire goldens and seam tests ([40375b7](https://github.com/mctlhq/mctl-api/commit/40375b796ce0b69f134133403a08fb180b0e861e))
+* **glovojoin:** add ApplySchema for the four join tables ([4138c89](https://github.com/mctlhq/mctl-api/commit/4138c898e71ec5789ce6acfc9e1ff58a660c99e5)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovojoin:** add ControlStartTx, the read of the workflow-start record ([15915b2](https://github.com/mctlhq/mctl-api/commit/15915b24b94affd943d7b6268d0e3f0bb23aedf8)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovojoin:** approval TTL seam behind the fixture tag (Refs [#957](https://github.com/mctlhq/mctl-api/issues/957)) ([eec8b2c](https://github.com/mctlhq/mctl-api/commit/eec8b2ca8cd07ff54d64d8a9126805ed2baa865b))
+* **glovojoin:** freeze the facade wire contract v1alpha1 (Refs [#957](https://github.com/mctlhq/mctl-api/issues/957)) ([afb2803](https://github.com/mctlhq/mctl-api/commit/afb2803fec4573b3178cd4e565cad06c80872f4d))
+* **glovojoin:** Glovo join facade remainder of [#957](https://github.com/mctlhq/mctl-api/issues/957) (draft, dark) ([081bd6b](https://github.com/mctlhq/mctl-api/commit/081bd6b7dcdb688a329497c02b4323be421a0bac))
+* **glovojoin:** history, preview and basket reads through the ReadBridge ([cc6b5d6](https://github.com/mctlhq/mctl-api/commit/cc6b5d603f6f51092b6f0a06ae859868152f1ade)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovojoin:** join schema and ControlStartTx ([#957](https://github.com/mctlhq/mctl-api/issues/957) A14) ([dc55930](https://github.com/mctlhq/mctl-api/commit/dc55930c22faa6992f11ec6d6485b12f7d279484))
+* **glovojoin:** order status mapping, readiness and control-start dispatcher ([f792468](https://github.com/mctlhq/mctl-api/commit/f79246831da35edbaa482c3baa0bd97536af6e83)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovojoin:** prepare flow with workflow-start outbox row ([1180ced](https://github.com/mctlhq/mctl-api/commit/1180ced421c26bd733dd3b75d975fb7e362f2a1a)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovojoin:** ReadBridge seam, payload mapping and preview store ([9c212a7](https://github.com/mctlhq/mctl-api/commit/9c212a790346f855ccfbd0443d24bf4154b1ccc9)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovojoin:** SubjectVerifier and server-side scope refs (Refs [#957](https://github.com/mctlhq/mctl-api/issues/957)) ([05a5336](https://github.com/mctlhq/mctl-api/commit/05a533633c1e013d7d87523666883523a22739cc))
+* **glovo:** receipt fence, audit, sweeper and readiness ([#989](https://github.com/mctlhq/mctl-api/issues/989) tasks 7-9) ([4728fa0](https://github.com/mctlhq/mctl-api/commit/4728fa030d9f19e40a0cc39a7bd85dadcbcdc05a))
+* **glovo:** single authoritative approval ledger ([#989](https://github.com/mctlhq/mctl-api/issues/989)) ([0e8d46d](https://github.com/mctlhq/mctl-api/commit/0e8d46d0fa5dcace6ea377ce09701e09fae5127a))
+* **governance:** resource_owner basis and Glovo owner-approval policy ([95629cd](https://github.com/mctlhq/mctl-api/commit/95629cd62fe15cd264d58c73ac59014cd68d1d60))
+* **mcp:** enable review assertion on the shared portal ([4ddd995](https://github.com/mctlhq/mctl-api/commit/4ddd99590b8718bc9428f350025ae14494e9ad70))
+* **mcp:** enable review assertion on the shared portal ([30ae621](https://github.com/mctlhq/mctl-api/commit/30ae62195d9308bfcc1675a92a9d0af03289d684))
+* **mcp:** read a DevLoop's approval grant by workflow id ([a0d4f0e](https://github.com/mctlhq/mctl-api/commit/a0d4f0e3195cd732c5bfb9b9d19b7d94ab5ebcb1))
+* **mcp:** read a DevLoop's approval grant by workflow id ([1dde2bd](https://github.com/mctlhq/mctl-api/commit/1dde2bd579506d23df549c91a485abce6a1514dd))
+* **workitems:** apply the generic work-items DDL under a migration role ([d2cca35](https://github.com/mctlhq/mctl-api/commit/d2cca35a4a0a6521c823590d528f53fcdbf2542d))
+* **workitems:** generic approval paths refuse Glovo kinds ([20a3f0c](https://github.com/mctlhq/mctl-api/commit/20a3f0c2ace86c9c7ffd368d1a59628df10023c2))
+* **workitems:** Glovo action kind, states and intent hash ([a40f2c6](https://github.com/mctlhq/mctl-api/commit/a40f2c62a30a51d113f2021add5a7d6debd41d21))
+* **workitems:** Glovo approval schema, execution binding and tx-aware store ([beab5a7](https://github.com/mctlhq/mctl-api/commit/beab5a7ef8d97e3d9734d3c945520a7d9395e476))
+* **workitems:** VerifyGlovoApprovalSchema start-up proof ([f0a6442](https://github.com/mctlhq/mctl-api/commit/f0a6442fe311cace28201358a3099e5b00ece636))
+
+
+### Bug Fixes
+
+* **agents:** address P1/P2 codex findings on issue-931-feat-workitems-queue-an-execution-reques ([524acf6](https://github.com/mctlhq/mctl-api/commit/524acf6cfb2f3d2074e07a8cb7a2d5ec49529847))
+* **agents:** address P1/P2 codex findings on issue-931-feat-workitems-queue-an-execution-reques ([99325ae](https://github.com/mctlhq/mctl-api/commit/99325aededbc2bc8bcf830b42fb5c0c30bdeffd5))
+* **agents:** address P1/P2 codex findings on issue-931-feat-workitems-queue-an-execution-reques ([b44d007](https://github.com/mctlhq/mctl-api/commit/b44d0075aa3fb22fb0d6c83b3d79cc24f0081f74))
+* **agents:** address P1/P2 codex findings on issue-948-feat-automation-define-canonical-automat ([c0d8918](https://github.com/mctlhq/mctl-api/commit/c0d8918d301b7789e84db3879e4b1e0711c814d8))
+* **agents:** address P1/P2 codex findings on issue-958-feat-glovo-m1a-1-oauth-resource-audience ([9c67a1d](https://github.com/mctlhq/mctl-api/commit/9c67a1dd5a24c77a92f5e1d90053361295e0ade6))
+* **agents:** address P1/P2 codex findings on issue-961-feat-glovo-m1a-4-synthetic-connection-ha ([5373f91](https://github.com/mctlhq/mctl-api/commit/5373f910351fdd655161b32fd583d15e86b0611d))
+* **agents:** address P1/P2 codex findings on issue-962-feat-assistants-m1-authenticated-cross-n ([48405b1](https://github.com/mctlhq/mctl-api/commit/48405b1716a26d59230b0b9e3515a24b69666e4c))
+* **agents:** address P1/P2 codex findings on issue-962-feat-assistants-m1-authenticated-cross-n ([12c5f59](https://github.com/mctlhq/mctl-api/commit/12c5f594bb76f8f3439db8dfe2b0dfbe4840dffd))
+* **agents:** address P1/P2 codex findings on issue-986-feat-bridge-versioned-typed-read-result ([6884e9a](https://github.com/mctlhq/mctl-api/commit/6884e9a2844458eccb4bd768ceb7801242b562ce))
+* **agents:** address P1/P2 codex findings on issue-986-feat-bridge-versioned-typed-read-result ([4998ef1](https://github.com/mctlhq/mctl-api/commit/4998ef15dce502b17d82c83f223b3b56a3451884))
+* **agents:** issue-394-usage-deterministic-error-when-both-issu ([3e795c3](https://github.com/mctlhq/mctl-api/commit/3e795c339c83203d7075907857b43f89ac6ee415))
+* **agents:** issue-680-fix-mcp-usage-summary-follow-ups-from-67 ([8dadc0a](https://github.com/mctlhq/mctl-api/commit/8dadc0ae90b9aecdf058fb87f8b667215589196e))
+* **agents:** issue-970-fix-bridge-postgresql-signal-outbox-proo ([5cf049c](https://github.com/mctlhq/mctl-api/commit/5cf049cd3b60a31d47b6af86cb03b981a078aa6b))
+* **api:** audit and type ExecuteOperation validation refusals ([#760](https://github.com/mctlhq/mctl-api/issues/760)) ([09535fb](https://github.com/mctlhq/mctl-api/commit/09535fb062d168e5c5ecd456ed8b702e6bfc3570))
+* **api:** audit input validation refusals without leaking secret values ([48dbe91](https://github.com/mctlhq/mctl-api/commit/48dbe9110923bf91bc3d6944a99d1fe859374f98))
+* **api:** do not treat base64 padding as a secret fragment in validation-denied audit (Refs [#760](https://github.com/mctlhq/mctl-api/issues/760)) ([98b636f](https://github.com/mctlhq/mctl-api/commit/98b636fba352ec9772b683618d76c718c4417c2e))
+* **api:** orchestrator never restarts an abandoned DevLoop ([5b0aedf](https://github.com/mctlhq/mctl-api/commit/5b0aedf0882e94993b6b88f9805506660372427d))
+* **api:** record dockerfile_path in CI deploy denial audit ([5f60792](https://github.com/mctlhq/mctl-api/commit/5f607922b364f0f353540a34feedf5eb14240a55))
+* **api:** record dockerfile_path in the CI deploy denial audit ([#532](https://github.com/mctlhq/mctl-api/issues/532)) ([1b19243](https://github.com/mctlhq/mctl-api/commit/1b1924307c236dfef9e43730a668cb5d607dcf27))
+* **api:** record refusal code in a dedicated audit field, not Parameters (Refs [#760](https://github.com/mctlhq/mctl-api/issues/760)) ([486aaa4](https://github.com/mctlhq/mctl-api/commit/486aaa424ba0ed713a838507800355087564985a))
+* **api:** remove equals-only exemption from validation-denied audit scrubber (Refs [#760](https://github.com/mctlhq/mctl-api/issues/760)) ([ed5abae](https://github.com/mctlhq/mctl-api/commit/ed5abaed666127e62044e17944c33bb6088e9dcb))
+* **api:** require Authz for the decide page, clearer refusals ([79caa64](https://github.com/mctlhq/mctl-api/commit/79caa6463278b2376ef7bc04ea114c99285da399))
+* **api:** scrub secret KEY=value fragments from validation-denied audit row ([#760](https://github.com/mctlhq/mctl-api/issues/760)) ([3cb7949](https://github.com/mctlhq/mctl-api/commit/3cb7949fe82199e4c2c1478e5b847e664d96c6bd))
+* **api:** separate audit refusal codes from input parameters ([d8e379a](https://github.com/mctlhq/mctl-api/commit/d8e379aeff72fcaffc5ac0900e7d5437b23e1aa8))
+* **api:** skip whitespace-only fragments in validation-denied audit scrubber (Refs [#760](https://github.com/mctlhq/mctl-api/issues/760)) ([d97ecfc](https://github.com/mctlhq/mctl-api/commit/d97ecfc410c524ed42730e2cfa4db399f9637f84))
+* **api:** test the hook decision sequence and run the proof only behind the gate ([f4b5c11](https://github.com/mctlhq/mctl-api/commit/f4b5c1146c0068930d5720675c18d1ad64d62932))
+* **auth:** allow subject_audiences only with the sub claim ([cf894c2](https://github.com/mctlhq/mctl-api/commit/cf894c2fde1e616214f6167510fbac9533ff37c6))
+* **auth:** exact repo match and one audit row per orchestrator call ([759c276](https://github.com/mctlhq/mctl-api/commit/759c276e4c80dbbfe6f40f2a9666954dbda5c41b))
+* **auth:** refuse a padded subject_audiences value ([f708f04](https://github.com/mctlhq/mctl-api/commit/f708f0439db0d9cebba60556f3c74672bff42c9c))
+* **auth:** refuse a padded subject_audiences value ([c1b424f](https://github.com/mctlhq/mctl-api/commit/c1b424ff4b9f42d89117943c483d067a50a67d9e))
+* **bridge:** drop AUDIT_DB_URL fallback for the bridge store ([abe6c73](https://github.com/mctlhq/mctl-api/commit/abe6c73cd25b591090f4237821bde3d918aabcdd))
+* **bridge:** drop AUDIT_DB_URL fallback for the bridge store ([070d6b6](https://github.com/mctlhq/mctl-api/commit/070d6b64e16ed1b776ece98de0029f321445aa55))
+* **bridge:** enforce basket rules and test submit bindings ([#986](https://github.com/mctlhq/mctl-api/issues/986) follow-up) ([05dfc23](https://github.com/mctlhq/mctl-api/commit/05dfc23c4d3f7b9f1e4be0b7a4909e2ec3f581e7))
+* **bridge:** enforce basket rules and test submit bindings ([#995](https://github.com/mctlhq/mctl-api/issues/995) follow-up) ([9c01c5f](https://github.com/mctlhq/mctl-api/commit/9c01c5fc1d0a4a44fba6c45a84b197bbadc6eb96))
+* **bridge:** lock open commands in byte order ([3dddef3](https://github.com/mctlhq/mctl-api/commit/3dddef30a58e4b5cd20b1fa850e282e387599772))
+* **bridge:** observe expiry backlog failures and ignore shutdown cancellation ([#971](https://github.com/mctlhq/mctl-api/issues/971)) ([e09c5f8](https://github.com/mctlhq/mctl-api/commit/e09c5f8a10d7089d73597140be847b07402a062e))
+* **bridge:** open maintenance store without any DDL ([#971](https://github.com/mctlhq/mctl-api/issues/971)) ([246b72e](https://github.com/mctlhq/mctl-api/commit/246b72eebbd6a030d4fd656431c9dc6708bc58c5))
+* **bridge:** report basket server faults as internal, not invalid_document ([0aac452](https://github.com/mctlhq/mctl-api/commit/0aac452ed39030f67801a28140abbab3c58a9bff))
+* **bridge:** report basket server faults as internal, not invalid_document ([ee28143](https://github.com/mctlhq/mctl-api/commit/ee281437b0a675bd6514a1f100a3d24e06f200d5))
+* **bridge:** use DDL-free scrub and account for committed batches ([#971](https://github.com/mctlhq/mctl-api/issues/971)) ([3024c0d](https://github.com/mctlhq/mctl-api/commit/3024c0d030a4738e1fabe59492f1ff3656dafd96))
+* **ci:** fix failing required checks on issue-971-hardening-bridge-lease-token-redaction-e ([64bb10f](https://github.com/mctlhq/mctl-api/commit/64bb10ff125ca3cb3eff00ea626e9ea335940ea1))
+* **deps:** build with Go 1.26.11 / 1.27.4 (GO-2026-6859) ([a5b9ef9](https://github.com/mctlhq/mctl-api/commit/a5b9ef9cf0f880f28b841033a8b2a6d9563ce050))
+* **deps:** build with Go 1.26.11 / 1.27.4 (GO-2026-6859) ([9e03ac9](https://github.com/mctlhq/mctl-api/commit/9e03ac9cee1260a9b9a4a61e6ee25996b33010ca))
+* **glovo:** bound the live membership read and refuse a short freshness window early ([55bb50d](https://github.com/mctlhq/mctl-api/commit/55bb50d99ef854d6c7b6577e156a027f65956d35))
+* **glovo:** drop the doubled separator in unavailable reasons ([0560ae2](https://github.com/mctlhq/mctl-api/commit/0560ae21222ed0caf3731efa3d2296c727acdf90))
+* **glovo:** facade connect issues no handoff; lint and test gaps ([be92f62](https://github.com/mctlhq/mctl-api/commit/be92f6282a23172c4f4058aca7eb9870f31f53f1))
+* **glovo:** fence conditions 4 and 5 need real signals, not labels ([29661c2](https://github.com/mctlhq/mctl-api/commit/29661c2985e649b3aafcd9e4eb1d89308a0f8853))
+* **glovo:** filter terminal commands in the sweeper query, match Refusal by code ([eeea659](https://github.com/mctlhq/mctl-api/commit/eeea65940c2a84862a6df1a3af76e12de8b0bd07))
+* **glovojoin:** bind prepare to the subject's install, refresh re-issued refs ([a2c6c95](https://github.com/mctlhq/mctl-api/commit/a2c6c953aa3af4355d8a9b57e305b799903b7215))
+* **glovojoin:** close the NULL fingerprint hole and harden the join schema ([b560afc](https://github.com/mctlhq/mctl-api/commit/b560afc1a7efb93bdcc31cd8787f29e861d7e01b)), closes [#957](https://github.com/mctlhq/mctl-api/issues/957)
+* **glovo:** refuse an unfenced command permanently and release PreLock state ([8f246ce](https://github.com/mctlhq/mctl-api/commit/8f246cef5a1daa868c08bf4a91b5d2f75008dd17))
+* **glovo:** satisfy golangci-lint errcheck and gosec on the slice ([94936aa](https://github.com/mctlhq/mctl-api/commit/94936aaf6cdadfd89b924c73baaa16b8d40492a4))
+* **jcs:** bound hex4 parse to 16 bits instead of suppressing ([ae32df4](https://github.com/mctlhq/mctl-api/commit/ae32df4649c81eebc23269c7468814ec9b8cb390))
+* **loki:** bound the upstream error body read and echoed in errors ([69ef340](https://github.com/mctlhq/mctl-api/commit/69ef34033d499ae7f63008caf0a6f42499aaab2e))
+* **loki:** bound upstream error body reads and error text ([0fa8d82](https://github.com/mctlhq/mctl-api/commit/0fa8d823b7b9d51c89a8c8f707bf899d349b6945))
+* **mcp:** name the decided digest for an already approved grant ([fcfe6a9](https://github.com/mctlhq/mctl-api/commit/fcfe6a97568847a76e47ead2e583ef68cb0e43b2))
+* **workitems:** treat a typed-nil Reader as not ready in the decisions route ([26db262](https://github.com/mctlhq/mctl-api/commit/26db26259b7e4ab757706f0b21355710ddba0592))
+
+
+### Performance Improvements
+
+* **workitems:** index the spent action approval lookup ([04b1209](https://github.com/mctlhq/mctl-api/commit/04b12092fecaf4294f8537fd20699b91fa068a9f))
+* **workitems:** index the spent action approval lookup ([facd7ab](https://github.com/mctlhq/mctl-api/commit/facd7abba25ef39bf1438a0e05eca567042d73ff))
+
 ## [4.154.0](https://github.com/mctlhq/mctl-api/compare/4.153.0...4.154.0) (2026-11-03)
 
 

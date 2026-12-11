@@ -15,6 +15,8 @@
 package operations
 
 import (
+	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -49,12 +51,12 @@ func TestImplementAndShepherdServiceEnumCoversMctlAgentsServices(t *testing.T) {
 	// standalone path left to approve it. Catching that class needs the real
 	// SERVICES list, which is in another repository and not reachable from a
 	// unit test. Until something fetches it, adding a service means editing
-	// nine places here: the four ParameterDef enums in registry.go, their four
-	// mcplib.Enum mirrors in internal/mcp/server.go, and this list. The four
-	// mirrors are backstopped by TestServiceEnumsMatchRegistry, which compares
-	// the two sides value-for-value and in order, so forgetting one of those
-	// still gets you a red build. This list is the one nothing backstops: it is
-	// a fifth edit alongside the four registry enums, not a check on them.
+	// two places here: mctlAgentsServices in registry.go (every
+	// ParameterDef enum and every mcplib.Enum in internal/mcp/server.go is
+	// derived from it) and wantServices above. Derivation
+	// is enforced by TestEveryMctlAgentsServiceEnumIsDerived below. To sync with
+	// upstream, copy SERVICES from mctl-agents config/settings.py into both
+	// mctlAgentsServices and wantServices.
 	registry := NewRegistry()
 	// mctl-agents-approve and mctl-agents-reconcile duplicate the same enum
 	// (mctl-agents-investigate takes an issue_url instead of a service param,
@@ -772,4 +774,124 @@ func TestTraceparentDeclaredOnTracedAgentOperations(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestCreateTenantNameCappedAt31 pins the create-tenant name limit to the 31
+// characters that team_name accepts everywhere else (deploy, the portal's
+// Vault secrets routes). A 32-63 character tenant used to be creatable but
+// could never be deployed to or hold secrets. delete-tenant must keep
+// accepting the old 63-character range so any such tenant stays removable.
+func TestCreateTenantNameCappedAt31(t *testing.T) {
+	reg := NewRegistry()
+	create, ok := reg.Get("create-tenant")
+	if !ok {
+		t.Fatal("create-tenant operation not found in registry")
+	}
+	name := func(n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = 'a'
+		}
+		return string(b)
+	}
+	hasTenantNameError := func(errs []string) bool {
+		for _, e := range errs {
+			if len(e) >= len("tenant_name") && e[:len("tenant_name")] == "tenant_name" {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, n := range []int{2, 31} {
+		if errs := reg.ValidateInput(create, map[string]string{"tenant_name": name(n)}); hasTenantNameError(errs) {
+			t.Errorf("create-tenant rejected a %d-character name: %v", n, errs)
+		}
+	}
+	for _, n := range []int{1, 32, 63} {
+		if errs := reg.ValidateInput(create, map[string]string{"tenant_name": name(n)}); !hasTenantNameError(errs) {
+			t.Errorf("create-tenant accepted a %d-character name, want a tenant_name error", n)
+		}
+	}
+
+	// The longest name create-tenant accepts must be a valid team_name for
+	// every operation that addresses a team (deploy-service and the rest).
+	checked := 0
+	for _, op := range reg.List() {
+		for i := range op.Parameters {
+			if p := op.Parameters[i]; p.Name == "team_name" && p.Pattern != "" {
+				checked++
+				if !regexp.MustCompile(p.Pattern).MatchString(name(31)) {
+					t.Errorf("%s team_name pattern %s rejects a 31-character name create-tenant accepts", op.Name, p.Pattern)
+				}
+			}
+		}
+	}
+	if checked == 0 {
+		t.Error("no operation declares a patterned team_name; the cross-check observed nothing")
+	}
+
+	del, ok := reg.Get("delete-tenant")
+	if !ok {
+		t.Fatal("delete-tenant operation not found in registry")
+	}
+	if errs := reg.ValidateInput(del, map[string]string{"tenant_name": name(63)}); hasTenantNameError(errs) {
+		t.Errorf("delete-tenant rejected a 63-character name, want it to keep accepting existing tenants: %v", errs)
+	}
+}
+
+// TestEveryMctlAgentsServiceEnumIsDerived is the drift test for mctl-api#274:
+// every "service" parameter of every mctl-agents-* operation must carry exactly
+// the single mctlAgentsServices list (with or without the leading "" meaning
+// "all"), and that list must equal wantServices. A hand-typed enum in a new or
+// existing operation fails here instead of rejecting a valid service at runtime.
+func TestEveryMctlAgentsServiceEnumIsDerived(t *testing.T) {
+	if !reflect.DeepEqual(mctlAgentsServices, wantServices) {
+		t.Fatalf("mctlAgentsServices = %v, want %v (sync with mctl-agents SERVICES)", mctlAgentsServices, wantServices)
+	}
+	checked := 0
+	for _, op := range NewRegistry().List() {
+		if !strings.HasPrefix(op.Name, "mctl-agents-") {
+			continue
+		}
+		for _, p := range op.Parameters {
+			if p.Name != "service" || len(p.Enum) == 0 {
+				continue
+			}
+			if op.Name == "mctl-agents-single-service" {
+				// Deliberately shorter list; pinned by
+				// TestSingleServiceEnumIsScaffoldedServicesOnly.
+				continue
+			}
+			checked++
+			if !reflect.DeepEqual(p.Enum, mctlAgentsServices) && !reflect.DeepEqual(p.Enum, mctlAgentsServiceEnum) {
+				t.Errorf("operation %q service enum %v is not derived from mctlAgentsServices", op.Name, p.Enum)
+			}
+		}
+	}
+	if checked < 4 {
+		t.Fatalf("only %d mctl-agents-* service enums found; the walk is not seeing the operations", checked)
+	}
+}
+
+// TestSingleServiceEnumIsScaffoldedServicesOnly pins the single-service enum
+// to the services that have an agents/<svc> scaffold directory in mctl-agents.
+// run_service_agent.py exits with "Agent directory not found" for anything
+// else, so a wider enum would submit workflows that fail instead of returning
+// a 400 at validation.
+func TestSingleServiceEnumIsScaffoldedServicesOnly(t *testing.T) {
+	want := []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents"}
+	op, ok := NewRegistry().Get("mctl-agents-single-service")
+	if !ok {
+		t.Fatal("mctl-agents-single-service not registered")
+	}
+	for _, p := range op.Parameters {
+		if p.Name == "service" {
+			if !reflect.DeepEqual(p.Enum, want) {
+				t.Fatalf("single-service enum = %v, want %v", p.Enum, want)
+			}
+			return
+		}
+	}
+	t.Fatal("single-service has no service parameter")
 }

@@ -17,6 +17,7 @@ package audit
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +42,13 @@ type Entry struct {
 	ClientIP  string `json:"clientIp,omitempty"`
 	UserAgent string `json:"userAgent,omitempty"`
 	RequestID string `json:"requestId,omitempty"`
+	// RefusalCode is the server's typed refusal code (validation_failed,
+	// approval_content_unbound, ...) on a row written for a refused request.
+	// It is metadata about the refusal, kept outside Parameters so it can never
+	// collide with, or overwrite, a submitted parameter of the same name.
+	// "" on every other row, including all rows written before the field
+	// existed, and then omitted from JSON.
+	RefusalCode string `json:"refusalCode,omitempty"`
 	// PrincipalID is UserID's canonical principal id (prn_…) and
 	// ViaPrincipalID the relaying surface's, when a surface relayed the
 	// request (mctl-api#373). Phase 1 records them in the database only; they
@@ -72,8 +80,48 @@ const OperationSupportRequest = "support.request"
 // support-audience token minted for the MCP support tools (mctl-api#852).
 const OperationSupportTokenMint = "support.token_mint"
 
+// OperationOAuthClientRegister is the operation of the row written for every
+// successful dynamic client registration on POST /oauth/register
+// (mctl-api#200). The endpoint is unauthenticated, so the row's UserID is the
+// fixed UserOAuthRegistration, not a caller-supplied value.
+const OperationOAuthClientRegister = "oauth.client_register"
+
+// UserOAuthRegistration is the UserID of registration rows.
+const UserOAuthRegistration = "oauth-dcr"
+
 // OperationAgentScopeDenied is the operation of a scope refusal row.
 const OperationAgentScopeDenied = "agent_scope.denied"
+
+// CollabOperationPrefix starts the operation of every collaboration row.
+const CollabOperationPrefix = "collab."
+
+// CollabReader says which collaboration rows a reader of a feed may see: all of
+// them, or those that name Principal as caller, owner or recipient. The zero
+// value sees none.
+type CollabReader struct {
+	All       bool
+	Principal string
+}
+
+// Sees reports whether the reader may see e. A row of another surface is not
+// its business and is always seen.
+func (c CollabReader) Sees(e *Entry) bool {
+	if !strings.HasPrefix(e.Operation, CollabOperationPrefix) || c.All {
+		return true
+	}
+	// A reader without a principal is named by no row, not by a row that
+	// lacks one of these parameters.
+	if c.Principal == "" {
+		return false
+	}
+	// The SQL of PostgresLogger.ListFeed names the same parameters.
+	for _, key := range []string{"caller_principal", "owner_principal", "recipient_principal"} {
+		if e.Parameters[key] == c.Principal {
+			return true
+		}
+	}
+	return false
+}
 
 // SupportFilter selects support rows. At least one of Tenant and
 // ExecutionID is expected; Limit is applied as given (the caller bounds it).
@@ -92,7 +140,15 @@ type SupportReader interface {
 // Log is the interface for recording and querying audit events.
 type Log interface {
 	Log(entry Entry)
+	// LogBatch is Log for the entries of one event that is recorded in several
+	// rows: they are written together, under one bound on the whole write.
+	LogBatch(ctx context.Context, entries []Entry)
 	List(limit int) []Entry
+	// ListFeed is List for a feed shown to a reader: the collaboration rows the
+	// reader may not see are left out before the limit, so that they cannot
+	// push other rows out of it. A failed query or iteration is an error, never
+	// a shorter or empty feed.
+	ListFeed(ctx context.Context, limit int, collab CollabReader) ([]Entry, error)
 	// LookupByWorkflow returns the newest entry for the workflow. It tells
 	// "no such record" ((nil, nil)) from "could not look" ((nil, err)); a
 	// caller must never treat the second as the first (mctl-api#586).
@@ -172,6 +228,13 @@ func (l *Logger) Log(entry Entry) {
 	)
 }
 
+// LogBatch records the entries. The in-memory store cannot fail or stall.
+func (l *Logger) LogBatch(_ context.Context, entries []Entry) {
+	for i := range entries {
+		l.Log(entries[i])
+	}
+}
+
 // List returns recent audit entries, most recent first.
 func (l *Logger) List(limit int) []Entry {
 	l.mu.RLock()
@@ -190,6 +253,24 @@ func (l *Logger) List(limit int) []Entry {
 		result = append(result, l.entries[i])
 	}
 	return result
+}
+
+// ListFeed returns the most recent entries that collab sees, most recent first.
+// The in-memory store cannot fail.
+func (l *Logger) ListFeed(_ context.Context, limit int, collab CollabReader) ([]Entry, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	var out []Entry
+	for i := len(l.entries) - 1; i >= 0 && len(out) < limit; i-- {
+		e := &l.entries[i]
+		if e.Operation != OperationSupportRequest && collab.Sees(e) {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
 }
 
 // ListSupport returns support rows, newest first.

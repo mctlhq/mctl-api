@@ -30,29 +30,35 @@ import (
 
 func TestExtractStringParams(t *testing.T) {
 	args := map[string]any{
-		"team":   "billing",
-		"count":  42,
-		"flag":   true,
-		"empty":  "",
-		"action": "deploy",
+		"team":    "billing",
+		"empty":   "",
+		"count":   42,
+		"limit":   float64(5),
+		"ratio":   0.25,
+		"big":     float64(1000000),
+		"flag":    true,
+		"off":     false,
+		"ttl":     json.Number("48"),
+		"nothing": nil,
+		"obj":     map[string]any{"a": 1},
+		"list":    []any{"a"},
 	}
 	result := extractStringParams(args)
 
-	if result["team"] != "billing" {
-		t.Errorf("team: got %q, want billing", result["team"])
+	want := map[string]string{
+		"team": "billing", "empty": "", "count": "42", "limit": "5",
+		"ratio": "0.25", "big": "1000000", "flag": "true", "off": "false", "ttl": "48",
 	}
-	if result["action"] != "deploy" {
-		t.Errorf("action: got %q, want deploy", result["action"])
+	for k, w := range want {
+		if got, ok := result[k]; !ok || got != w {
+			t.Errorf("%s: got %q (present=%v), want %q", k, got, ok, w)
+		}
 	}
-	if result["empty"] != "" {
-		t.Errorf("empty: got %q, want empty string", result["empty"])
-	}
-	// Non-string values should be dropped.
-	if _, ok := result["count"]; ok {
-		t.Error("non-string int value should be dropped")
-	}
-	if _, ok := result["flag"]; ok {
-		t.Error("non-string bool value should be dropped")
+	// Non-scalars have no faithful single-string form and stay dropped.
+	for _, k := range []string{"nothing", "obj", "list"} {
+		if _, ok := result[k]; ok {
+			t.Errorf("%s: non-scalar value should be dropped", k)
+		}
 	}
 }
 
@@ -956,7 +962,9 @@ var operationToTool = map[string]string{
 	"retire-service":             "mctl_retire_service",
 	"delete-tenant":              "mctl_delete_tenant",
 	"rollback-service":           "mctl_rollback_service",
+	"rollback-revision":          "mctl_rollback_revision",
 	"preview-deploy":             "mctl_create_preview",
+	"promote-deployment":         "mctl_promote_deployment",
 	"preview-delete":             "mctl_delete_preview",
 	"add-custom-domain":          "mctl_add_custom_domain",
 	"remove-custom-domain":       "mctl_remove_custom_domain",
@@ -974,9 +982,11 @@ var operationToTool = map[string]string{
 // serviceEnumOperationToTool maps the four DevLoop operations whose
 // `service` parameter carries an Enum to the MCP tool that mirrors it.
 // mctl-agents-single-service is intentionally excluded (a deliberately
-// shorter, unrelated list of eight rotating service-agent targets) and
-// mctl-agents-incidents is intentionally excluded (its `service` parameter
-// has no Enum at all) — see TestServiceEnumsMatchRegistry.
+// shorter, unrelated list of seven rotating service-agent targets) and
+// mctl-agents-incidents is intentionally excluded (its registry `service`
+// parameter does carry an Enum, but mctl_trigger_incident_responder exposes
+// no `service` argument, so there is nothing to mirror) — see
+// TestServiceEnumsMatchRegistry.
 var serviceEnumOperationToTool = map[string]string{
 	"mctl-agents-implement": "mctl_trigger_implementer",
 	"mctl-agents-shepherd":  "mctl_trigger_shepherd",
@@ -1771,6 +1781,39 @@ func TestToolGetDevLoopApproval_ReadsTheGrantByIssueURL(t *testing.T) {
 	}
 	if gotMethod != http.MethodGet || gotPath != "/api/v1/agents/dev-loop/dev-loop-mctlhq-mctl-telegram-296/approval" {
 		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+}
+
+// decide_url reaches the model unchanged, and both DevLoop tools tell the
+// model to hand it to the person rather than decide (mctl-api#964), and that
+// the approve tool is refused to decide without the break-glass.
+func TestToolGetDevLoopApproval_HandsOverTheDecideURL(t *testing.T) {
+	grant := `{"workflow_id":"w","approval":{"id":"aar_1","state":"pending"},"decide_url":"https://api.example/devloop/decide/w?cd=d&grant=aar_1&xd=c"}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(grant))
+	}))
+	defer backend.Close()
+	result := callToolGetDevLoopApproval(t, backend.URL, map[string]any{"workflow_id": "w"})
+	if result.IsError || toolResultText(t, result) != grant {
+		t.Fatalf("result = %+v", result.Content)
+	}
+
+	srv := NewServer(backend.URL, "test-token")
+	get, _ := srv.toolGetDevLoopApproval()
+	approve, _ := srv.toolApproveDevLoop()
+	for _, tc := range []struct {
+		tool  string
+		desc  string
+		needs []string
+	}{
+		{"mctl_get_dev_loop_approval", get.Description, []string{"decide_url", "give it to them", "second factor", "decide_page_required", "do not call it on your own initiative", "relay"}},
+		{"mctl_approve_dev_loop", approve.Description, []string{"decide_url", "does not decide a DevLoop approval", "decide_page_required", "DEVLOOP_BEARER_APPROVE_ENABLED", "never relay", "second factor"}},
+	} {
+		for _, n := range tc.needs {
+			if !strings.Contains(tc.desc, n) {
+				t.Errorf("%s description lacks %q", tc.tool, n)
+			}
+		}
 	}
 }
 

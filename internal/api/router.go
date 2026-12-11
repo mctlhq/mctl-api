@@ -29,6 +29,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/agentregistry"
 	"github.com/mctlhq/mctl-api/internal/alerts"
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/decisions"
 	"github.com/mctlhq/mctl-api/internal/delegation"
@@ -41,6 +42,7 @@ import (
 	mctlmcp "github.com/mctlhq/mctl-api/internal/mcp"
 	"github.com/mctlhq/mctl-api/internal/openapi"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/reviewstore"
 	"github.com/mctlhq/mctl-api/internal/roadmap"
 	"github.com/mctlhq/mctl-api/internal/securityfindings"
@@ -53,7 +55,10 @@ import (
 
 // Options holds all dependencies for the API router.
 type Options struct {
-	Signup                        *SignupOptions
+	Signup *SignupOptions
+	// GlovoC2KillSwitch mounts the admin route that flips the mctl-glovo
+	// runtime kill switch; nil leaves it unmounted (404).
+	GlovoC2KillSwitch             *GlovoC2KillSwitch
 	CustomerDeletion              *CustomerDeletionOptions
 	CustomerTenantDeletionPending func(context.Context, string) (bool, error)
 
@@ -99,6 +104,31 @@ type Options struct {
 	// DeployPlans stores immutable deploy plans (POST /deploy/plan). Nil
 	// answers 503 deploy_plan_store_unavailable.
 	DeployPlans DeployPlanStore
+	// ReleaseGrants mounts the release grant routes (mctl-api#1022). Nil, or
+	// without a resolver or repositories, leaves them unmounted.
+	ReleaseGrants *ReleaseGrantOptions
+	// ReleaseWindows mounts the release window routes (sync-window write
+	// path, S1). Nil, or without a head reader, leaves them unmounted.
+	ReleaseWindows *ReleaseWindowOptions
+	// CloudflareApply mounts the cloudflare-apply grant on
+	// POST /api/v1/release/grants (kind cloudflare-apply) and its execute
+	// route. Nil leaves that kind unmounted. The approval page also needs
+	// ReleaseApproval.
+	CloudflareApply *CloudflareApplyOptions
+	// ReleaseApproval is the release approval page (mctl-api#1022 S2), the
+	// only place a release grant is decided. Mounted only when complete and
+	// ReleaseGrants is enabled.
+	ReleaseApproval *ReleaseApprovalPageOptions
+	// GlovoAccessSelf is the Glovo access page for the person asking
+	// (mctl-glovo#82): consent and access request in a browser, behind a
+	// Google sign-in of its own ZITADEL client. Nil or incomplete, outside
+	// principal mode, or without the access store: the routes are not
+	// mounted.
+	GlovoAccessSelf *GlovoAccessSelfPageOptions
+	// DeployRecords keeps one record per applied plan (mctl-api#1047). Nil
+	// refuses every apply before its grant is spent, and answers
+	// GET /deploy/deployments/{id} with 503.
+	DeployRecords DeployRecordStore
 	// DeployGitops reads a service's values and the checkout revision for
 	// deploy plans. Nil answers 503 deploy_gitops_unavailable.
 	DeployGitops DeployPlanGitops
@@ -125,9 +155,25 @@ type Options struct {
 	// IdentityLink configures explicit identity linking (mctl-api#435,
 	// handlers_identity_link.go). Nil disables it (503).
 	IdentityLink *IdentityLinkOptions
+	// DevLoopDecide configures the DevLoop decide page (mctl-api#964,
+	// handlers_devloop_decide.go). Nil disables it (503).
+	DevLoopDecide *DevLoopDecideOptions
+	// GlovoBasketApproval configures the Glovo basket approval page
+	// (mctl-api#1006, glovo_basket_approval_page.go). Its routes are mounted
+	// only when it is complete; nil keeps them unmounted (404).
+	GlovoBasketApproval *GlovoBasketApprovalPageOptions
+	// DeployApproval configures the deploy approval page (mctl-api#1026,
+	// deploy_approval_page.go), the only place a deploy.apply grant is
+	// decided. Its routes are mounted only when it is complete.
+	DeployApproval *DeployApprovalPageOptions
 	// OAuthUpstream is where /oauth/authorize signs people in
 	// (OAUTH_UPSTREAM, mctl-api#467); the zero value is GitHub.
 	OAuthUpstream OAuthUpstreamMode
+	// GlovoGoogleOnly is the Google-only guard on the Glovo resources
+	// (GLOVO_GOOGLE_ONLY_MODE, oauth_glovo_google_only.go). The zero value
+	// is off; shadow logs what the guard would decide and refuses nothing;
+	// enforce admits only a Google customer sign-in on those resources.
+	GlovoGoogleOnly GlovoGoogleOnlyMode
 	// OAuthZitadel configures the ZITADEL upstream; nil keeps it off.
 	OAuthZitadel *OAuthZitadelOptions
 	// SurfaceZitadel configures POST /api/v1/surface-principals/zitadel;
@@ -148,6 +194,16 @@ type Options struct {
 	// equal to or ending in "."+PlatformDomain are rejected by AddDomain —
 	// those stay GitOps-only via ingress.hosts. Defaults to "mctl.ai" when empty.
 	PlatformDomain string
+	// PlatformImageOrg is the GitHub organization whose GHCR namespace the
+	// platform builds tenant images into (ghcr.io/<org>/<service>). A preview
+	// onboard plan names it as the image repository; empty refuses onboard
+	// plans rather than guess one.
+	PlatformImageOrg string
+	// PromoteTenants are the workspaces that may promote a verified preview
+	// to production (mctl-api#1049). Until the MCP gateway restricts who may
+	// call the tool at all, this is only the platform's own. Empty enables
+	// nobody.
+	PromoteTenants []string
 	// ErpactDeployer is the ERPact site-deployer client (mctl-api#486). A
 	// temporary, tenant-`erpact`-only stopgap: nil makes every
 	// /api/v1/tenants/erpact/sites* route 503, which is also how the feature
@@ -176,6 +232,18 @@ type Options struct {
 	// free-text approver relay on mctl-agents-approve, audited per use as
 	// approver.legacy_relay; true refuses it.
 	LegacyApproverDisabled bool
+	// DevLoopBearerApproveEnabled is DEVLOOP_BEARER_APPROVE_ENABLED, the
+	// break-glass of the DevLoop decide-page-only rule (owner decision
+	// 2026-11-18). The zero value refuses every bearer-token decision of a
+	// DevLoop approval -- POST /agents/dev-loop/{id}/approve deciding a
+	// pending grant or recording a legacy approval, and an approve of an
+	// mctl-agents-approve grant on POST /action-approvals/{id}/decision, and
+	// a direct (non-grant) POST /operations/mctl-agents-approve/execute,
+	// which the MCP tool mctl_trigger_approve calls --
+	// with 403 decide_page_required: a bearer token is also held by AI
+	// clients, so only the decide page's fresh second-factor sign-in proves
+	// a person decided. True restores the bearer decision.
+	DevLoopBearerApproveEnabled bool
 	// TenantAuthzMode is TENANT_AUTHZ_MODE (mctl-api#377). The zero value
 	// behaves as legacy; shadow also compares the principal-keyed decision
 	// (tenantAuthzShadow) without acting on it.
@@ -263,6 +331,33 @@ type Options struct {
 	// WorkItems is the workitem/v1 store (mctl-api#349). Optional — nil makes
 	// every /api/v1/work-items route answer 503.
 	WorkItems *workitems.Store
+	// GlovoApprovals is the Glovo order-approval ledger the owner decision
+	// route uses (mctl-api#989). Nil means no owner can decide: the route
+	// answers the uniform 403 it always gave a non-admin.
+	GlovoApprovals GlovoApprovalDecisions
+	// GlovoBasket is the dark, host-routed Glovo basket MCP (mctl-api#1006);
+	// nil, or any field unset, mounts nothing.
+	GlovoBasket *GlovoBasketRoutes
+	// Connect is the Agent Connect surface on the reserved host
+	// connect.mctl.ai (mctl-api#1236); nil means not ready, and the host
+	// answers 503 connect_unavailable.
+	Connect *ConnectRoutes
+	// CollabStore is the collaboration store (mctl-api#1237). With Connect
+	// set and Connect.Collab nil, the collaboration REST handler is mounted
+	// into the Connect router's Collab slot. Nil mounts nothing.
+	CollabStore CollabStore
+	// CollabSnapshots serves the published-snapshot routes of the
+	// collaboration surface (mctl-api#1231). Nil mounts none. It has no effect
+	// without CollabStore.
+	CollabSnapshots collab.SnapshotService
+	// CollabInbox serves the question-inbox routes of the collaboration
+	// surface (mctl-api#1232). Nil mounts none. It has no effect without
+	// CollabStore.
+	CollabInbox collab.InboxService
+	// CollabPages configures the trusted decide pages of Agent Connect
+	// (mctl-api#1238). With Connect set and Connect.Pages nil, and every
+	// field complete, the pages are mounted into the Connect router.
+	CollabPages *CollabPagesOptions
 	// IssueWorkItemTenant is the tenant whose work item a submitted
 	// issue-investigator run is recorded on when the caller names none. ""
 	// means DefaultIssueWorkItemTenant.
@@ -290,6 +385,40 @@ type Options struct {
 	// strongest allowed verification. A provider's authority comes from
 	// here and from its token, never from a request body.
 	SecurityProviders map[string]auth.SecurityProviderConfig
+	// BridgeEnabled turns on the /api/v1/bridge routes (MCTL_BRIDGE_ENABLED,
+	// mctl-api#962). Off by default: the routes answer 404.
+	BridgeEnabled bool
+	// Bridge is the command-bridge store. With BridgeEnabled and a nil Bridge
+	// the routes answer 503.
+	Bridge BridgeService
+	// BridgeProviders is the server-side bridge-provider configuration
+	// (MCTL_BRIDGE_PROVIDERS), keyed by ref: the tenant upper bound of each.
+	BridgeProviders map[string]auth.BridgeProviderConfig
+	// GlovoAllowlist writes the Glovo pilot allowlist (GLOVO_ENABLED, the
+	// glovo store). Nil makes the allowlist routes answer 503.
+	GlovoAllowlist GlovoAllowlist
+	// GlovoControl configures the internal Glovo control routes (mctl-api#985):
+	// dispatch, cancel and the two reads of the DevLoop control worker. Nil,
+	// a closed build gate or MCTL_GLOVO_CONTROL_ENABLED unset leaves them
+	// unmounted (404).
+	GlovoControl *GlovoControlRoutes
+	// GlovoJoin configures the Glovo join facade routes (mctl-api#957): the
+	// nine routes under /api/v1/assistants/glovo/v1alpha1. Nil, or Enabled
+	// false (GLOVO_JOIN_ENABLED), leaves them unmounted (404).
+	GlovoJoin *GlovoJoinRoutes
+	// GlovoBasketJoin configures the basket join API for the separate Glovo
+	// basket service: /api/v1/assistants/glovo-basket/v1. Nil, or not fully
+	// configured (GLOVO_BASKET_JOIN_ENABLED and the service identity), leaves
+	// it unmounted (404).
+	GlovoBasketJoin *GlovoBasketJoinRoutes
+	// GlovoConsent configures the Glovo link consent routes (mctl-glovo
+	// epic #11, C2-1c): dark unless cmd/api builds it from
+	// GLOVO_CONSENT_ENABLED and every dependency.
+	GlovoConsent *GlovoConsentRoutes
+	// Glovo configures the synthetic Glovo connection routes (mctl-api#961):
+	// facade, tenant installation and worker. Nil, or Enabled false, makes
+	// every one of them answer 503 not_ready.
+	Glovo *GlovoRoutes
 	// CodeScanningWebhookSecret is the dedicated HMAC secret of
 	// POST /api/v1/security/webhooks/github-code-scanning (mctl-api#802). It
 	// must be at least CodeScanningMinSecretLen long and differ from
@@ -306,7 +435,8 @@ type Options struct {
 	Decisions *decisions.Store
 	// ReviewStore is the durable review-receipt store (mctl-api#897).
 	// Optional — nil makes every /api/v1/review-* route answer 503.
-	ReviewStore *reviewstore.Store
+	ReviewStore    *reviewstore.Store
+	ProposalReview *proposalreview.Service
 	// ReviewWorkerIngestEnabled opens POST /api/v1/review-receipts to
 	// review-scoped agent run tokens (mctl-api#917). Default false: the route
 	// answers 501 and reads no body.
@@ -379,21 +509,84 @@ type Options struct {
 type Handlers struct {
 	opts           Options
 	identityLink   *identityLinker
+	devLoopDecide  *devLoopDecider
 	oauthZitadel   *oauthZitadel
 	surfaceZitadel *surfaceZitadel
 	// principalSets memoizes shadow mode's principal-keyed tenant sets;
 	// nil reads the checkout on every comparison.
 	principalSets *principalSetCache
+	// glovoBasketApproval is the basket approval page; nil when not mounted.
+	glovoBasketApproval *basketDecider
+	// deployApproval is the deploy approval page; nil when not mounted.
+	deployApproval *deployDecider
+	// releaseApproval is the release approval page; nil when not mounted.
+	releaseApproval *releaseDecider
+	// glovoAccessApproval is the Glovo access decision page; nil when not
+	// mounted.
+	glovoAccessApproval *glovoAccessDecider
+	// glovoAccessSelf is the Glovo access page for the person asking; nil
+	// when not configured (routes unmounted).
+	glovoAccessSelf *glovoAccessSelf
+	// releaseWindowApproval is the release window approval page; nil when not mounted.
+	releaseWindowApproval *windowDecider
+	// cloudflareApplyApproval is the cloudflare-apply grant page; nil when not mounted.
+	cloudflareApplyApproval *cloudflareApplyDecider
 }
 
 // NewRouter creates the HTTP router with all API routes.
 func NewRouter(opts Options) http.Handler {
 	h := &Handlers{opts: opts}
+	if opts.Connect != nil && opts.Connect.Collab == nil && opts.CollabStore != nil {
+		// Copy, so the caller's ConnectRoutes is not mutated.
+		c := *opts.Connect
+		c.Collab = h.collabRoutes(opts.CollabStore)
+		opts.Connect = &c
+		h.opts = opts
+	}
+	if opts.Connect != nil && opts.Connect.Pages == nil && opts.CollabPages.enabled() {
+		c := *opts.Connect
+		c.Pages = h.collabPageRoutes()
+		opts.Connect = &c
+		h.opts = opts
+	}
 	if opts.TenantAuthzMode == TenantAuthzShadow {
 		h.principalSets = newPrincipalSetCache(principalSetCacheTTL)
 	}
 	if opts.IdentityLink != nil {
 		h.identityLink = newIdentityLinker(opts.IdentityLink)
+	}
+	if opts.DevLoopDecide != nil {
+		h.devLoopDecide = newDevLoopDecider(opts.DevLoopDecide)
+	}
+	if opts.GlovoBasketApproval.enabled() {
+		h.glovoBasketApproval = newBasketDecider(opts.GlovoBasketApproval)
+	}
+	if opts.DeployApproval.enabled() && opts.WorkItems != nil && opts.DeployPlans != nil {
+		h.deployApproval = newDeployDecider(opts.DeployApproval)
+	}
+	if opts.ReleaseApproval.enabled() && opts.ReleaseGrants.enabled() && opts.WorkItems != nil {
+		h.releaseApproval = newReleaseDecider(opts.ReleaseApproval)
+	}
+	// The Glovo access page shares the release page's configuration too and
+	// needs the access store.
+	if opts.ReleaseApproval.enabled() && opts.GlovoConsent.accessMounted() {
+		h.glovoAccessApproval = newGlovoAccessDecider(opts.ReleaseApproval)
+	}
+	// The self page has its own client and needs the access store and
+	// principal mode: it acts on the principal the sign-in resolves to.
+	if opts.GlovoAccessSelf.enabled() && opts.GlovoConsent.accessMounted() && opts.TenantAuthzMode == TenantAuthzPrincipal {
+		h.glovoAccessSelf = newGlovoAccessSelf(opts.GlovoAccessSelf)
+	}
+	// The window page shares the release page's configuration (client,
+	// deciders, required amr) and needs the window routes as well.
+	if opts.ReleaseApproval.enabled() && opts.ReleaseWindows.enabled() && opts.WorkItems != nil {
+		h.releaseWindowApproval = newWindowDecider(opts.ReleaseApproval)
+	}
+	// The cloudflare-apply page shares the release page's ZITADEL client,
+	// deciders and required amr. Its own callback has to be registered on
+	// that client.
+	if opts.ReleaseApproval.enabled() && opts.CloudflareApply.enabled() && opts.WorkItems != nil {
+		h.cloudflareApplyApproval = newCloudflareApplyDecider(opts.ReleaseApproval)
 	}
 	if opts.OAuthZitadel != nil {
 		h.oauthZitadel = &oauthZitadel{opts: opts.OAuthZitadel, lazyOIDCProvider: lazyOIDCProvider{issuer: opts.OAuthZitadel.Issuer}}
@@ -477,6 +670,69 @@ func NewRouter(opts Options) http.Handler {
 		r.Get(linkStartPath, h.handleIdentityLinkStart)
 		r.Get(linkCallbackPath, h.handleIdentityLinkCallback)
 		r.Post(linkConfirmPath, h.handleIdentityLinkConfirm)
+		// DevLoop decide page (mctl-api#964). Public like linking: the
+		// person signs in inside the flow, and only then may decide.
+		r.Post(decideStartPath, h.handleDevLoopDecideStart)
+		r.Get(decideCallbackPath, h.handleDevLoopDecideCallback)
+		r.Post(decideConfirmPath, h.handleDevLoopDecideConfirm)
+		r.Get(decidePathPrefix+"{workflow_id}", h.handleDevLoopDecidePage)
+		// Glovo basket approval page (mctl-api#1006): dark unless
+		// configured; the owner signs in inside the flow, like above.
+		if h.glovoBasketApproval != nil {
+			r.Post(basketStartPath, h.handleGlovoBasketApprovalStart)
+			r.Get(basketCallbackPath, h.handleGlovoBasketApprovalCallback)
+			r.Post(basketConfirmPath, h.handleGlovoBasketApprovalConfirm)
+			r.Get(basketPagePrefix+"{approval_ref}", h.handleGlovoBasketApprovalPage)
+		}
+		// Deploy approval page (mctl-api#1026): dark unless configured.
+		if h.deployApproval != nil {
+			r.Post(deployStartPath, h.handleDeployApprovalStart)
+			r.Get(deployCallbackPath, h.handleDeployApprovalCallback)
+			r.Post(deployConfirmPath, h.handleDeployApprovalConfirm)
+			r.Get(deployPagePrefix+"{approval_ref}", h.handleDeployApprovalPage)
+		}
+		// Release approval page (mctl-api#1022 S2): dark unless configured.
+		if h.releaseApproval != nil {
+			r.Post(releaseStartPath, h.handleReleaseApprovalStart)
+			r.Get(releaseCallbackPath, h.handleReleaseApprovalCallback)
+			r.Post(releaseConfirmPath, h.handleReleaseApprovalConfirm)
+			r.Get(releasePagePrefix+"{approval_ref}", h.handleReleaseApprovalPage)
+		}
+		// Glovo access decision page (mctl-glovo#82 stage B): dark unless
+		// configured. Own callback path, cookie and flow kinds.
+		if h.glovoAccessApproval != nil {
+			r.Post(glovoAccessStartPath, h.handleGlovoAccessStart)
+			r.Get(glovoAccessCallbackPath, h.handleGlovoAccessCallback)
+			r.Post(glovoAccessConfirmPath, h.handleGlovoAccessConfirm)
+			r.Get(glovoAccessLinkPath, h.handleGlovoAccessLink)
+			r.Get(glovoAccessPagePrefix+"{principal_id}", h.handleGlovoAccessPage)
+		}
+		// Glovo access page for the person asking (mctl-glovo#82): dark
+		// unless configured. Own client, callback path, cookie and flow
+		// kinds. The decision page lives under /glovo/access-approvals/.
+		if h.glovoAccessSelf != nil {
+			r.Get(glovoAccessSelfPath, h.handleGlovoAccessSelfPage)
+			// Dedicated per-address limit, per process. The other page start
+			// routes stay on the shared group bucket.
+			r.With(h.glovoAccessSelf.startLimit()).Post(glovoAccessSelfStartPath, h.handleGlovoAccessSelfStart)
+			r.Get(glovoAccessSelfCallbackPath, h.handleGlovoAccessSelfCallback)
+			r.Post(glovoAccessSelfConfirmPath, h.handleGlovoAccessSelfConfirm)
+		}
+		// Release window approval page (sync-window write path, S2): dark
+		// unless configured. Own callback path, cookie and flow kinds.
+		if h.releaseWindowApproval != nil {
+			r.Post(releaseWindowStartPath, h.handleReleaseWindowApprovalStart)
+			r.Get(releaseWindowCallbackPath, h.handleReleaseWindowApprovalCallback)
+			r.Post(releaseWindowConfirmPath, h.handleReleaseWindowApprovalConfirm)
+			r.Get(releaseWindowPagePrefix+"{approval_ref}", h.handleReleaseWindowApprovalPage)
+			r.Get(releaseWindowRemovalPagePrefix+"{approval_ref}", h.handleReleaseWindowRemovalApprovalPage)
+		}
+		if h.cloudflareApplyApproval != nil {
+			r.Post(cloudflareApplyStartPath, h.handleCloudflareApplyApprovalStart)
+			r.Get(cloudflareApplyCallbackPath, h.handleCloudflareApplyApprovalCallback)
+			r.Post(cloudflareApplyConfirmPath, h.handleCloudflareApplyApprovalConfirm)
+			r.Get(cloudflareApplyPagePrefix+"{approval_ref}", h.handleCloudflareApplyApprovalPage)
+		}
 	})
 	r.Group(func(r chi.Router) {
 		// Keyed by IP, so every process of one desktop MCP client shares the
@@ -528,10 +784,22 @@ func NewRouter(opts Options) http.Handler {
 		if opts.AuthMiddleware != nil {
 			r.Use(opts.AuthMiddleware)
 		}
-		// A support-audience token reaches only the routes mctl-support
-		// relays. First, so no other gate sees it on a route it may not
+		// A Glovo-audience token reaches no route in this slice. A
+		// support-audience token reaches only the routes mctl-support
+		// relays. Both gates run first, so no other gate sees it on a route it may not
 		// reach; this group also mounts /mcp.
+		r.Use(h.connectAudienceGate)
+		r.Use(h.glovoAudienceGate)
 		r.Use(h.supportAudienceGate)
+		// The Glovo join facade reaches only the join prefix, and nothing else
+		// reaches the join prefix (mctl-api#957).
+		r.Use(h.glovoJoinGate)
+		// The basket service reaches only the basket join prefix, and
+		// nothing else reaches that prefix.
+		r.Use(h.glovoBasketJoinGate)
+		// The Glovo consent reader reaches only the consent read prefix, and
+		// nothing else reaches that prefix.
+		r.Use(h.glovoConsentGate)
 		// A surface principal's ceiling counts every call it makes, so it
 		// runs before the gate: the gate turns a relay call into the linked
 		// human, and a refused relay still costs a link lookup.
@@ -574,6 +842,15 @@ func NewRouter(opts Options) http.Handler {
 		// A security provider reaches the observation ingest route and
 		// nothing else (mctl-api#774).
 		r.Use(securityProviderGate)
+		// A bridge provider reaches the bridge routes and nothing else
+		// (mctl-api#962).
+		r.Use(bridgeProviderGate)
+		// The Glovo worker reaches the worker routes and nothing else
+		// (mctl-api#961).
+		r.Use(h.glovoWorkerGate)
+		// The Glovo control worker reaches the four control routes and
+		// nothing else (mctl-api#985).
+		r.Use(h.glovoControlWorkerGate)
 		// The registry publisher reaches the registry publication routes and
 		// nothing else (mctlhq/mctl-agents#470).
 		r.Use(registryPublisherGate)
@@ -583,6 +860,9 @@ func NewRouter(opts Options) http.Handler {
 		// A GitHub Actions principal reaches the deploy route and nothing
 		// else (mctl-api#530).
 		r.Use(ciPrincipalGate)
+		// The orchestrator DevLoop principal starts and reads DevLoops for
+		// allowed repositories and nothing else (mctl-api#963).
+		r.Use(h.orchestratorDevLoopGate)
 
 		// Global rate limit: 300 requests/minute per user (fallback to per-IP).
 		// Loopback is skipped so MCP's in-process REST to localhost:8080 does
@@ -590,12 +870,12 @@ func NewRouter(opts Options) http.Handler {
 		// not used on this group; Traefik cannot spoof RemoteAddr as loopback.
 		// The write 20/min group below does NOT skip loopback — MCP deploys
 		// must still be throttled.
-		r.Use(skipLoopbackRateLimit(httprate.Limit(300, 1*time.Minute, httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
+		r.Use(h.skipGlovoBasketServiceRateLimit(skipGlovoFacadeRateLimit(skipLoopbackRateLimit(httprate.Limit(300, 1*time.Minute, httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
 			if user := auth.UserFromContext(r.Context()); user != nil {
 				return "user:" + rateLimitSubject(r, user), nil
 			}
 			return keyByTrustedIP(r)
-		}))))
+		}))))))
 		// Shadow comparison of tenant authorization (mctl-api#377). After
 		// every gate that substitutes a relayed or delegated human, so the
 		// caller compared is the one the handlers authorize, and after the
@@ -610,6 +890,12 @@ func NewRouter(opts Options) http.Handler {
 			r.Post("/admin/signup/requests/{id}/decision", h.DecideSignupRequest)
 			r.Get("/admin/signup/capacity", h.GetSignupCapacity)
 			r.Post("/admin/signup/capacity", h.SetSignupCapacity)
+			if opts.GlovoC2KillSwitch.mounted() {
+				r.Post(glovoC2KillSwitchPath, h.SetGlovoC2KillSwitch)
+			}
+			if opts.GlovoConsent.accessMounted() {
+				r.Get(glovoAccessAdminPath, h.ListGlovoAccessRequests)
+			}
 			r.Post("/surface-principals/signup-claim", h.ClaimSignup)
 			r.Post("/internal/customer-deletions/{tenant}/{principal}/cancel", h.CancelCustomerDeletion)
 			r.Post("/internal/customer-deletions/{tenant}/{principal}/{stage}", h.AdvanceCustomerDeletion)
@@ -631,7 +917,28 @@ func NewRouter(opts Options) http.Handler {
 			r.Get("/deploy/analyze", h.DeployAnalyze)
 			r.Get("/deploy/bindings", h.DeployBindings)
 			r.Post("/deploy/plan", h.DeployPlan)
+			r.Post("/deploy/promote", h.DeployPromote)
+			r.Post("/deploy/rollback", h.DeployRollback)
 			r.Get("/deploy/plans/{id}", h.GetDeployPlan)
+			r.Post("/deploy/plans/{id}/approval", h.RequestDeployApproval)
+			r.Post("/deploy/apply", h.DeployApply)
+			if h.opts.WorkItems != nil && (h.opts.ReleaseGrants.enabled() || h.opts.CloudflareApply.enabled()) {
+				r.Post("/release/grants", h.RequestReleaseGrant)
+				if h.opts.ReleaseGrants.enabled() {
+					r.Get("/release/grants", h.ListReleaseGrants)
+				}
+				if h.opts.CloudflareApply.enabled() {
+					r.Post("/release/grants/{approval_id}/execute", h.ExecuteCloudflareApplyGrant)
+				}
+			}
+			if h.opts.ReleaseWindows.enabled() && h.opts.WorkItems != nil {
+				r.Post("/release/windows", h.RequestReleaseWindow)
+				r.Get("/release/windows", h.ListReleaseWindows)
+				r.Post("/release/windows/{approval_id}/execute", h.ExecuteReleaseWindow)
+				r.Post("/release/window-removals", h.RequestReleaseWindowRemoval)
+				r.Post("/release/window-removals/{approval_id}/execute", h.ExecuteReleaseWindowRemoval)
+			}
+			r.Get("/deploy/deployments/{id}", h.GetDeployment)
 			r.Get("/status/{team}/{app}", h.GetServiceStatus)
 			r.Get("/workflows", h.ListWorkflows)
 			r.Get("/workflows/{name}", h.GetWorkflow)
@@ -728,6 +1035,9 @@ func NewRouter(opts Options) http.Handler {
 			// Read-only asset index and CI-equivalent preflight (mctl-api#748).
 			// Static segments win over {name}; no eligibility semantics.
 			r.Get("/agent-assets", h.ListAgentAssets)
+			// Argo CD sync windows, read-only and admin-only. Windows are
+			// written only through a gitops PR (AppProject spec.syncWindows).
+			r.Get("/sync-windows", h.GetSyncWindows)
 			r.Get("/agents/{name}/preflight", h.PreflightAgent)
 			r.Post("/agents/{name}/bindings/rollback", h.RollbackBinding)
 			r.Get("/agents/{name}/bindings/{revision}", h.GetBinding)
@@ -843,6 +1153,94 @@ func NewRouter(opts Options) http.Handler {
 				r.Post("/security/observations", h.IngestSecurityObservations)
 			})
 
+			// Command bridge (mctl-api#962): dark unless MCTL_BRIDGE_ENABLED.
+			// Provider principals only, with a per-provider limiter.
+			if opts.BridgeEnabled {
+				r.Route("/bridge", func(r chi.Router) {
+					r.Use(requireBridgeProvider)
+					r.Use(httprate.Limit(bridgeClaimPerMin, 1*time.Minute, httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
+						if user := auth.UserFromContext(r.Context()); user != nil {
+							return "bridge:" + user.ID, nil
+						}
+						return keyByTrustedIP(r)
+					})))
+					r.Post("/commands/claim", h.BridgeClaim)
+					r.Post("/commands/{command_id}/result", h.BridgeResult)
+					r.Post("/commands/{command_id}/write-permit", h.BridgeWritePermit)
+				})
+			}
+
+			// Glovo control routes (mctl-api#985): dark. Mounted only when the
+			// build gate is open and MCTL_GLOVO_CONTROL_ENABLED is set; the
+			// control-worker principal only.
+			if opts.GlovoControl.mounted() {
+				r.Route("/internal/glovo", func(r chi.Router) {
+					r.Use(requireGlovoControlWorker)
+					r.Post("/orders/{order_ref}/dispatch", h.GlovoControlDispatch)
+					r.Post("/orders/{order_ref}/cancel", h.GlovoControlCancel)
+					r.Get("/commands/{command_id}", h.GlovoControlReadCommand)
+					r.Get("/approvals/{approval_ref}", h.GlovoControlReadApproval)
+				})
+			}
+
+			// Glovo join facade (mctl-api#957): dark. Mounted only when
+			// GLOVO_JOIN_ENABLED is set. The facade principal is confined to
+			// this prefix by glovoJoinGate; the routes carry their own
+			// limiters (60/10 per subject, 600 aggregate), so the global
+			// per-principal limiter above skips the facade.
+			if opts.GlovoJoin.mounted() {
+				r.Mount(glovoJoinMount, opts.GlovoJoin.handler())
+			}
+			// Glovo basket join (the basket service split): dark. Mounted
+			// only when GLOVO_BASKET_JOIN_ENABLED and the one service
+			// identity are configured; glovoBasketJoinGate confines both
+			// directions, the routes carry their own limiters.
+			if opts.GlovoBasketJoin.mounted() {
+				r.Mount(glovoBasketJoinMount, opts.GlovoBasketJoin.Handler)
+			}
+
+			// Glovo link consent (mctl-glovo epic #11, C2-1c): dark. The
+			// human routes act on the caller's own principal only; the read
+			// prefix is the consent reader's alone (glovoConsentGate).
+			if opts.GlovoConsent.mounted() {
+				r.Get(glovoConsentHumanPath, h.GetGlovoLinkConsent)
+				r.Put(glovoConsentHumanPath, h.PutGlovoLinkConsent)
+				r.Delete(glovoConsentHumanPath, h.DeleteGlovoLinkConsent)
+				r.Get(glovoConsentMount+"/principals/{principal_id}", h.ReadGlovoLinkConsent)
+				if opts.GlovoConsent.accessMounted() {
+					r.Get(glovoAccessHumanPath, h.GetGlovoAccessRequest)
+					r.Put(glovoAccessHumanPath, h.PutGlovoAccessRequest)
+					r.Delete(glovoAccessHumanPath, h.DeleteGlovoAccessRequest)
+				}
+			}
+
+			// Glovo pilot allowlist: per (tenant, principal), human admins only.
+			// No route names a tenant without a principal.
+			r.Put("/glovo/pilot/{tenant}/principals/{principal_id}", h.GlovoAllowlistAdd)
+			r.Delete("/glovo/pilot/{tenant}/principals/{principal_id}", h.GlovoAllowlistRemove)
+
+			// Synthetic Glovo connections (mctl-api#961): every route is
+			// behind the feature gate, which answers 503 not_ready before the
+			// body is read unless GLOVO_ENABLED and every dependency is healthy.
+			r.Group(func(r chi.Router) {
+				r.Use(h.glovoFeatureGate)
+				r.Route("/glovo/facade", func(r chi.Router) {
+					r.Get("/context", h.GlovoFacadeContext)
+					r.Post("/connections", h.GlovoFacadeConnect)
+					r.Get("/connections/{id}", h.GlovoFacadeGetConnection)
+					r.Post("/connections/{id}/handoff", h.GlovoFacadeHandoff)
+					r.Post("/connections/{id}/revoke", h.GlovoFacadeRevoke)
+					r.Post("/connections/{id}/reconnect", h.GlovoFacadeReconnect)
+				})
+				r.Put("/glovo/tenants/{tenant}/installation", h.GlovoInstallationPut)
+				r.Delete("/glovo/tenants/{tenant}/installation", h.GlovoInstallationDelete)
+				r.Route("/glovo/worker", func(r chi.Router) {
+					r.Post("/check", h.GlovoWorkerCheck)
+					r.Post("/connections/{id}/activate", h.GlovoWorkerActivate)
+					r.Post("/connections/{id}/expire", h.GlovoWorkerExpire)
+				})
+			})
+
 			// SecurityFinding v1 reads and lifecycle writes (mctl-api#774).
 			r.Get("/security/findings", h.ListSecurityFindings)
 			r.Get("/security/findings/{id}", h.GetSecurityFinding)
@@ -921,6 +1319,7 @@ func NewRouter(opts Options) http.Handler {
 			r.Get("/work-items/{id}/execution-requests/{request_id}", h.GetExecutionRequest)
 			r.Get("/action-approvals", h.ListActionApprovals)
 			r.Get("/action-approvals/{id}", h.GetActionApproval)
+			r.Get("/action-approvals/{id}/glovo-basket", h.GetGlovoBasketApproval)
 
 			// Execution-evidence reads (mctl-api#409): side-effect free,
 			// admin-only except the work-item-scoped one, which reuses
@@ -1142,7 +1541,13 @@ func NewRouter(opts Options) http.Handler {
 		}
 	})
 
-	return r
+	var routed http.Handler = r
+	if opts.GlovoBasket.complete() {
+		routed = h.withGlovoBasketHost(r)
+	}
+	// Outermost, so the reserved Connect host reaches neither the main router
+	// nor the Glovo basket router.
+	return &connectHostRouter{chiRoutes: r, serve: h.withConnectHost(routed)}
 }
 
 // requestTimeout is middleware.Timeout(def) for every route except POST /mcp,
@@ -1233,6 +1638,22 @@ func init() {
 	prometheus.MustRegister(httpRequestDuration)
 }
 
+// unmatchedPathLabel is the metrics path label for requests chi has no route
+// pattern for.
+const unmatchedPathLabel = "unmatched"
+
+// metricsMethodLabel maps an HTTP method onto an allowlist so a client cannot
+// create series with invented method strings.
+func metricsMethodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions,
+		http.MethodConnect, http.MethodTrace:
+		return method
+	}
+	return "other"
+}
+
 // metricsMiddleware returns middleware that records Prometheus metrics for each
 // request. It skips infrastructure paths (/healthz, /readyz, /metrics) to avoid
 // noise. The chi route pattern is used for the path label to prevent high cardinality.
@@ -1256,15 +1677,22 @@ func metricsMiddleware() func(http.Handler) http.Handler {
 
 			duration := time.Since(start).Seconds()
 
-			path := r.URL.Path
+			// Both labels come from the client, so each is bounded: an
+			// unmatched request (404) has no route pattern and is recorded
+			// under one constant instead of its raw URL, and a method
+			// outside the known set is recorded as "other". Otherwise an
+			// unauthenticated client could mint series without limit
+			// (mctl-api#241).
+			path := unmatchedPathLabel
 			if rctx := chi.RouteContext(r.Context()); rctx != nil {
 				if pattern := rctx.RoutePattern(); pattern != "" {
 					path = pattern
 				}
 			}
+			method := metricsMethodLabel(r.Method)
 
-			httpRequestsTotal.WithLabelValues(r.Method, path, strconv.Itoa(ww.Status())).Inc()
-			httpRequestDuration.WithLabelValues(r.Method, path).Observe(duration)
+			httpRequestsTotal.WithLabelValues(method, path, strconv.Itoa(ww.Status())).Inc()
+			httpRequestDuration.WithLabelValues(method, path).Observe(duration)
 		})
 	}
 }

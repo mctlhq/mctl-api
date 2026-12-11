@@ -832,3 +832,89 @@ func TestNewestSpentActionApproval(t *testing.T) {
 		t.Errorf("failed read: err = %v, want an error that is not an absence", err)
 	}
 }
+
+// The grant-pinned exchange calls NewestSpentActionApproval on every token
+// exchange, so it must be served by its index rather than by the state index,
+// which matches every executed row. Sequential scans are disabled so the
+// planner picks an index on an empty table too; the test then fails if the
+// spent index is missing or no longer matches the query's predicate.
+func TestNewestSpentActionApprovalUsesItsIndex(t *testing.T) {
+	s := newStoreForTest(t)
+	ctx := context.Background()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL enable_seqscan = off"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := tx.Query(ctx, "EXPLAIN "+newestSpentActionApprovalSQL, "github.merge_pr", "mctlhq/mctl-api#1", agentPrincipal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(line + "\n")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "action_approval_requests_spent") {
+		t.Fatalf("NewestSpentActionApproval is not served by action_approval_requests_spent:\n%s", plan.String())
+	}
+}
+
+// One human signed in through two providers has two principal strings but
+// one prn_ principal; the self-decision check must see through the strings.
+func TestCheckSelfDecisionComparesPrincipalIDs(t *testing.T) {
+	withID := &ActionApprovalRequest{ID: "aar_1", RequestedBy: "github:alice", RequestedByPrincipalID: "prn_alice"}
+	legacy := &ActionApprovalRequest{ID: "aar_2", RequestedBy: "github:alice"}
+	for _, tc := range []struct {
+		name      string
+		cur       *ActionApprovalRequest
+		by, pid   string
+		wantError error
+	}{
+		{"same string", withID, "github:alice", "prn_alice", ErrApprovalSelfDecision},
+		{"same principal under another login", withID, "oidc:alice", "prn_alice", ErrApprovalSelfDecision},
+		{"unresolved decider", withID, "oidc:bob", "", ErrApprovalDeciderUnresolved},
+		{"different principal", withID, "oidc:bob", "prn_bob", nil},
+		{"legacy row, same string", legacy, "github:alice", "", ErrApprovalSelfDecision},
+		{"legacy row, other string", legacy, "oidc:bob", "", nil},
+	} {
+		err := CheckSelfDecision(tc.cur, tc.by, tc.pid)
+		if tc.wantError == nil && err != nil || tc.wantError != nil && !errors.Is(err, tc.wantError) {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.wantError)
+		}
+	}
+}
+
+func TestDecideActionApprovalRefusesSamePrincipalUnderAnotherLogin(t *testing.T) {
+	s := newStoreForTest(t)
+	ctx := context.Background()
+	in := approvalInput(s, "k-prn-self")
+	in.RequestedByPrincipalID = "prn_requester"
+	a := createApproval(t, s, in)
+
+	if _, err := s.DecideActionApproval(ctx, ActionDecisionInput{ID: a.ID, DecidedBy: "oidc:same-human",
+		DecidedByPrincipalID: "prn_requester", Decision: DecisionApprove}); !errors.Is(err, ErrApprovalSelfDecision) {
+		t.Fatalf("same principal, other login = %v, want ErrApprovalSelfDecision", err)
+	}
+	if _, err := s.DecideActionApproval(ctx, ActionDecisionInput{ID: a.ID, DecidedBy: "github:root",
+		Decision: DecisionApprove}); !errors.Is(err, ErrApprovalDeciderUnresolved) {
+		t.Fatalf("unresolved decider = %v, want ErrApprovalDeciderUnresolved", err)
+	}
+	if got, err := s.ActionApproval(ctx, a.ID); err != nil || got.State != ApprovalPending {
+		t.Fatalf("a refused decision changed the request: %+v %v", got, err)
+	}
+	d, err := s.DecideActionApproval(ctx, ActionDecisionInput{ID: a.ID, DecidedBy: "github:root",
+		DecidedByPrincipalID: "prn_root", Decision: DecisionDeny, Reason: "no"})
+	if err != nil || d.State != ApprovalDenied || d.DecidedByPrincipalID != "prn_root" {
+		t.Fatalf("a different principal = %+v %v", d, err)
+	}
+}

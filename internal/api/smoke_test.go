@@ -66,6 +66,22 @@ type fakeGitReader struct {
 	serviceExistsCalls     int
 	memberRolesErr         error
 	memberRolesCalls       int
+	namespaceProfileErr    error
+}
+
+// NamespaceProfile answers from the fake's tenants by name, the way
+// gitops.Reader does for single-team tenants, or fails with
+// namespaceProfileErr.
+func (f *fakeGitReader) NamespaceProfile(namespace string) (string, bool, error) {
+	if f.namespaceProfileErr != nil {
+		return "", false, f.namespaceProfileErr
+	}
+	for i := range f.tenants {
+		if f.tenants[i].Name == namespace {
+			return f.tenants[i].Profile, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // MemberRoles answers from the fake's tenants the way gitops.Reader does
@@ -235,7 +251,21 @@ func (f *fakeArgoCD) GetAppStatus(name string) (*argocd.AppStatus, error) {
 	if s, ok := f.apps[name]; ok {
 		return s, nil
 	}
-	return nil, fmt.Errorf("app not found: %s", name)
+	// The real client's documented absence signal (HTTP 404).
+	return nil, fmt.Errorf("%w: %s", argocd.ErrNotFound, name)
+}
+
+// GetProjectAppStatus behaves like ArgoCD with a project given: an
+// application in another project is a 404, exactly as a missing one.
+func (f *fakeArgoCD) GetProjectAppStatus(project, name string) (*argocd.AppStatus, error) {
+	s, err := f.GetAppStatus(name)
+	if err != nil {
+		return nil, err
+	}
+	if project != "" && s.Project != project {
+		return nil, fmt.Errorf("%w: %s not in project %s", argocd.ErrNotFound, name, project)
+	}
+	return s, nil
 }
 
 func (f *fakeArgoCD) ListApps(_ string) ([]argocd.AppStatus, error) {
@@ -251,9 +281,12 @@ type fakeExecutor struct {
 	submittedParams      []map[string]string
 	cronAgentRuns        []map[string]interface{}
 	getWorkflowStatusErr error
+	// presetNames makes Submit honour a name preset with
+	// operations.WithWorkflowRequestID, as the real executor does.
+	presetNames bool
 }
 
-func (f *fakeExecutor) Submit(_ context.Context, op operations.Operation, params map[string]string, userID, namespace string) (*operations.SubmitResult, error) {
+func (f *fakeExecutor) Submit(ctx context.Context, op operations.Operation, params map[string]string, userID, namespace string) (*operations.SubmitResult, error) {
 	f.submitted = append(f.submitted, op.Name)
 	if params != nil {
 		cp := make(map[string]string, len(params))
@@ -263,6 +296,9 @@ func (f *fakeExecutor) Submit(_ context.Context, op operations.Operation, params
 		f.submittedParams = append(f.submittedParams, cp)
 	} else {
 		f.submittedParams = append(f.submittedParams, nil)
+	}
+	if id, ok := operations.WorkflowRequestIDFrom(ctx); ok && f.presetNames {
+		return &operations.SubmitResult{WorkflowName: operations.WorkflowNameFor(op, id), Namespace: namespace, RequestID: id, Status: "Pending"}, nil
 	}
 	return &operations.SubmitResult{
 		WorkflowName: "smoke-test-workflow-abc123",
@@ -290,6 +326,13 @@ func (f *fakeExecutor) ListCronAgentRuns(_ context.Context, _, _ string, _ time.
 // ── test fixtures ─────────────────────────────────────────────────────────────
 
 func newTestRouter(t *testing.T) (http.Handler, *fakeExecutor) {
+	t.Helper()
+	return newTestRouterWith(t, nil)
+}
+
+// newTestRouterWith is newTestRouter with its Options adjusted by mod
+// before the router is built (nil leaves them as they are).
+func newTestRouterWith(t *testing.T, mod func(*mctlapi.Options)) (http.Handler, *fakeExecutor) {
 	t.Helper()
 	// Only set dev mode if the caller hasn't already configured AUTH_REQUIRED.
 	if os.Getenv("AUTH_REQUIRED") == "" {
@@ -326,20 +369,30 @@ func newTestRouter(t *testing.T) (http.Handler, *fakeExecutor) {
 	}
 	argoClient := &fakeArgoCD{
 		apps: map[string]*argocd.AppStatus{
-			"admins-mctl-web": {Name: "admins-mctl-web", Health: "Healthy", SyncStatus: "Synced"},
+			"admins-mctl-web": {Name: "admins-mctl-web", Health: "Healthy", SyncStatus: "Synced", Project: "apps", DestNamespace: "admins"},
 		},
 	}
 	exec := &fakeExecutor{}
 
-	router := mctlapi.NewRouter(mctlapi.Options{
+	opts := mctlapi.Options{
 		Registry:  operations.NewRegistry(),
 		GitReader: gitReader,
 		ArgoCD:    argoClient,
 		AuditLog:  audit.NewLogger(),
 		Executor:  exec,
-	})
-	return router, exec
+	}
+	if mod != nil {
+		mod(&opts)
+	}
+	return mctlapi.NewRouter(opts), exec
 }
+
+// breakGlass turns DEVLOOP_BEARER_APPROVE_ENABLED on: the one setting under
+// which a human admin's token may still submit mctl-agents-approve directly
+// (owner decision 2026-11-18). Tests of what such a direct approve records
+// or refuses run under it; the refusal without it is pinned in
+// handlers_write_decide_page_test.go.
+func breakGlass(o *mctlapi.Options) { o.DevLoopBearerApproveEnabled = true }
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -787,7 +840,7 @@ func TestSmoke_CreateTenantRBAC(t *testing.T) {
 }
 
 func TestSmoke_AgentsApproveApproverIdentity(t *testing.T) {
-	router, executor := newTestRouter(t)
+	router, executor := newTestRouterWith(t, breakGlass)
 
 	t.Run("approver defaults to the authenticated caller", func(t *testing.T) {
 		w := postAs(t, router, "/api/v1/operations/mctl-agents-approve/execute", map[string]string{

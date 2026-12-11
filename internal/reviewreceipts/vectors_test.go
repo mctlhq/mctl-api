@@ -18,10 +18,10 @@ import (
 // canonical Tier A Python (tests/test_review_parity_vectors.py); no expected
 // value in this package's tests is computed by the code under test.
 const (
-	vectorsSourceCommit = "5858c2436c6f9219af20bf5ee470cac48e0b5054"
+	vectorsSourceCommit = "327ec20599136d34c3b7cfa28bbd87c05d081490"
 	vectorsFile         = "testdata/review_receipt_vectors.json"
 	// sha256 of the byte-for-byte copy at vectorsSourceCommit.
-	vectorsSHA256 = "eccde144eb3a99ad383d0dd8291df96396a9f0d5dbee14bd0152ac2bd247314f"
+	vectorsSHA256 = "d0dc1aa1fde4c945214ec6d9ffff1daffe411deffd5e501b78d4bcc306df5af0"
 )
 
 type docVector struct {
@@ -106,7 +106,7 @@ func normalize(t *testing.T, v any) any {
 }
 
 func TestVectorsFileNamesSourceCommit(t *testing.T) {
-	if vectorsSourceCommit != "5858c2436c6f9219af20bf5ee470cac48e0b5054" {
+	if vectorsSourceCommit != "327ec20599136d34c3b7cfa28bbd87c05d081490" {
 		t.Fatal("vector source commit changed without refreshing the copy")
 	}
 	raw, err := os.ReadFile(vectorsFile)

@@ -155,13 +155,32 @@ func (r *Reader) TryNamespacesForPrincipal(principalID string) (m PrincipalMembe
 // tenant's principal keys, is an error. Like NamespacesForPrincipal it
 // answers from the snapshot and never waits.
 func (r *Reader) MemberRolesForPrincipal(namespace, principalID string) ([][]string, error) {
+	return memberRolesFromView(r.principalView, namespace, principalID)
+}
+
+// LoadPrincipalMembership reads the checkout now if MemberRolesForPrincipal
+// would have to, so that a following LoadedMemberRolesForPrincipal can
+// answer. It reads files, and so must be called where a stalled read holds
+// nothing up. A read that fails is not kept; the following call reports that
+// nothing was observed.
+func (r *Reader) LoadPrincipalMembership() { r.principalView() }
+
+// LoadedMemberRolesForPrincipal is MemberRolesForPrincipal from what is
+// already in memory, for a caller that must do no file I/O, such as one
+// holding a database lock. Where MemberRolesForPrincipal would read the
+// checkout it returns an error: "not observed", never "not a member".
+func (r *Reader) LoadedMemberRolesForPrincipal(namespace, principalID string) ([][]string, error) {
+	return memberRolesFromView(r.loadedPrincipalView, namespace, principalID)
+}
+
+func memberRolesFromView(view func() (*principalSnapshot, bool), namespace, principalID string) ([][]string, error) {
 	if namespace == "" {
 		return nil, errors.New("member roles: namespace is required")
 	}
 	if !ValidPrincipalID(principalID) {
 		return nil, fmt.Errorf("member roles: invalid principal id %q", principalID)
 	}
-	s, ok := r.principalView()
+	s, ok := view()
 	if !ok {
 		return nil, errMembershipNotObserved
 	}
@@ -187,13 +206,18 @@ var tenantPrincipalKeysInvalid = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 // directory, else 0. The two gauges above are cleared on a failed scan, so
 // an empty series there means "not observed" only when this is 0; the
 // switch criterion reads all three.
+var tenantDirsSkipped = prometheus.NewGauge(prometheus.GaugeOpts{
+	Name: "mctl_gitops_tenant_dirs_skipped",
+	Help: "Directories under platform-gitops/tenants skipped by the last scan because their name is not a valid tenant name.",
+})
+
 var tenantPrincipalKeysScanOK = prometheus.NewGauge(prometheus.GaugeOpts{
 	Name: "tenant_principal_keys_scan_ok",
 	Help: "1 when the last scan of GitOps tenant principal keys could list the tenants, else 0.",
 })
 
 func init() {
-	prometheus.MustRegister(tenantMemberEntryUnkeyed, tenantPrincipalKeysInvalid, tenantPrincipalKeysScanOK)
+	prometheus.MustRegister(tenantMemberEntryUnkeyed, tenantPrincipalKeysInvalid, tenantPrincipalKeysScanOK, tenantDirsSkipped)
 }
 
 // recordPrincipalKeyMetrics refreshes the gauges from the checkout after
@@ -211,10 +235,7 @@ func (r *Reader) recordPrincipalKeyMetrics() {
 		return
 	}
 	tenantPrincipalKeysScanOK.Set(1)
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
+	for _, entry := range r.tenantDirs(entries) {
 		t, err := r.readTenant(entry.Name())
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -270,10 +291,7 @@ func (r *Reader) AllMemberEntries() (MemberEntries, error) {
 		return MemberEntries{}, fmt.Errorf("reading tenants dir: %w", err)
 	}
 	out := MemberEntries{KeyErrors: map[string]string{}}
-	for _, dir := range dirs {
-		if !dir.IsDir() {
-			continue
-		}
+	for _, dir := range r.tenantDirs(dirs) {
 		t, err := r.readTenant(dir.Name())
 		if errors.Is(err, fs.ErrNotExist) {
 			continue

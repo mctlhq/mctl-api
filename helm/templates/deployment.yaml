@@ -16,6 +16,10 @@ spec:
         app.kubernetes.io/name: {{ .Chart.Name }}
     spec:
       serviceAccountName: {{ .Chart.Name }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.topologySpreadConstraints }}
       topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
@@ -28,6 +32,10 @@ spec:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.containerSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - containerPort: {{ .Values.service.port }}
               protocol: TCP
@@ -55,14 +63,36 @@ spec:
             {{- if and .Values.oauthZitadelSecret (or .Values.env.OAUTH_ZITADEL_CLIENT_ID .Values.env.OAUTH_ZITADEL_CLIENT_SECRET) }}
             {{- fail "set OAUTH_ZITADEL_CLIENT_ID and OAUTH_ZITADEL_CLIENT_SECRET either in env or through oauthZitadelSecret, not both" }}
             {{- end }}
+            {{- if and .Values.devLoopDecideSecret (or .Values.env.DEVLOOP_DECIDE_CLIENT_ID .Values.env.DEVLOOP_DECIDE_CLIENT_SECRET) }}
+            {{- fail "set DEVLOOP_DECIDE_CLIENT_ID and DEVLOOP_DECIDE_CLIENT_SECRET either in env or through devLoopDecideSecret, not both" }}
+            {{- end }}
+            {{- if and .Values.glovoBasketUISecret (or .Values.env.GLOVO_BASKET_UI_CLIENT_ID .Values.env.GLOVO_BASKET_UI_CLIENT_SECRET) }}
+            {{- fail "set GLOVO_BASKET_UI_CLIENT_ID and GLOVO_BASKET_UI_CLIENT_SECRET either in env or through glovoBasketUISecret, not both" }}
+            {{- end }}
+            {{- if and .Values.deployApprovalUISecret (or .Values.env.DEPLOY_APPROVAL_UI_CLIENT_ID .Values.env.DEPLOY_APPROVAL_UI_CLIENT_SECRET) }}
+            {{- fail "set DEPLOY_APPROVAL_UI_CLIENT_ID and DEPLOY_APPROVAL_UI_CLIENT_SECRET either in env or through deployApprovalUISecret, not both" }}
+            {{- end }}
+            {{- if and .Values.releaseApprovalUISecret (or .Values.env.RELEASE_APPROVAL_UI_CLIENT_ID .Values.env.RELEASE_APPROVAL_UI_CLIENT_SECRET) }}
+            {{- fail "set RELEASE_APPROVAL_UI_CLIENT_ID and RELEASE_APPROVAL_UI_CLIENT_SECRET either in env or through releaseApprovalUISecret, not both" }}
+            {{- end }}
+            {{- if and .Values.glovoAccessSelfUISecret (or .Values.env.GLOVO_ACCESS_SELF_UI_CLIENT_ID .Values.env.GLOVO_ACCESS_SELF_UI_CLIENT_SECRET) }}
+            {{- fail "set GLOVO_ACCESS_SELF_UI_CLIENT_ID and GLOVO_ACCESS_SELF_UI_CLIENT_SECRET either in env or through glovoAccessSelfUISecret, not both" }}
+            {{- end }}
             {{- range $key, $value := .Values.env }}
-            {{- /* oidcProvidersSecret, zitadelLinkSecret and oauthZitadelSecret
+            {{- /* oidcProvidersSecret, zitadelLinkSecret, oauthZitadelSecret, devLoopDecideSecret,
+                   glovoBasketUISecret, deployApprovalUISecret, releaseApprovalUISecret
+                   and glovoAccessSelfUISecret
                    supply these below; a literal entry (even an empty one)
                    would otherwise render a second entry with the same name,
                    which server-side apply refuses. */}}
             {{- if not (or (and $.Values.oidcProvidersSecret (eq $key "MCTL_OIDC_PROVIDERS"))
                            (and $.Values.zitadelLinkSecret (or (eq $key "ZITADEL_LINK_CLIENT_ID") (eq $key "ZITADEL_LINK_CLIENT_SECRET")))
-                           (and $.Values.oauthZitadelSecret (or (eq $key "OAUTH_ZITADEL_CLIENT_ID") (eq $key "OAUTH_ZITADEL_CLIENT_SECRET")))) }}
+                           (and $.Values.oauthZitadelSecret (or (eq $key "OAUTH_ZITADEL_CLIENT_ID") (eq $key "OAUTH_ZITADEL_CLIENT_SECRET")))
+                           (and $.Values.devLoopDecideSecret (or (eq $key "DEVLOOP_DECIDE_CLIENT_ID") (eq $key "DEVLOOP_DECIDE_CLIENT_SECRET")))
+                           (and $.Values.glovoBasketUISecret (or (eq $key "GLOVO_BASKET_UI_CLIENT_ID") (eq $key "GLOVO_BASKET_UI_CLIENT_SECRET")))
+                           (and $.Values.deployApprovalUISecret (or (eq $key "DEPLOY_APPROVAL_UI_CLIENT_ID") (eq $key "DEPLOY_APPROVAL_UI_CLIENT_SECRET")))
+                           (and $.Values.releaseApprovalUISecret (or (eq $key "RELEASE_APPROVAL_UI_CLIENT_ID") (eq $key "RELEASE_APPROVAL_UI_CLIENT_SECRET")))
+                           (and $.Values.glovoAccessSelfUISecret (or (eq $key "GLOVO_ACCESS_SELF_UI_CLIENT_ID") (eq $key "GLOVO_ACCESS_SELF_UI_CLIENT_SECRET")))) }}
             - name: {{ $key }}
               value: {{ $value | quote }}
             {{- end }}
@@ -235,6 +265,103 @@ spec:
                   key: OAUTH_ZITADEL_CLIENT_SECRET
                   optional: true
             {{- end }}
+            {{- if .Values.devLoopDecideSecret }}
+            # The confidential ZITADEL client of the DevLoop decide page
+            # (docs/principals.md, mctlhq/mctl-api#964), written by the
+            # zitadel-iac Job. Optional: without both keys the page answers
+            # 503 and nothing else changes.
+            - name: DEVLOOP_DECIDE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.devLoopDecideSecret }}
+                  key: DEVLOOP_DECIDE_CLIENT_ID
+                  optional: true
+            - name: DEVLOOP_DECIDE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.devLoopDecideSecret }}
+                  key: DEVLOOP_DECIDE_CLIENT_SECRET
+                  optional: true
+            {{- end }}
+            {{- if .Values.glovoBasketUISecret }}
+            # The confidential ZITADEL client of the Glovo basket owner
+            # approval page (mctlhq/mctl-api#1007), written by the zitadel-iac
+            # Job. Optional: without both keys the page stays off (logged)
+            # and nothing else changes.
+            - name: GLOVO_BASKET_UI_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.glovoBasketUISecret }}
+                  key: GLOVO_BASKET_UI_CLIENT_ID
+                  optional: true
+            - name: GLOVO_BASKET_UI_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.glovoBasketUISecret }}
+                  key: GLOVO_BASKET_UI_CLIENT_SECRET
+                  optional: true
+            {{- end }}
+            {{- if .Values.deployApprovalUISecret }}
+            # The confidential ZITADEL client of the deploy approval page
+            # (mctlhq/mctl-api#1026), written by the zitadel-iac Job.
+            # Optional refs: with DEPLOY_APPROVAL_UI_ENABLED unset the page
+            # stays off; with it "true" and a key missing, cmd/api still
+            # starts, leaves the page unmounted and logs "deploy approval
+            # page disabled" at Error level (cmd/api/deploy_approval_ui_options.go).
+            - name: DEPLOY_APPROVAL_UI_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.deployApprovalUISecret }}
+                  key: DEPLOY_APPROVAL_UI_CLIENT_ID
+                  optional: true
+            - name: DEPLOY_APPROVAL_UI_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.deployApprovalUISecret }}
+                  key: DEPLOY_APPROVAL_UI_CLIENT_SECRET
+                  optional: true
+            {{- end }}
+            {{- if .Values.releaseApprovalUISecret }}
+            # The confidential ZITADEL client of the release approval page
+            # (mctlhq/mctl-api#1022), written by the zitadel-iac Job.
+            # Optional refs: with RELEASE_APPROVAL_UI_ENABLED unset the page
+            # stays off; with it "true" and a key missing, cmd/api still
+            # starts, leaves the page unmounted and logs "release approval
+            # page disabled" at Error level (cmd/api/release_approval_ui_options.go).
+            - name: RELEASE_APPROVAL_UI_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.releaseApprovalUISecret }}
+                  key: RELEASE_APPROVAL_UI_CLIENT_ID
+                  optional: true
+            - name: RELEASE_APPROVAL_UI_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.releaseApprovalUISecret }}
+                  key: RELEASE_APPROVAL_UI_CLIENT_SECRET
+                  optional: true
+            {{- end }}
+            {{- if .Values.glovoAccessSelfUISecret }}
+            # The confidential ZITADEL client of the Glovo access page for the
+            # person asking (/glovo/access, mctlhq/mctl-glovo#82), written by
+            # the zitadel-iac Job. Optional refs: with
+            # GLOVO_ACCESS_SELF_UI_ENABLED unset the page stays off; with it
+            # "true" and a key missing, cmd/api still starts, leaves the page
+            # unmounted and logs "glovo access self page disabled" at Error
+            # level (cmd/api/glovo_access_self_ui_options.go).
+            - name: GLOVO_ACCESS_SELF_UI_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.glovoAccessSelfUISecret }}
+                  key: GLOVO_ACCESS_SELF_UI_CLIENT_ID
+                  optional: true
+            - name: GLOVO_ACCESS_SELF_UI_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.glovoAccessSelfUISecret }}
+                  key: GLOVO_ACCESS_SELF_UI_CLIENT_SECRET
+                  optional: true
+            {{- end }}
             {{- if .Values.usagePricingConfigMap }}
             # The path, not the JSON. internal/usage/catalog_file.go reads this file
             # with os.ReadFile; a rate card is reviewed as a file in GitOps, and an env
@@ -284,6 +411,12 @@ spec:
               mountPath: /etc/mctl-api/usage-pricing
               readOnly: true
             {{- end }}
+            {{- with .Values.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+        {{- with .Values.extraContainers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       volumes:
         - name: gitops-cache
           emptyDir:
@@ -303,8 +436,11 @@ spec:
             # branch. It deliberately does NOT get the 0444 fix: ssh(1) refuses
             # a private key that is group- or world-readable, so this one needs
             # securityContext.fsGroup on the pod instead — a change with a
-            # wider blast radius than this chart has needed so far. Tracked in
-            # mctlhq/mctl-api#307; fix it before anyone sets this value.
+            # wider blast radius than this chart has needed so far. The chart
+            # now has the slot (values podSecurityContext, empty by default),
+            # but nothing sets it here: fsGroup is still a per-deployment
+            # decision. Tracked in mctlhq/mctl-api#307; set
+            # podSecurityContext.fsGroup before anyone sets this value.
             defaultMode: 0400
         {{- end }}
         {{- if .Values.githubAppTokenSecret }}
@@ -318,7 +454,7 @@ spec:
             secretName: {{ .Values.githubAppTokenSecret }}
             # 0444, not 0400. Kubelet writes secret volume files as root:root
             # unless the pod sets securityContext.fsGroup, and this chart sets
-            # no securityContext at all while the image runs as uid 1000
+            # no securityContext by default (podSecurityContext is empty) while the image runs as uid 1000
             # (Dockerfile: adduser -u 1000, USER app:app). At 0400 the file
             # lands -r-------- root root and every read returns EACCES — and
             # because the credential source is bound once at startup and does
@@ -361,4 +497,7 @@ spec:
             items:
               - key: {{ .Values.usagePricingConfigMapKey | default "catalog.json" }}
                 path: catalog.json
+        {{- end }}
+        {{- with .Values.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
