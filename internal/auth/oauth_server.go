@@ -1670,6 +1670,55 @@ func (s *OAuthServer) takeCode(ctx context.Context, code string) (authCodeEntry,
 	return e, true, nil
 }
 
+// takeCodeIf is takeCode that leaves the code unspent when keep refuses
+// the entry, and returns keep's error. A shared store that cannot decide
+// atomically (it lacks flowstore.ConditionalTaker) takes the code first and
+// asks keep afterwards, so the refusal there still spends it.
+func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(authCodeEntry) error) (authCodeEntry, bool, error) {
+	if s.FlowStore == nil {
+		return s.codes.loadAndDeleteIf(code, keep)
+	}
+	ct, ok := s.FlowStore.(flowstore.ConditionalTaker)
+	if !ok {
+		e, found, err := s.takeCode(ctx, code)
+		if err != nil || !found {
+			return e, found, err
+		}
+		if err := keep(e); err != nil {
+			return authCodeEntry{}, false, err
+		}
+		return e, true, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, flowStoreTimeout)
+	defer cancel()
+	var refused error
+	payload, found, err := ct.TakeIf(ctx, flowstore.KindCode, code, func(p []byte) error {
+		// A malformed entry is not a refusal: it is taken and reported
+		// below as a failed read, as takeCode does.
+		var e authCodeEntry
+		if json.Unmarshal(p, &e) == nil {
+			refused = keep(e)
+		}
+		return refused
+	})
+	if refused != nil {
+		return authCodeEntry{}, false, refused
+	}
+	if err != nil {
+		slog.Error("oauth: flow store take code failed", "error", err)
+		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
+	}
+	if !found {
+		return authCodeEntry{}, false, nil
+	}
+	var e authCodeEntry
+	if err := json.Unmarshal(payload, &e); err != nil {
+		slog.Error("oauth: flow store take code failed", "error", fmt.Errorf("decode %s: %w", flowstore.KindCode, err))
+		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
+	}
+	return e, true, nil
+}
+
 // flowStoreTimeout bounds one shared-store round trip on the sign-in path.
 const flowStoreTimeout = 5 * time.Second
 
@@ -1730,7 +1779,24 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 			return "", "", ErrInvalidClient
 		}
 	}
-	entry, ok, err := s.takeCode(ctx, code)
+	// A request that would redeem the code but for the scope it names is
+	// refused without spending the code: the scope is the client's own
+	// choice, so it may correct it and retry. When the request names no
+	// resource that check needs the code's resource, so it runs atomically
+	// with the take. Every other refusal below still spends the code.
+	keep := func(e authCodeEntry) error {
+		if e.ClientID != clientID || e.RedirectURI != redirectURI ||
+			(e.AuthMethod == cimd.AuthMethodPrivateKeyJWT && method != cimd.AuthMethodPrivateKeyJWT) ||
+			!verifyPKCE(codeVerifier, e.CodeChallenge) ||
+			(len(requested) > 0 && wantResource != e.Resource) {
+			return nil
+		}
+		if err := s.CheckBridgeReadRequest(e.Resource, clientID, scopes); errors.Is(err, ErrInvalidScope) {
+			return err
+		}
+		return nil
+	}
+	entry, ok, err := s.takeCodeIf(ctx, code, keep)
 	if err != nil {
 		return "", "", err
 	}
@@ -2761,6 +2827,23 @@ func (s *authCodeStore) loadAndDelete(code string) (authCodeEntry, bool) {
 		return authCodeEntry{}, false
 	}
 	return e, true
+}
+
+// loadAndDeleteIf is loadAndDelete that leaves the code in place when keep
+// refuses it. The entry keep saw is only returned if this call is the one
+// that deletes it, so two callers still cannot both redeem a code.
+func (s *authCodeStore) loadAndDeleteIf(code string, keep func(authCodeEntry) error) (authCodeEntry, bool, error) {
+	v, ok := s.codes.Load(code)
+	if !ok {
+		return authCodeEntry{}, false, nil
+	}
+	if e := v.(authCodeEntry); time.Since(e.CreatedAt) <= authCodeTTL {
+		if err := keep(e); err != nil {
+			return authCodeEntry{}, false, err
+		}
+	}
+	e, ok := s.loadAndDelete(code)
+	return e, ok, nil
 }
 
 func (s *authCodeStore) storePending(state string, p pendingAuth) {

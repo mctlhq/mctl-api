@@ -17,6 +17,7 @@ package flowstore
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -207,5 +208,87 @@ func TestPutOnceConcurrentHasOneWinner(t *testing.T) {
 	wg.Wait()
 	if wins.Load() != 1 {
 		t.Fatalf("winners = %d, want 1", wins.Load())
+	}
+}
+
+func TestTakeIfLeavesRefusedEntry(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	key := t.Name()
+	if err := s.Put(ctx, KindCode, key, []byte(`{"a":1}`), time.Minute); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	refused := errors.New("refused")
+	if _, found, err := s.TakeIf(ctx, KindCode, key, func(p []byte) error {
+		if !bytes.Equal(p, []byte(`{"a":1}`)) {
+			t.Errorf("keep saw %q", p)
+		}
+		return refused
+	}); !errors.Is(err, refused) || found {
+		t.Fatalf("refused TakeIf = %v, %v; want the keep error", found, err)
+	}
+	got, found, err := s.TakeIf(ctx, KindCode, key, func([]byte) error { return nil })
+	if err != nil || !found || !bytes.Equal(got, []byte(`{"a":1}`)) {
+		t.Fatalf("TakeIf = %q, %v, %v; want payload, true, nil", got, found, err)
+	}
+	if _, found, err := s.Take(ctx, KindCode, key); err != nil || found {
+		t.Fatalf("Take after TakeIf = %v, %v; want not found", found, err)
+	}
+	if _, found, err := s.TakeIf(ctx, KindCode, "absent", func([]byte) error { return refused }); err != nil || found {
+		t.Fatalf("TakeIf on an absent key = %v, %v; want not found, nil", found, err)
+	}
+}
+
+func TestTakeIfExpiredIsDeletedWithoutKeep(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	key := t.Name()
+	if err := s.Put(ctx, KindCode, key, []byte(`x`), time.Microsecond); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if _, found, err := s.TakeIf(ctx, KindCode, key, func([]byte) error {
+		t.Error("keep called on an expired entry")
+		return nil
+	}); err != nil || found {
+		t.Fatalf("TakeIf on an expired entry = %v, %v; want not found", found, err)
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM oauth_flow_entries WHERE kind = $1 AND key_hash = $2`, KindCode, keyHash(key)).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("expired row left: %d, %v", n, err)
+	}
+}
+
+func TestTakeIfRacesTakeOnce(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	key := t.Name()
+	if err := s.Put(ctx, KindCode, key, []byte(`x`), time.Minute); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	var wins atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			var found bool
+			var err error
+			if i%2 == 0 {
+				_, found, err = s.TakeIf(ctx, KindCode, key, func([]byte) error { return nil })
+			} else {
+				_, found, err = s.Take(ctx, KindCode, key)
+			}
+			if err != nil {
+				t.Errorf("take: %v", err)
+			}
+			if found {
+				wins.Add(1)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if wins.Load() != 1 {
+		t.Fatalf("entry taken %d times; want once", wins.Load())
 	}
 }

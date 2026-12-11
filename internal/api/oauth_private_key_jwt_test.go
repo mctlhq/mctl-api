@@ -814,3 +814,59 @@ func TestDocumentFetchFailureAtTokenEndpointRecovers(t *testing.T) {
 		t.Fatalf("after recovery: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// A Bridge code exchanged without a resource, but with a scope the code's
+// resource refuses, answers invalid_scope and stays redeemable: the client
+// may correct the scope and retry with the same code (mctl-api#1317).
+func TestBridgeReadExchangeScopeRefusalKeepsCode(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	ctx := context.Background()
+	env := newPKJWTEnv(t)
+	useEdDSASigning(t, env.o)
+	env.o.CIMDAdvertise = true
+	env.o.DownstreamResources = []auth.DownstreamResource{{
+		Resource:   resource,
+		BridgeRead: &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID},
+	}}
+	if err := env.o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	verifier := sha256.Sum256([]byte(pkjwtVerifier))
+	code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := codeGrant(code)
+	grant.Set("scope", "mctl")
+	rec, body := tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_scope" {
+		t.Fatalf("wrong scope without resource: %d %s", rec.Code, rec.Body.String())
+	}
+	grant.Set("scope", auth.BridgeReadScope+" ")
+	rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusOK || body["scope"] != auth.BridgeReadScope {
+		t.Fatalf("retry with the same code: %d %s", rec.Code, rec.Body.String())
+	}
+	// The code is spent once it is redeemed.
+	rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("code redeemed twice: %d %s", rec.Code, rec.Body.String())
+	}
+	// A refusal that is not about the scope still spends the code.
+	code, err = env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := codeGrant(code)
+	bad.Set("scope", "mctl")
+	bad.Set("code_verifier", "wrong-verifier-wrong-verifier-wrong-verifier-0")
+	if rec, _ := tokenRequest(env.h, withAssertion(bad, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad verifier: %d %s", rec.Code, rec.Body.String())
+	}
+	good := codeGrant(code)
+	if rec, _ := tokenRequest(env.h, withAssertion(good, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("code survived a failed PKCE check: %d %s", rec.Code, rec.Body.String())
+	}
+}

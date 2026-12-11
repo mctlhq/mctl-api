@@ -123,6 +123,58 @@ func (s *PostgresStore) Take(ctx context.Context, kind, key string) ([]byte, boo
 	return payload, true, nil
 }
 
+// TakeIf locks the row for the length of keep, so a concurrent Take or
+// TakeIf waits and then finds the entry either still there (keep refused)
+// or gone. An expired row is deleted and reported as not found, as Take
+// does, without calling keep.
+func (s *PostgresStore) TakeIf(ctx context.Context, kind, key string, keep func([]byte) error) (_ []byte, _ bool, err error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, fmt.Errorf("oauth flow store: take %s: begin: %w", kind, err)
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback(context.WithoutCancel(ctx))
+		}
+	}()
+	var (
+		payload []byte
+		live    bool
+	)
+	h := keyHash(key)
+	err = tx.QueryRow(ctx,
+		`SELECT payload, expires_at > now() FROM oauth_flow_entries
+		 WHERE kind = $1 AND key_hash = $2
+		 FOR UPDATE`,
+		kind, h).Scan(&payload, &live)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = nil
+		_ = tx.Rollback(ctx)
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("oauth flow store: take %s: %w", kind, err)
+	}
+	if live {
+		if kerr := keep(payload); kerr != nil {
+			_ = tx.Rollback(ctx)
+			return nil, false, kerr
+		}
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM oauth_flow_entries WHERE kind = $1 AND key_hash = $2`, kind, h); err != nil {
+		return nil, false, fmt.Errorf("oauth flow store: take %s: %w", kind, err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return nil, false, fmt.Errorf("oauth flow store: take %s: commit: %w", kind, err)
+	}
+	if !live {
+		return nil, false, nil
+	}
+	return payload, true, nil
+}
+
+var _ ConditionalTaker = (*PostgresStore)(nil)
+
 // GC deletes expired entries.
 func (s *PostgresStore) GC(ctx context.Context) error {
 	if _, err := s.pool.Exec(ctx, `DELETE FROM oauth_flow_entries WHERE expires_at <= now()`); err != nil {

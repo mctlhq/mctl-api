@@ -163,7 +163,9 @@ func (s *OAuthServer) CheckBridgeReadRequest(resource, clientID string, scopes [
 	if clientID != p.ClientID || !s.IsCIMDClient(clientID) {
 		return ErrInvalidClient
 	}
-	if len(scopes) > 0 && (len(scopes) != 1 || scopes[0] != BridgeReadScope) {
+	// Scope values are space-delimited lists (RFC 6749 section 3.3): an
+	// empty list asks for the default, which is bridge:read here.
+	if len(strings.Fields(strings.Join(scopes, " "))) > 0 && !onlyBridgeRead(scopes) {
 		return ErrInvalidScope
 	}
 	return nil
