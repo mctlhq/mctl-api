@@ -239,6 +239,33 @@ func TestBridgeReadSignedScopeOnlyForConfiguredOwnerAndClient(t *testing.T) {
 	}
 }
 
+// A Bridge grant's stored resource round-trips, leaves every other stored
+// value as it is, and is never itself a resource: a build that reads it
+// without knowing the tag refuses it rather than minting for it.
+func TestBridgeGrantResourceTag(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const resource = "https://bridge.fixture.invalid/mcp"
+	o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{Resource: resource})
+	stored := grantResource(resource, true)
+	if r, bridge := splitGrantResource(stored); r != resource || !bridge {
+		t.Fatalf("split(%q) = %q, %v", stored, r, bridge)
+	}
+	for _, plain := range []string{"", resource, ConnectResource, "https://support.mctl.ai"} {
+		if grantResource(plain, false) != plain {
+			t.Fatalf("untagged %q changed", plain)
+		}
+		if r, bridge := splitGrantResource(plain); r != plain || bridge {
+			t.Fatalf("split(%q) = %q, %v", plain, r, bridge)
+		}
+	}
+	if _, err := o.ResolveResource([]string{stored}); !errors.Is(err, ErrInvalidTarget) {
+		t.Fatalf("tagged grant resource resolved as a resource: %v", err)
+	}
+	if _, err := o.sessionAudience(stored); !errors.Is(err, ErrInvalidTarget) {
+		t.Fatalf("tagged grant resource minted for: %v", err)
+	}
+}
+
 // The token a downstream receives: aud exactly its resource, sub the
 // principal, no login and no groups.
 func TestDownstreamTokenClaims(t *testing.T) {

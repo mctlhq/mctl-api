@@ -232,26 +232,7 @@ func TestBridgeReadScopedGrant(t *testing.T) {
 			if mode == "store" {
 				env.o.RefreshStore = newPKJWTRefreshStore()
 			}
-			public, private, err := ed25519.GenerateKey(rand.Reader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			der, err := x509.MarshalPKCS8PrivateKey(private)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-			keys, err := json.Marshal(map[string]any{
-				"active": "fixture", "keys": []map[string]string{
-					{"kid": "fixture", "alg": auth.JWTAlgEdDSA, "private_key_pem": string(pemKey)},
-				},
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := env.o.ConfigureSigning(auth.JWTSigningConfig{Alg: auth.JWTAlgEdDSA, KeysJSON: string(keys)}); err != nil {
-				t.Fatal(err)
-			}
+			public := useEdDSASigning(t, env.o)
 			env.o.CIMDAdvertise = true
 			env.o.DownstreamResources = []auth.DownstreamResource{{
 				Resource:   resource,
@@ -375,6 +356,139 @@ func TestBridgeReadScopedGrant(t *testing.T) {
 			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_target" {
 				t.Fatalf("refresh after resource removal: %d %s", rec.Code, rec.Body.String())
 			}
+		})
+	}
+}
+
+// useEdDSASigning switches o to EdDSA signing, which downstream resources
+// need, and returns the public key its tokens verify with.
+func useEdDSASigning(t *testing.T, o *auth.OAuthServer) ed25519.PublicKey {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	keys, err := json.Marshal(map[string]any{
+		"active": "fixture", "keys": []map[string]string{
+			{"kid": "fixture", "alg": auth.JWTAlgEdDSA, "private_key_pem": string(pemKey)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.ConfigureSigning(auth.JWTSigningConfig{Alg: auth.JWTAlgEdDSA, KeysJSON: string(keys)}); err != nil {
+		t.Fatal(err)
+	}
+	return public
+}
+
+// The scope of a grant on a downstream resource is bound when its code is
+// issued. A grant made while the resource had no Bridge policy never gains
+// bridge:read when one is added, and a Bridge grant never becomes an
+// ordinary one when its policy is removed: either is refused, without
+// spending the refresh token, until the policy matches the grant again. A
+// matching Bridge grant keeps bridge:read across rotations.
+func TestBridgeReadScopeBoundToGrant(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	policy := func() *auth.BridgeReadPolicy {
+		return &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID}
+	}
+	for _, mode := range []string{"memory", "store"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			env := newPKJWTEnv(t)
+			if mode == "store" {
+				env.o.RefreshStore = newPKJWTRefreshStore()
+			}
+			useEdDSASigning(t, env.o)
+			env.o.CIMDAdvertise = true
+			env.o.DownstreamResources = []auth.DownstreamResource{{Resource: resource}}
+			if err := env.o.ValidateDownstreamResources(); err != nil {
+				t.Fatal(err)
+			}
+			setPolicy := func(p *auth.BridgeReadPolicy) { env.o.DownstreamResources[0].BridgeRead = p }
+			verifier := sha256.Sum256([]byte(pkjwtVerifier))
+			issue := func() string {
+				t.Helper()
+				code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+					base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return code
+			}
+			type result struct {
+				rec  *httptest.ResponseRecorder
+				body map[string]any
+			}
+			post := func(v url.Values, scope []string) result {
+				if len(scope) > 0 {
+					v.Set("scope", scope[0])
+				}
+				rec, body := tokenRequest(env.h, withAssertion(v, env.assertion(t, "https://api.mctl.ai")))
+				return result{rec, body}
+			}
+			exchange := func(code string, scope ...string) result {
+				grant := codeGrant(code)
+				grant.Set("resource", resource)
+				return post(grant, scope)
+			}
+			refresh := func(token string, scope ...string) result {
+				return post(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {cimdID}}, scope)
+			}
+			want := func(r result, scope string) string {
+				t.Helper()
+				if r.rec.Code != http.StatusOK || r.body["scope"] != scope {
+					t.Fatalf("want scope %q, got %d %s", scope, r.rec.Code, r.rec.Body.String())
+				}
+				return r.body["refresh_token"].(string)
+			}
+			refused := func(r result, wantErr string) {
+				t.Helper()
+				if r.rec.Code != http.StatusBadRequest || r.body["error"] != wantErr {
+					t.Fatalf("want %s, got %d %s", wantErr, r.rec.Code, r.rec.Body.String())
+				}
+			}
+
+			// A generic grant, made while the resource had no Bridge policy.
+			generic := want(exchange(issue()), oauthScope)
+			pendingGeneric := issue()
+
+			// The resource gains a Bridge policy whose owner, client and
+			// client authentication all match the generic grant: it is not
+			// widened, at exchange or at refresh, asked for or not.
+			setPolicy(policy())
+			refused(exchange(pendingGeneric), "invalid_grant")
+			refused(refresh(generic), "invalid_grant")
+			refused(refresh(generic, auth.BridgeReadScope), "invalid_grant")
+
+			// A Bridge grant keeps its scope across rotations.
+			bridge := want(exchange(issue(), auth.BridgeReadScope), auth.BridgeReadScope)
+			bridge = want(refresh(bridge), auth.BridgeReadScope)
+			bridge = want(refresh(bridge, auth.BridgeReadScope), auth.BridgeReadScope)
+			pendingBridge := issue()
+
+			// The policy is removed, the resource kept: the Bridge grant fails
+			// closed instead of becoming an ordinary downstream grant.
+			setPolicy(nil)
+			refused(exchange(pendingBridge), "invalid_grant")
+			refused(refresh(bridge), "invalid_grant")
+
+			// Neither refusal spent a refresh token: each grant refreshes again
+			// once the policy matches it, with its own scope.
+			generic = want(refresh(generic), oauthScope)
+			setPolicy(policy())
+			bridge = want(refresh(bridge), auth.BridgeReadScope)
+			refused(refresh(generic), "invalid_grant")
+
+			// The resource itself removed: the Bridge grant is refused too.
+			env.o.DownstreamResources = nil
+			refused(refresh(bridge), "invalid_target")
 		})
 	}
 }

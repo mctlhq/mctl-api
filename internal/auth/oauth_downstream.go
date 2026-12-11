@@ -197,6 +197,50 @@ func (s *OAuthServer) checkBridgeReadGrant(resource, principalID, clientID, meth
 	return nil
 }
 
+// bridgeGrantPrefix tags the resource a refresh session stores for a grant
+// whose consent was for bridge:read: "bridge:read <resource>". The scope is
+// thus bound to the grant, in the existing column, rather than re-derived
+// from whatever policy the resource has at refresh. A build that predates
+// the tag cannot resolve the tagged value as a resource and refuses the
+// session (invalid_target, without spending it), so a rollback fails closed.
+const bridgeGrantPrefix = BridgeReadScope + " "
+
+// grantResource is the resource a code or refresh session stores for a
+// grant on resource, tagged when the grant is a Bridge one.
+func grantResource(resource string, bridge bool) string {
+	if bridge {
+		return bridgeGrantPrefix + resource
+	}
+	return resource
+}
+
+// splitGrantResource undoes grantResource. Every untagged value, which is
+// every session issued before the tag or for another resource, comes back
+// as it was.
+func splitGrantResource(stored string) (resource string, bridge bool) {
+	if r, ok := strings.CutPrefix(stored, bridgeGrantPrefix); ok {
+		return r, true
+	}
+	return stored, false
+}
+
+// errBridgeGrantChanged refuses a grant whose bound scope no longer matches
+// its resource: a grant made without bridge:read on a resource that has a
+// Bridge policy now, or a Bridge grant whose policy (or resource) was
+// removed. Either takes fresh consent; it maps to invalid_grant.
+var errBridgeGrantChanged = errors.New("the grant's scope does not match its resource's current policy")
+
+// checkBridgeGrantBinding refuses a grant on resource whose consent did
+// (bridge) or did not include bridge:read unless the resource's current
+// policy agrees. A grant for any resource without a Bridge policy, made
+// without bridge:read, always passes.
+func (s *OAuthServer) checkBridgeGrantBinding(resource string, bridge bool) error {
+	if (s.bridgeReadPolicy(resource) != nil) != bridge {
+		return errBridgeGrantChanged
+	}
+	return nil
+}
+
 // downstreamResource returns the registry entry whose resource equals the
 // normalized value n.
 func (s *OAuthServer) downstreamResource(n string) (DownstreamResource, bool) {

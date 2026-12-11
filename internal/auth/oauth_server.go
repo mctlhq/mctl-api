@@ -1618,6 +1618,12 @@ func (s *OAuthServer) issueCodeAt(ctx context.Context, login, principalID, clien
 	}
 	entry.TeamGrantID, entry.SelectedTenant, entry.PersonalGrant = teamGrantID, selectedTenant, personal
 	entry.AuthTime = authTime
+	// The scope is bound here, at consent, and never re-derived: the
+	// exchange and every refresh refuse a grant whose resource policy has
+	// changed since (checkBridgeGrantBinding).
+	if s.bridgeReadPolicy(resource) != nil {
+		entry.Scope = BridgeReadScope
+	}
 	if s.IsCIMDClient(clientID) {
 		// Recorded so the code can only be redeemed with the authentication
 		// the client declared when it was issued, even if its document later
@@ -1746,6 +1752,13 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	if len(requested) > 0 && wantResource != entry.Resource {
 		return "", "", fmt.Errorf("%w: the code was issued for a different resource", ErrInvalidTarget)
 	}
+	bridge := entry.Scope == BridgeReadScope
+	if entry.Scope != "" && !bridge {
+		return "", "", errBridgeGrantChanged
+	}
+	if err := s.checkBridgeGrantBinding(entry.Resource, bridge); err != nil {
+		return "", "", err
+	}
 	if err := s.checkBridgeReadGrant(entry.Resource, entry.PrincipalID, clientID, method, scopes); err != nil {
 		return "", "", err
 	}
@@ -1769,7 +1782,7 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	if err != nil {
 		return "", "", err
 	}
-	refreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, entry.Groups, clientID, bound, entry.Resource)
+	refreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, entry.Groups, clientID, bound, grantResource(entry.Resource, bridge))
 	if err != nil {
 		return "", "", err
 	}
@@ -2022,7 +2035,8 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 				refused, downgrade = err, true
 				return err
 			}
-			if err := resourceRefused(sess.Resource); err != nil {
+			res, bridge := splitGrantResource(sess.Resource)
+			if err := resourceRefused(res); err != nil {
 				refused = err
 				return err
 			}
@@ -2030,12 +2044,18 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 			// checked here too, before the successor is written: a registry
 			// entry removed, or a principal dropped from the admins of an
 			// admin-only resource, refuses without spending the token.
-			a, err := s.sessionAudience(sess.Resource)
+			a, err := s.sessionAudience(res)
 			if err != nil {
 				refused = err
 				return err
 			}
 			if _, err := s.checkDownstreamPrincipal(a, sess.PrincipalID); err != nil {
+				refused = err
+				return err
+			}
+			// Likewise a grant whose bound scope its resource's policy no
+			// longer matches; the successor carries the tagged resource.
+			if err := s.checkBridgeGrantBinding(a, bridge); err != nil {
 				refused = err
 				return err
 			}
@@ -2124,24 +2144,29 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	defer s.refreshTokens.rotation.RUnlock()
 	// Another client's attempt must not end a Bridge session: refused before
 	// the delete, as the persistent store does for every session.
-	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID != clientID &&
-		s.bridgeReadPolicy(peeked.Resource) != nil {
-		return "", "", errors.New("client_id mismatch")
+	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID != clientID {
+		if res, bridge := splitGrantResource(peeked.Resource); bridge || s.bridgeReadPolicy(res) != nil {
+			return "", "", errors.New("client_id mismatch")
+		}
 	}
 	// A refusal on the resource must not delete the token; a downgrade
 	// falls through and spends it below.
 	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID == clientID &&
 		checkSessionAuthMethod(peeked.AuthMethod, method) == nil {
-		if err := resourceRefused(peeked.Resource); err != nil {
+		res, bridge := splitGrantResource(peeked.Resource)
+		if err := resourceRefused(res); err != nil {
 			return "", "", err
 		}
 		// Likewise a removed registry entry or a principal no longer
 		// allowed on a downstream resource: refused before the delete.
-		aud, err := s.sessionAudience(peeked.Resource)
+		aud, err := s.sessionAudience(res)
 		if err != nil {
 			return "", "", err
 		}
 		if _, err := s.checkDownstreamPrincipal(aud, peeked.PrincipalID); err != nil {
+			return "", "", err
+		}
+		if err := s.checkBridgeGrantBinding(aud, bridge); err != nil {
 			return "", "", err
 		}
 		if err := s.checkBridgeReadGrant(aud, peeked.PrincipalID, clientID, method, scopes); err != nil {
@@ -2162,10 +2187,11 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if err := checkSessionAuthMethod(entry.AuthMethod, method); err != nil {
 		return "", "", err
 	}
-	if err := resourceRefused(entry.Resource); err != nil {
+	res, bridge := splitGrantResource(entry.Resource)
+	if err := resourceRefused(res); err != nil {
 		return "", "", err
 	}
-	if s.isGlovoFlow(entry.Resource) {
+	if s.isGlovoFlow(res) {
 		// No team grant is bound without the Postgres store.
 		return "", "", ErrTeamGrantInvalid
 	}
@@ -2181,8 +2207,11 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if !s.PrincipalMode {
 		groups, fresh = s.sessionGroups(entry.Login, entry.Groups)
 	}
-	aud, err := s.sessionAudience(entry.Resource)
+	aud, err := s.sessionAudience(res)
 	if err != nil {
+		return "", "", err
+	}
+	if err := s.checkBridgeGrantBinding(aud, bridge); err != nil {
 		return "", "", err
 	}
 	if err := s.checkBridgeReadGrant(aud, entry.PrincipalID, clientID, method, scopes); err != nil {
@@ -2668,6 +2697,9 @@ type authCodeEntry struct {
 	// AuthTime is the upstream's report of the human's last authentication,
 	// set only for a link code.
 	AuthTime int64 `json:",omitempty"`
+	// Scope is the scope consented to when the code was issued: BridgeReadScope
+	// for a resource with a Bridge policy then, else empty.
+	Scope string `json:",omitempty"`
 }
 
 type pendingAuth struct {
