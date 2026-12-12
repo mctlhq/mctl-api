@@ -84,7 +84,7 @@ func (p *githubProvider) Verify(ctx context.Context, raw string) (*Verified, err
 	}
 	return &Verified{
 		Identity: Identity{Provider: ProviderGitHub, Subject: strconv.FormatInt(id, 10), Display: login, Kind: KindHuman},
-		Claims:   Claims{Groups: groups, GitHubID: id},
+		Claims:   Claims{Groups: groups, GitHubID: id, GitHubTokenKind: kind},
 	}, nil
 }
 

@@ -446,7 +446,15 @@ func main() {
 	// With MCTL_FEDERATION_DISABLED on, none of this runs: the kill switch is
 	// the rollback for exactly these refusals, so it must reach the
 	// pre-registry chain instead of crash-looping on them.
-	federationRegistry, fedErr := buildFederationRegistry(rootCtx, cfg, ghValidator, gitReader, oauthServer)
+	// Raw GitHub tokens as the bearer (mctl-api#525). Sign-in and identity
+	// linking keep using ghValidator whatever the mode.
+	githubBearerMode := cfg.githubBearerMode()
+	slog.Info("github bearer mode", "mode", githubBearerMode)
+	bearerValidator := ghValidator
+	if githubBearerMode == auth.GitHubBearerDeny {
+		bearerValidator = nil
+	}
+	federationRegistry, fedErr := buildFederationRegistry(rootCtx, cfg, bearerValidator, gitReader, oauthServer)
 	if fedErr != nil {
 		slog.Error("invalid configuration", "error", fmt.Errorf("MCTL_OIDC_PROVIDERS: %w", fedErr))
 		if principalStore != nil {
@@ -470,7 +478,8 @@ func main() {
 	principalAuthz := cfg.principalAuthz(gitReader)
 	authMiddleware := auth.Middleware(ghValidator, gitReader, dexVerifier, oauthServer,
 		auth.WithPrincipalResolver(principalResolver), auth.WithFederationRegistry(federationRegistry),
-		auth.WithAgentRunResolver(agentRunResolver), auth.WithPrincipalAuthz(principalAuthz))
+		auth.WithAgentRunResolver(agentRunResolver), auth.WithPrincipalAuthz(principalAuthz),
+		auth.WithGitHubBearerMode(githubBearerMode))
 
 	argoClient := argocd.NewClient(cfg.ArgoCDURL, cfg.ArgoCDToken)
 
@@ -2072,6 +2081,9 @@ type config struct {
 	// boot: an unknown value, or principal before this build implements it,
 	// refuses to start.
 	TenantAuthzModeRaw string
+	// GitHubBearerModeRaw is GITHUB_BEARER_MODE (mctl-api#525): observe,
+	// deny-admin (default) or deny. An unknown value refuses to start.
+	GitHubBearerModeRaw string
 	// AgentReceiptGateRaw is MCTL_AGENT_RECEIPT_GATE (mctl-api#723): off
 	// (default), observe or enforce. An unknown value refuses to start.
 	AgentReceiptGateRaw string
@@ -2248,6 +2260,7 @@ func loadConfig() config {
 		ApprovalMaxDecisionAgeRaw:           os.Getenv("ACTION_APPROVAL_MAX_DECISION_AGE"),
 		ApprovalStrictPolicyRaw:             os.Getenv("ACTION_APPROVAL_REQUIRE_REGISTERED_POLICY"),
 		AdminPrincipalsRaw:                  os.Getenv("ADMIN_PRINCIPALS"),
+		GitHubBearerModeRaw:                 os.Getenv("GITHUB_BEARER_MODE"),
 		PrincipalsDisabled:                  killSwitchOn(os.Getenv("PRINCIPALS_DISABLED")),
 		PrincipalDBConfigured:               postgresURL(os.Getenv("SURFACE_IDENTITY_DB_URL")) != "" || postgresURL(os.Getenv("AUDIT_DB_URL")) != "",
 		SignupPublicWorkspaces:              os.Getenv("SIGNUP_PUBLIC_WORKSPACES") == "true",
@@ -2492,6 +2505,9 @@ func (c config) validate() error {
 	if err := c.validatePrincipalMode(mode); err != nil {
 		return err
 	}
+	if _, err := auth.ParseGitHubBearerMode(c.GitHubBearerModeRaw); err != nil {
+		return err
+	}
 	if c.CollabEnabled && !c.CollabDBConfigured {
 		return errors.New("COLLAB_ENABLED=true needs its own COLLAB_DB_URL (a valid postgres URL; AUDIT_DB_URL is never used as a fallback)")
 	}
@@ -2625,6 +2641,16 @@ func (c config) validatePrincipalMode(mode mctlapi.TenantAuthzMode) error {
 		slog.Warn("ADMIN_USERS is set but ignored in principal mode; platform admins are ADMIN_PRINCIPALS")
 	}
 	return nil
+}
+
+// githubBearerMode is the parsed GITHUB_BEARER_MODE; validate has already
+// refused an unknown value.
+func (c config) githubBearerMode() auth.GitHubBearerMode {
+	m, err := auth.ParseGitHubBearerMode(c.GitHubBearerModeRaw)
+	if err != nil {
+		return auth.GitHubBearerDenyAdmin
+	}
+	return m
 }
 
 // adminPrincipals is the parsed ADMIN_PRINCIPALS; validate has already

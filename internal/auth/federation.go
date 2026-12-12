@@ -68,6 +68,10 @@ type Claims struct {
 	// (the GitHub PAT provider always; the local-OAuth provider only once
 	// slice B mints ghid).
 	GitHubID int64
+	// GitHubTokenKind is set only by the raw GitHub token provider, never by
+	// a local OAuth JWT for a GitHub login: it marks the bearer
+	// GITHUB_BEARER_MODE applies to.
+	GitHubTokenKind string
 	// CIRepository is the "owner/repo" a GitHub Actions OIDC token was
 	// minted for (githubActionsProvider only). Authorization compares it to
 	// the deploy request and the component's registered source repository.

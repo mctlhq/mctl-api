@@ -112,6 +112,7 @@ docker run -p 8080:8080 mctl-api
 | `SHUTDOWN_DRAIN_DELAY` | Go duration the pod keeps serving after SIGTERM with `/readyz` at 503 (`checks.shutdown=draining`) before the listener closes. Keep it plus the 10s shutdown timeout below the pod's `terminationGracePeriodSeconds`. Invalid or non-positive values use the default. | `5s` | No |
 | `AUTH_REQUIRED` | Enable authentication | `true` | No |
 | `ADMIN_USERS` | Admin GitHub usernames (comma-separated) | — | No |
+| `GITHUB_BEARER_MODE` | What a raw GitHub token sent as the bearer may do: `deny-admin` (refused for platform admins), `deny` (refused for everyone) or `observe` (nothing refused, only counted; rollback only). An unknown value refuses startup. See [GitHub tokens as the bearer](docs/federation.md#github-tokens-as-the-bearer-mctl-api525) | `deny-admin` | No |
 | `GITOPS_REPO_URL` | GitOps repository URL | `https://github.com/mctlhq/mctl-gitops.git` | No |
 | `GITOPS_BRANCH` | GitOps branch | `main` | No |
 | `GITOPS_LOCAL_PATH` | Local cache path for gitops clone | `/tmp/mctl-gitops` | No |
@@ -211,9 +212,9 @@ Bearer tokens are verified by the federation registry ([docs/federation.md](docs
 | MCTL OAuth access token (MCP clients, `mctl auth login`) | JWT whose `iss` is this server | Local signing key; groups re-resolved from gitops (see below) |
 | ZITADEL OIDC JWT | JWT whose `iss` is `auth.mctl.ai` | JWKS and audience (`MCTL_OIDC_PROVIDERS`) |
 | Service and surface tokens | Exact match of a configured static secret | Constant-time comparison |
-| GitHub token (deprecated, mctlhq/mctl-api#525) | Opaque token no static secret matches | GitHub API |
+| GitHub token (deprecated, mctlhq/mctl-api#525; not accepted for platform admins) | Opaque token no static secret matches | GitHub API |
 
-Get a token: sign in with the mctl CLI (`mctl auth login`, browser sign-in through auth.mctl.ai; see [REST API](#rest-api) for using it with curl), or visit [mctl.ai/mcp](https://mctl.ai/mcp) to connect an MCP client through OAuth. A GitHub token as the bearer still works but is deprecated and will stop being accepted (mctlhq/mctl-api#525).
+Get a token: sign in with the mctl CLI (`mctl auth login`, browser sign-in through auth.mctl.ai; see [REST API](#rest-api) for using it with curl), or visit [mctl.ai/mcp](https://mctl.ai/mcp) to connect an MCP client through OAuth. A GitHub token as the bearer is refused for platform admins (`GITHUB_BEARER_MODE`); for other callers it still works but is deprecated and will stop being accepted (mctlhq/mctl-api#525).
 
 ### Authorization group freshness
 

@@ -20,7 +20,10 @@
 //
 // Run with:
 //
-// MCTL_TEST_TOKEN=$(gh auth token) go test ./e2e/ -v -tags e2e -timeout 30m
+// MCTL_TEST_TOKEN=<mctl access token> go test ./e2e/ -v -tags e2e -timeout 30m
+//
+// Take the token from `mctl auth login` (README, "REST API"). A GitHub token of
+// a platform admin is refused (GITHUB_BEARER_MODE).
 //
 // TestE2E_FullPlatformSmokeTest triggers the smoke-test ClusterWorkflowTemplate which
 // verifies the complete lifecycle: deploy → env+secrets in pod → DB provision → update-config → retire.
