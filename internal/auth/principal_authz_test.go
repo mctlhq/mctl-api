@@ -213,7 +213,9 @@ func TestMiddleware_PrincipalMode(t *testing.T) {
 	v.cache["gho_alice"] = &githubUserInfo{Login: "alice", ID: 4242, CachedAt: time.Now()}
 	run := func(pr PrincipalResolver, pa *PrincipalAuthz) (int, *User) {
 		var got *User
-		h := Middleware(v, nil, nil, nil, WithPrincipalResolver(pr), WithPrincipalAuthz(pa))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// observe: alice signs in with a GitHub token, and legacy makes her
+		// an admin (GITHUB_BEARER_MODE is covered in github_bearer_test.go).
+		h := Middleware(v, nil, nil, nil, WithPrincipalResolver(pr), WithPrincipalAuthz(pa), WithGitHubBearerMode(GitHubBearerObserve))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			got = UserFromContext(r.Context())
 		}))
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/whoami", nil)

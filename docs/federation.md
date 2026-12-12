@@ -237,6 +237,38 @@ provider groups from authorization altogether: membership is read from
 GitOps by the caller's principal id. Until it is switched on, this table
 holds.
 
+## GitHub tokens as the bearer (mctl-api#525)
+
+The only check a raw GitHub token gets is GitHub's `GET /user`, which answers
+200 for any token that acts for a user: a personal access token of any scope,
+including a read-only one, and the user token of any OAuth or GitHub App the
+person authorized. `GITHUB_BEARER_MODE` limits what such a token may do:
+
+| Mode | Platform admin | Everyone else |
+|---|---|---|
+| `deny-admin` (default) | 401 | accepted |
+| `deny` | 401 | 401; no unknown bearer is sent to GitHub |
+| `observe` | accepted | accepted |
+
+"Platform admin" is the final answer in the configured `TENANT_AUTHZ_MODE`
+(`ADMIN_PRINCIPALS` in principal mode, `ADMIN_USERS` otherwise). The policy
+covers REST and `/mcp`, with or without `MCTL_FEDERATION_DISABLED`. Sign-in
+through GitHub, identity linking, local OAuth JWTs, ZITADEL, GitHub Actions
+OIDC and static tokens are not affected.
+
+`github_bearer_decisions_total{kind,admin,decision}` counts every request a
+GitHub token authenticated: `allowed`, `would_deny` (the next stricter mode
+refuses it) or `denied`. Each `would_deny` and `denied` also logs `github
+bearer token <decision>` with `login`, `kind`, `admin`, `user_agent` and
+`path`, not deduplicated. In `deny` mode a GitHub token is no longer verified,
+so it shows only as `federation_token_verifications_total{provider="none",result="unclaimed"}`.
+A request refused with 503 because principal authorization was unavailable is
+counted as `would_deny` with `admin="unknown"`.
+
+Before setting `deny`, `decision="would_deny"` under `deny-admin` has to reach
+zero. `observe` gives admin back to every GitHub token of an admin; use it only
+to roll back.
+
 ## ZITADEL (mctl-api#434)
 
 ZITADEL is the MCTL human identity provider (mctlhq/.github#157). It enters

@@ -63,6 +63,11 @@ type User struct {
 	// claim.
 	githubLogin bool
 
+	// githubTokenKind is non-empty when the caller authenticated with a raw
+	// GitHub token as the bearer, and names its kind. A local OAuth JWT for
+	// the same login leaves it empty. Read by GITHUB_BEARER_MODE.
+	githubTokenKind string
+
 	// usageWriter is set only on the usage-writer principal, authenticated
 	// by MCTL_USAGE_WRITER_TOKEN (mctlhq/.github#50). Unexported for the same
 	// reason as service.
@@ -1113,10 +1118,16 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 		o(&cfg)
 	}
 
+	// In deny mode no unknown bearer is sent to GitHub at all.
+	bearerValidator := validator
+	if cfg.githubBearerMode == GitHubBearerDeny {
+		bearerValidator = nil
+	}
+
 	federationDisabled := federationKillSwitchOn(os.Getenv("MCTL_FEDERATION_DISABLED"))
 	registry := cfg.federationRegistry
 	if !federationDisabled && registry == nil {
-		registry = defaultFederationRegistry(validator, resolver, dex, oauth, surfaces, usageWriter, evidenceWriter, registryPublisher, supportProducer, securityProviders, glovoWorker, glovoFacade)
+		registry = defaultFederationRegistry(bearerValidator, resolver, dex, oauth, surfaces, usageWriter, evidenceWriter, registryPublisher, supportProducer, securityProviders, glovoWorker, glovoFacade)
 	}
 
 	return func(next http.Handler) http.Handler {
@@ -1232,7 +1243,11 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 					}
 				} else {
 					// GitHub token path: validate via GitHub API, resolve groups from gitops.
-					login, githubID, ghErr := validator.ValidateIdentity(r.Context(), token)
+					if bearerValidator == nil {
+						writeErr("unrecognized bearer token")
+						return
+					}
+					login, githubID, ghErr := bearerValidator.ValidateIdentity(r.Context(), token)
 					if ghErr != nil {
 						slog.Warn("github auth failed", "error", ghErr, "path", r.URL.Path)
 						writeErr(ghErr.Error())
@@ -1241,6 +1256,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 					groups := resolveGroups(login, validator, resolver)
 					user = NewGitHubUser(login, groups)
 					user.githubID = githubID
+					user.githubTokenKind = githubTokenKind(token)
 				}
 			default:
 				// Federation registry (mctl-api#374): a single lookup
@@ -1262,6 +1278,10 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 				return
 			}
 			if !applyPrincipalAuthz(w, r, cfg.principalAuthz, user) {
+				recordUndecidedGitHubBearer(r, user)
+				return
+			}
+			if !applyGitHubBearerMode(r, cfg.githubBearerMode, user, writeErr) {
 				return
 			}
 
@@ -1281,6 +1301,7 @@ type middlewareConfig struct {
 	principalAuthz     *PrincipalAuthz
 	federationRegistry *Registry
 	agentRuns          AgentRunResolver
+	githubBearerMode   GitHubBearerMode
 }
 
 // WithPrincipalResolver resolves every authenticated caller to its
@@ -1441,6 +1462,7 @@ func userFromVerified(v *Verified) *User {
 		if v.Claims.TokenPrincipal != "" {
 			u.principalID, u.tokenPrincipal = v.Claims.TokenPrincipal, true
 		}
+		u.githubTokenKind = v.Claims.GitHubTokenKind
 		u.tokenPID = v.Claims.TokenPID
 		u.tokenAudience, u.supportAudience = v.Claims.TokenAudience, v.Claims.SupportAudience
 		u.glovoAudience = v.Claims.GlovoAudience

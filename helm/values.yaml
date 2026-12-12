@@ -108,6 +108,11 @@ env:
   # authentication chain.
   MCTL_OIDC_PROVIDERS: ""
   MCTL_FEDERATION_DISABLED: ""
+  # Raw GitHub tokens as the bearer (mctl-api#525, docs/federation.md): empty
+  # or "deny-admin" refuses them for platform admins; "deny" refuses them for
+  # everyone; "observe" refuses nothing (rollback only). Any other value
+  # refuses boot.
+  GITHUB_BEARER_MODE: ""
   # Commerce accept-only kill switch (mctl-api#570, docs/commerce-ledger.md
   # "Pausing acceptance"): refuses new quotes and accepts, keeps the drain live.
   COMMERCE_ACCEPT_DISABLED: ""
