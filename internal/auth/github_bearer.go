@@ -74,6 +74,28 @@ func init() {
 	prometheus.MustRegister(githubBearerDecisions)
 }
 
+// recordGitHubBearer counts one decision and logs every one that is not a
+// plain "allowed". The log is not deduplicated like the sightings: it is how
+// the callers that still have to move off GitHub tokens are found.
+func recordGitHubBearer(r *http.Request, u *User, admin, decision string) {
+	githubBearerDecisions.WithLabelValues(u.githubTokenKind, admin, decision).Inc()
+	if decision == "allowed" {
+		return
+	}
+	slog.Warn("github bearer token "+decision, "login", u.ID, "kind", u.githubTokenKind, "admin", admin,
+		"user_agent", userAgentFromContext(withUserAgent(r.Context(), r.UserAgent())), "path", r.URL.Path)
+}
+
+// recordUndecidedGitHubBearer counts a GitHub token whose request was refused
+// before the policy ran, because principal authorization was unavailable.
+// Whether the caller is an admin is unknown, and leaving it out would let
+// would_deny read zero while such callers still exist.
+func recordUndecidedGitHubBearer(r *http.Request, u *User) {
+	if u.githubTokenKind != "" {
+		recordGitHubBearer(r, u, "unknown", "would_deny")
+	}
+}
+
 // applyGitHubBearerMode runs the policy on a caller authenticated by a raw
 // GitHub token. It must run after applyPrincipalAuthz, so that IsAdmin is the
 // final answer in every TENANT_AUTHZ_MODE. It answers false after writing the
@@ -98,14 +120,7 @@ func applyGitHubBearerMode(r *http.Request, mode GitHubBearerMode, u *User, writ
 			decision = "would_deny"
 		}
 	}
-	githubBearerDecisions.WithLabelValues(u.githubTokenKind, strconv.FormatBool(admin), decision).Inc()
-	if decision == "allowed" {
-		return true
-	}
-	// Not deduplicated like the sightings: this line is how the callers that
-	// still have to move off GitHub tokens are found.
-	slog.Warn("github bearer token "+decision, "login", u.ID, "kind", u.githubTokenKind, "admin", admin,
-		"user_agent", userAgentFromContext(withUserAgent(r.Context(), r.UserAgent())), "path", r.URL.Path)
+	recordGitHubBearer(r, u, strconv.FormatBool(admin), decision)
 	if decision != "denied" {
 		return true
 	}

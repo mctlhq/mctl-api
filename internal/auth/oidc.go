@@ -1278,6 +1278,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 				return
 			}
 			if !applyPrincipalAuthz(w, r, cfg.principalAuthz, user) {
+				recordUndecidedGitHubBearer(r, user)
 				return
 			}
 			if !applyGitHubBearerMode(r, cfg.githubBearerMode, user, writeErr) {

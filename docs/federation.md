@@ -262,6 +262,8 @@ refuses it) or `denied`. Each `would_deny` and `denied` also logs `github
 bearer token <decision>` with `login`, `kind`, `admin`, `user_agent` and
 `path`, not deduplicated. In `deny` mode a GitHub token is no longer verified,
 so it shows only as `federation_token_verifications_total{provider="none",result="unclaimed"}`.
+A request refused with 503 because principal authorization was unavailable is
+counted as `would_deny` with `admin="unknown"`.
 
 Before setting `deny`, `decision="would_deny"` under `deny-admin` has to reach
 zero. `observe` gives admin back to every GitHub token of an admin; use it only

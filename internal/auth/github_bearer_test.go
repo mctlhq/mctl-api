@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -160,6 +161,24 @@ func TestMiddleware_GitHubBearerDecisionsAreCountedAndLogged(t *testing.T) {
 		if strings.Contains(out, secret) {
 			t.Fatalf("log leaks a token: %s", out)
 		}
+	}
+}
+
+// A GitHub token refused because principal authorization is unavailable still
+// shows up in the migration gate, with the admin answer marked unknown.
+func TestMiddleware_GitHubBearerCountedWhenAuthzUnavailable(t *testing.T) {
+	t.Setenv("AUTH_REQUIRED", "true")
+	resolver := &fakePrincipals{answers: map[string]string{"github||4242": pzMember}}
+	pa := &PrincipalAuthz{Members: pzMembers{err: errors.New("gitops unavailable")}}
+	h := Middleware(bearerValidatorFor(t), nil, nil, nil, WithPrincipalResolver(resolver), WithPrincipalAuthz(pa))
+	counter := githubBearerDecisions.WithLabelValues("classic_pat", "unknown", "would_deny")
+	before := testutil.ToFloat64(counter)
+
+	if code, body, u := bearerRequest(h, "ghp_bob"); code != http.StatusServiceUnavailable || u != nil {
+		t.Fatalf("authz unavailable: %d %s", code, body)
+	}
+	if got := testutil.ToFloat64(counter) - before; got != 1 {
+		t.Errorf("would_deny with unknown admin: delta = %v, want 1", got)
 	}
 }
 
