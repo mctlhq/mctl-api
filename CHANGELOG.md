@@ -1,5 +1,44 @@
 # Changelog
 
+## [4.187.0](https://github.com/mctlhq/mctl-api/compare/4.186.3...4.187.0) (2026-12-12)
+
+
+### Features
+
+* **agents:** issue-1162-fix-devloop-a-cancelled-request-after-th ([471b70d](https://github.com/mctlhq/mctl-api/commit/471b70df97742ff6512c234623c7fa659438d153))
+* **allowlist:** check provenance and baseline before dispatch ([43503d2](https://github.com/mctlhq/mctl-api/commit/43503d2ebee9cd438c1d6ec21978c340184f87b6))
+* **allowlist:** require a separate pull-request token ([d28a888](https://github.com/mctlhq/mctl-api/commit/d28a8887dd9c1c38f5666d6be6bd1c0ca050bdce))
+* **approvals:** decide a DevLoop from a link that names its content ([9c3f0c3](https://github.com/mctlhq/mctl-api/commit/9c3f0c3d31b0b089668aff0bdc367abd95d34283))
+* **approvals:** decide a DevLoop from a link that names its content ([c334d9c](https://github.com/mctlhq/mctl-api/commit/c334d9c21a75bc2d7b806842fbbe349bad25691a))
+* **devloop:** stage advisory proposal review in observe mode ([a990c18](https://github.com/mctlhq/mctl-api/commit/a990c185d769d13b949c3e9c2b7a70c578188bd4))
+* **devloop:** stage advisory proposal review in observe mode ([909da92](https://github.com/mctlhq/mctl-api/commit/909da92f8ada48cc447235aec37c118d3ebfe487))
+* **mcp:** propose portal allowlist changes behind an MFA grant ([114138a](https://github.com/mctlhq/mctl-api/commit/114138ab0ae3846060b2d8b9f6f986820de5a426))
+* **oauth:** add a default-off bridge:read issuer policy ([0daf0c3](https://github.com/mctlhq/mctl-api/commit/0daf0c3c29c352caef5c8f311d0997d3b8a9e9a3))
+* **oauth:** add a disabled-by-default bridge:read downstream policy ([e022026](https://github.com/mctlhq/mctl-api/commit/e0220266fe8986ff5386b2e8b34667a37ce4991d))
+* **operations:** drop the image pin from the incidents operation ([c8ee01d](https://github.com/mctlhq/mctl-api/commit/c8ee01d0c7a591a13888524ce5e90c717d07fdbe))
+
+
+### Bug Fixes
+
+* **agents:** issue-1162-fix-devloop-a-cancelled-request-after-th ([3265c15](https://github.com/mctlhq/mctl-api/commit/3265c150234b44e8ff92033df1bf84e7133d52d4))
+* **deps:** patch Go and library vulnerabilities reported by govulncheck ([1cca511](https://github.com/mctlhq/mctl-api/commit/1cca511df9a50306365115cf1bc211bfa53802f6))
+* **deps:** patch Go and library vulnerabilities reported by govulncheck ([a700d58](https://github.com/mctlhq/mctl-api/commit/a700d58ad01823e03ac7a3fdcf9b02751ec98413))
+* **devloop:** bound advisory planner GitHub traffic ([04b97fa](https://github.com/mctlhq/mctl-api/commit/04b97fa10ecc4984a5b0ff91987d702332d966fc))
+* **devloop:** preflight anonymous review budget ([7f69647](https://github.com/mctlhq/mctl-api/commit/7f69647c4d1702ce05a9e3c02246c380926e18ed))
+* **devloop:** skip planner work when the GitHub budget is spent ([6fd00d1](https://github.com/mctlhq/mctl-api/commit/6fd00d147d51864096adf34dbe964494a59bd6de))
+* **glovo:** replay a concurrent same-key order create ([fbfae55](https://github.com/mctlhq/mctl-api/commit/fbfae5592e247b2549c38a5189e816c00fa6d30d))
+* **glovo:** replay a concurrent same-key order create ([b346b04](https://github.com/mctlhq/mctl-api/commit/b346b04c73700a9361d6102d73bba66d6aca4b6f))
+* **mcp:** keep retired stats view URIs readable ([9071578](https://github.com/mctlhq/mctl-api/commit/90715785b107ffee44543b553cc826c2a21a461f))
+* **mcp:** keep retired stats view URIs readable ([68f7355](https://github.com/mctlhq/mctl-api/commit/68f7355d9f9d51e4c4cf34ad89de02374a1246d0)), closes [#1189](https://github.com/mctlhq/mctl-api/issues/1189)
+* **oauth:** bind bridge:read to the grant, not the current policy ([b7e3dd4](https://github.com/mctlhq/mctl-api/commit/b7e3dd44fd7cd44a3897fe91020b6e3c1ce5327a))
+* **oauth:** harden the conditional code take ([2db7e9b](https://github.com/mctlhq/mctl-api/commit/2db7e9b1bdb63ee416e928501037a9e95a97e712))
+* **oauth:** keep a Bridge code when only its scope is refused ([330e9f9](https://github.com/mctlhq/mctl-api/commit/330e9f927618e2e20dbd2a65eb744f1bf7e8a2a1))
+* **oauth:** keep legacy scope handling and Bridge sessions intact ([c4a3a55](https://github.com/mctlhq/mctl-api/commit/c4a3a556dda263c76963857ef76015400a89dab7))
+* **oauth:** record and recheck the Bridge scope at consent ([1a973d2](https://github.com/mctlhq/mctl-api/commit/1a973d2755f95d05e7fc8bfdaf86a41be4eed2cf))
+* **oauth:** report the bound scope from the issuer ([d513f50](https://github.com/mctlhq/mctl-api/commit/d513f509c5c4935a12efd60a4dba04a371db522a))
+* **ui:** readable requester and expiry on the approval pages ([8bdc994](https://github.com/mctlhq/mctl-api/commit/8bdc994d2368cd6141aa53c24fcdb28505271a0c))
+* **ui:** readable requester and expiry on the approval pages ([a037696](https://github.com/mctlhq/mctl-api/commit/a037696e30f6d9c478333d7c0be68d98eefcbcb7)), closes [#1132](https://github.com/mctlhq/mctl-api/issues/1132)
+
 ## [4.186.3](https://github.com/mctlhq/mctl-api/compare/4.186.2...4.186.3) (2026-12-06)
 
 
