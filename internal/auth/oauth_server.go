@@ -1724,15 +1724,17 @@ func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(aut
 }
 
 // decodeCodeEntry decodes a stored authorization code. A payload that does
-// not decode, or decodes to an entry without a client (JSON null, {}), is a
-// failed read, not a code: every issued code names its client.
+// not decode, or decodes to an entry missing a field every redeemable code
+// has (JSON null, {}, or a null client, redirect URI or PKCE challenge), is
+// a failed read, not a code: the token endpoint requires a redirect_uri and
+// a code_verifier, so a code without them was never one it could redeem.
 func decodeCodeEntry(p []byte) (authCodeEntry, error) {
 	var e authCodeEntry
 	if err := decodeFlow(flowstore.KindCode, p, &e); err != nil {
 		return authCodeEntry{}, err
 	}
-	if e.ClientID == "" {
-		return authCodeEntry{}, fmt.Errorf("decode %s: entry has no client", flowstore.KindCode)
+	if e.ClientID == "" || e.RedirectURI == "" || e.CodeChallenge == "" {
+		return authCodeEntry{}, fmt.Errorf("decode %s: entry lacks a client, redirect URI or PKCE challenge", flowstore.KindCode)
 	}
 	return e, nil
 }
@@ -1794,6 +1796,31 @@ func (s *OAuthServer) ExchangeCodeWithClientAuth(ctx context.Context, code, code
 // resource the code was issued for is refused with ErrInvalidTarget and
 // mints nothing.
 func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, scopes ...string) (string, string, error) {
+	g, err := s.ExchangeCodeGrant(ctx, code, codeVerifier, clientID, redirectURI, ca, requested, scopes...)
+	return g.AccessToken, g.RefreshToken, err
+}
+
+// TokenGrant is what a successful token request issued. Scope is the scope
+// bound to the grant: BridgeReadScope for a Bridge grant, else "" (the
+// legacy grant, reported as the general API scope).
+type TokenGrant struct {
+	AccessToken  string
+	RefreshToken string
+	Scope        string
+}
+
+// ExchangeCodeGrant is ExchangeCodeForResource that also reports the scope
+// it bound, so the token response need not read it back out of the token.
+func (s *OAuthServer) ExchangeCodeGrant(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, scopes ...string) (TokenGrant, error) {
+	var scope string
+	access, refresh, err := s.exchangeCode(ctx, code, codeVerifier, clientID, redirectURI, ca, requested, &scope, scopes...)
+	if err != nil {
+		return TokenGrant{}, err
+	}
+	return TokenGrant{AccessToken: access, RefreshToken: refresh, Scope: scope}, nil
+}
+
+func (s *OAuthServer) exchangeCode(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, boundScope *string, scopes ...string) (string, string, error) {
 	method, err := s.authenticateClient(ctx, clientID, ca)
 	if err != nil {
 		return "", "", err
@@ -1803,7 +1830,10 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 		if wantResource, err = s.FlowResource(requested); err != nil {
 			return "", "", err
 		}
-		if err := s.CheckBridgeReadRequest(wantResource, clientID, scopes); err != nil {
+		// The scope is left to keep below, which refuses it without
+		// spending the code only once PKCE and the rest have passed, as it
+		// does when no resource is named.
+		if err := s.CheckBridgeReadRequest(wantResource, clientID, scopes); err != nil && !errors.Is(err, ErrInvalidScope) {
 			return "", "", err
 		}
 		if s.bridgeReadPolicy(wantResource) != nil && method != cimd.AuthMethodPrivateKeyJWT {
@@ -1888,6 +1918,9 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	refreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, entry.Groups, clientID, bound, grantResource(entry.Resource, bridge))
 	if err != nil {
 		return "", "", err
+	}
+	if bridge {
+		*boundScope = BridgeReadScope
 	}
 	s.touchClient(clientID)
 	return accessToken, refreshToken, nil
@@ -2107,6 +2140,22 @@ func (s *OAuthServer) RefreshAccessTokenWithClientAuth(ctx context.Context, refr
 // token presented without its assertion is treated as a downgrade whatever
 // resource the request names.
 func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, scopes ...string) (string, string, error) {
+	g, err := s.RefreshGrant(ctx, refreshToken, clientID, ca, requested, scopes...)
+	return g.AccessToken, g.RefreshToken, err
+}
+
+// RefreshGrant is RefreshAccessTokenForResource that also reports the scope
+// bound to the session it rotated.
+func (s *OAuthServer) RefreshGrant(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, scopes ...string) (TokenGrant, error) {
+	var scope string
+	access, refresh, err := s.refreshAccessToken(ctx, refreshToken, clientID, ca, requested, &scope, scopes...)
+	if err != nil {
+		return TokenGrant{}, err
+	}
+	return TokenGrant{AccessToken: access, RefreshToken: refresh, Scope: scope}, nil
+}
+
+func (s *OAuthServer) refreshAccessToken(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, boundScope *string, scopes ...string) (string, string, error) {
 	method, err := s.authenticateClient(ctx, clientID, ca)
 	if err != nil {
 		return "", "", err
@@ -2142,8 +2191,9 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		downgrade, revokeGrant := false, false
 		var grant teamgrant.Grant
 		var aud string
+		var bridgeGrant bool
 		accept := func(ctx context.Context, tx pgx.Tx, sess refreshstore.Session) error {
-			refused, downgrade, revokeGrant, grant, aud = nil, false, false, teamgrant.Grant{}, ""
+			refused, downgrade, revokeGrant, grant, aud, bridgeGrant = nil, false, false, teamgrant.Grant{}, "", false
 			if err := checkSessionAuthMethod(sess.AuthMethod, method); err != nil {
 				refused, downgrade = err, true
 				return err
@@ -2176,7 +2226,7 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 				refused = err
 				return err
 			}
-			aud = a
+			aud, bridgeGrant = a, bridge
 			if err := s.refreshablePrincipal(sess.Login, sess.PrincipalID); err != nil {
 				refused = err
 				return err
@@ -2248,6 +2298,9 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		accessToken, err := s.issueJWTWithGrant(sess.Login, sess.PrincipalID, groups, aud, clientID, sess.TeamGrantID, grant.Tenant, grant.IsPersonal())
 		if err != nil {
 			return "", "", err
+		}
+		if bridgeGrant {
+			*boundScope = BridgeReadScope
 		}
 		s.touchClient(clientID)
 		return accessToken, newToken, nil
@@ -2341,6 +2394,9 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	newRefreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, snapshot, clientID, entry.AuthMethod, entry.Resource)
 	if err != nil {
 		return "", "", err
+	}
+	if bridge {
+		*boundScope = BridgeReadScope
 	}
 	s.touchClient(clientID)
 	return accessToken, newRefreshToken, nil

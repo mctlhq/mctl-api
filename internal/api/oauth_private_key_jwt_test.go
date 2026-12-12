@@ -903,3 +903,38 @@ func TestBridgeReadExchangeOfStaleCodeIsSpent(t *testing.T) {
 		t.Fatalf("stale code was kept: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// With an explicit resource, as without one, a wrong scope keeps the code
+// only when the rest of the request is valid: a wrong verifier spends it.
+func TestBridgeReadExplicitResourceScopeRefusalAfterPKCE(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	ctx := context.Background()
+	env := newPKJWTEnv(t)
+	useEdDSASigning(t, env.o)
+	env.o.CIMDAdvertise = true
+	env.o.DownstreamResources = []auth.DownstreamResource{{
+		Resource:   resource,
+		BridgeRead: &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID},
+	}}
+	if err := env.o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	verifier := sha256.Sum256([]byte(pkjwtVerifier))
+	code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := codeGrant(code)
+	bad.Set("resource", resource)
+	bad.Set("scope", "mctl")
+	bad.Set("code_verifier", "wrong-verifier-wrong-verifier-wrong-verifier-0")
+	if rec, _ := tokenRequest(env.h, withAssertion(bad, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad verifier: %d %s", rec.Code, rec.Body.String())
+	}
+	good := codeGrant(code)
+	good.Set("resource", resource)
+	if rec, _ := tokenRequest(env.h, withAssertion(good, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("code survived a failed PKCE check: %d %s", rec.Code, rec.Body.String())
+	}
+}
