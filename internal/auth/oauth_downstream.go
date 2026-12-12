@@ -20,7 +20,17 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/mctlhq/mctl-api/internal/auth/cimd"
 )
+
+const BridgeReadScope = "bridge:read"
+
+// BridgeReadPolicy restricts one downstream resource to a single owner and CIMD client.
+type BridgeReadPolicy struct {
+	OwnerPrincipal string `json:"owner_principal"`
+	ClientID       string `json:"client_id"`
+}
 
 // DownstreamResource is one MCP server that trusts this authorization
 // server (mctlhq/mctl-api#1062, line I of mctlhq/.github#236): clients ask
@@ -34,8 +44,12 @@ type DownstreamResource struct {
 	// (ADMIN_PRINCIPALS), checked at code issue and on every token, so a
 	// principal removed from the admins stops getting tokens at its next
 	// refresh.
-	AdminOnly bool `json:"admin_only,omitempty"`
+	AdminOnly  bool              `json:"admin_only,omitempty"`
+	BridgeRead *BridgeReadPolicy `json:"bridge_read,omitempty"`
 }
+
+// ErrInvalidScope is returned when a Bridge grant requests a different scope.
+var ErrInvalidScope = errors.New("invalid_scope")
 
 // ErrDownstreamPrincipal: a token for a downstream resource was requested
 // for a caller it may not be minted for (no principal, or not an admin for
@@ -54,7 +68,7 @@ func ParseDownstreamResources(raw string) ([]DownstreamResource, error) {
 	dec.DisallowUnknownFields()
 	var out []DownstreamResource
 	if err := dec.Decode(&out); err != nil {
-		return nil, fmt.Errorf("OAUTH_MCP_RESOURCES must be a JSON array of {resource, admin_only}: %w", err)
+		return nil, fmt.Errorf("OAUTH_MCP_RESOURCES must be a JSON array of downstream resources: %w", err)
 	}
 	if dec.More() {
 		return nil, errors.New("OAUTH_MCP_RESOURCES has trailing data after the JSON array")
@@ -80,6 +94,7 @@ func (s *OAuthServer) ValidateDownstreamResources() error {
 		return errors.New("OAUTH_MCP_RESOURCES needs asymmetric signing (OAUTH_JWT_SIGNING_ALG EdDSA or ES256): downstreams verify through the JWKS")
 	}
 	seen := map[string]bool{}
+	bridgeReadFound := false
 	for _, d := range s.DownstreamResources {
 		r := d.Resource
 		u, err := url.Parse(r)
@@ -103,6 +118,157 @@ func (s *OAuthServer) ValidateDownstreamResources() error {
 		if d.AdminOnly && s.IsAdminPrincipal == nil {
 			return fmt.Errorf("OAUTH_MCP_RESOURCES entry %q is admin_only but no admin principals are configured", r)
 		}
+		if d.BridgeRead != nil {
+			p := d.BridgeRead
+			if bridgeReadFound || d.AdminOnly || n == normalizeIssuer(ConnectResource) ||
+				u.RawQuery != "" || u.ForceQuery || u.User != nil ||
+				!ValidPrincipalID(p.OwnerPrincipal) || boundedClientID(p.ClientID) == "" ||
+				!s.CIMDAdvertised() || !s.IsCIMDClient(p.ClientID) {
+				return fmt.Errorf("OAUTH_MCP_RESOURCES entry %q has an invalid bridge_read policy", r)
+			}
+			bridgeReadFound = true
+		}
+	}
+	return nil
+}
+
+func (s *OAuthServer) bridgeReadPolicy(resource string) *BridgeReadPolicy {
+	d, _ := s.downstreamResource(normalizeIssuer(resource))
+	return d.BridgeRead
+}
+
+// BridgeReadEnabled reports whether OAuth discovery should advertise bridge:read.
+func (s *OAuthServer) BridgeReadEnabled() bool {
+	for _, resource := range s.DownstreamResources {
+		if resource.BridgeRead != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckBridgeReadRequest checks the optional resource-specific scope and exact client.
+// Other resources keep the legacy handling of requested scopes, which ignores
+// them, with one exception: a request for nothing but bridge:read is refused.
+// bridge:read next to other names is ignored too, since a client may ask for
+// every scope in scopes_supported.
+func (s *OAuthServer) CheckBridgeReadRequest(resource, clientID string, scopes []string) error {
+	p := s.bridgeReadPolicy(resource)
+	if p == nil {
+		if s.BridgeReadEnabled() && onlyBridgeRead(scopes) {
+			return ErrInvalidScope
+		}
+		return nil
+	}
+	if clientID != p.ClientID || !s.IsCIMDClient(clientID) {
+		return ErrInvalidClient
+	}
+	// Scope values are space-delimited lists (RFC 6749 section 3.3): an
+	// empty list asks for the default, which is bridge:read here.
+	if len(strings.Fields(strings.Join(scopes, " "))) > 0 && !onlyBridgeRead(scopes) {
+		return ErrInvalidScope
+	}
+	return nil
+}
+
+// onlyBridgeRead reports whether scopes name bridge:read and nothing else.
+func onlyBridgeRead(scopes []string) bool {
+	names := strings.Fields(strings.Join(scopes, " "))
+	for _, name := range names {
+		if name != BridgeReadScope {
+			return false
+		}
+	}
+	return len(names) > 0
+}
+
+func (s *OAuthServer) checkBridgeReadGrant(resource, principalID, clientID, method string, scopes []string) error {
+	if err := s.CheckBridgeReadRequest(resource, clientID, scopes); err != nil {
+		return err
+	}
+	p := s.bridgeReadPolicy(resource)
+	if p == nil {
+		return nil
+	}
+	if method != cimd.AuthMethodPrivateKeyJWT {
+		return ErrInvalidClient
+	}
+	if principalID != p.OwnerPrincipal {
+		return ErrDownstreamPrincipal
+	}
+	return nil
+}
+
+// bridgeGrantPrefix tags the resource a refresh session stores for a grant
+// whose consent was for bridge:read: "bridge:read <resource>". The scope is
+// thus bound to the grant, in the existing column, rather than re-derived
+// from whatever policy the resource has at refresh. A build that predates
+// the tag cannot resolve the tagged value as a resource and refuses the
+// session (invalid_target, without spending it), so a rollback fails closed.
+const bridgeGrantPrefix = BridgeReadScope + " "
+
+// grantResource is the resource a code or refresh session stores for a
+// grant on resource, tagged when the grant is a Bridge one.
+func grantResource(resource string, bridge bool) string {
+	if bridge {
+		return bridgeGrantPrefix + resource
+	}
+	return resource
+}
+
+// splitGrantResource undoes grantResource. Every untagged value, which is
+// every session issued before the tag or for another resource, comes back
+// as it was.
+func splitGrantResource(stored string) (resource string, bridge bool) {
+	if r, ok := strings.CutPrefix(stored, bridgeGrantPrefix); ok {
+		return r, true
+	}
+	return stored, false
+}
+
+// errBridgeGrantChanged refuses a grant whose bound scope no longer matches
+// its resource: a grant made without bridge:read on a resource that has a
+// Bridge policy now, or a Bridge grant whose policy (or resource) was
+// removed. Either takes fresh consent; it maps to invalid_grant.
+var errBridgeGrantChanged = errors.New("the grant's scope does not match its resource's current policy")
+
+// ConsentScope is the scope a consent for resource asks the human for, read
+// from the resource's policy when the consent page is drawn: BridgeReadScope
+// for a resource with a Bridge policy, else "" (the legacy grant).
+func (s *OAuthServer) ConsentScope(resource string) string {
+	if s.bridgeReadPolicy(resource) != nil {
+		return BridgeReadScope
+	}
+	return ""
+}
+
+// ErrConsentScopeChanged refuses a consent decision whose recorded scope is
+// not the one the resource's policy asks for now: the policy was added or
+// removed while the page was open, or the record predates the scope (it
+// has none) and the resource now needs bridge:read. The human must start
+// the authorization again and see what is asked.
+var ErrConsentScopeChanged = errors.New("the access requested changed since the consent page was shown")
+
+// CheckConsentScope is checked when a consent is approved, before any code
+// or grant is written. A consent for a resource without a Bridge policy,
+// recorded without a scope, always passes, as it did before.
+func (s *OAuthServer) CheckConsentScope(resource, scope string) error {
+	if scope != "" && scope != BridgeReadScope {
+		return ErrConsentScopeChanged
+	}
+	if s.ConsentScope(resource) != scope {
+		return ErrConsentScopeChanged
+	}
+	return nil
+}
+
+// checkBridgeGrantBinding refuses a grant on resource whose consent did
+// (bridge) or did not include bridge:read unless the resource's current
+// policy agrees. A grant for any resource without a Bridge policy, made
+// without bridge:read, always passes.
+func (s *OAuthServer) checkBridgeGrantBinding(resource string, bridge bool) error {
+	if (s.bridgeReadPolicy(resource) != nil) != bridge {
+		return errBridgeGrantChanged
 	}
 	return nil
 }

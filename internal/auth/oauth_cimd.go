@@ -116,6 +116,12 @@ type ConsentEntry struct {
 	// AuthTime is the upstream's report of the human's last authentication,
 	// carried for a link flow only.
 	AuthTime int64 `json:",omitempty"`
+	// Scope is the scope the page showed the human (OAuthServer.ConsentScope
+	// when it was drawn): BridgeReadScope for a Bridge resource, else empty,
+	// as in every record written before it existed. An approval whose Scope
+	// the resource's current policy does not match is refused
+	// (CheckConsentScope).
+	Scope string `json:",omitempty"`
 	// BrowserHash is the SHA-256 (hex) of the consent token, held by the
 	// browser that signed in as a cookie.
 	BrowserHash string

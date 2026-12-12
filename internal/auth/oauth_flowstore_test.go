@@ -57,6 +57,25 @@ func (m *memFlowStore) Take(_ context.Context, kind, key string) ([]byte, bool, 
 	return p, true, nil
 }
 
+func (m *memFlowStore) TakeIf(_ context.Context, kind, key string, keep func([]byte) error) ([]byte, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.takeErr != nil {
+		return nil, false, m.takeErr
+	}
+	k := kind + "\x00" + key
+	p, ok := m.entries[k]
+	live := ok && time.Now().Before(m.exp[k])
+	if live {
+		if err := keep(p); err != nil {
+			return nil, false, err
+		}
+	}
+	delete(m.entries, k)
+	delete(m.exp, k)
+	return p, live, nil
+}
+
 func (m *memFlowStore) PutOnce(_ context.Context, kind, key string, payload []byte, ttl time.Duration) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -73,7 +92,14 @@ func (m *memFlowStore) PutOnce(_ context.Context, kind, key string, payload []by
 
 func (m *memFlowStore) GC(context.Context) error { return nil }
 
-var _ flowstore.Store = (*memFlowStore)(nil)
+var (
+	_ flowstore.Store            = (*memFlowStore)(nil)
+	_ flowstore.ConditionalTaker = (*memFlowStore)(nil)
+)
+
+// takeOnlyStore hides memFlowStore's TakeIf, like a store that cannot
+// decide atomically.
+type takeOnlyStore struct{ flowstore.Store }
 
 func twoReplicas(t *testing.T) (a, b *OAuthServer, st *memFlowStore) {
 	t.Helper()
@@ -236,6 +262,14 @@ func (d *deadlineStore) Take(ctx context.Context, kind, key string) ([]byte, boo
 	return d.memFlowStore.Take(ctx, kind, key)
 }
 
+func (d *deadlineStore) TakeIf(ctx context.Context, kind, key string, keep func([]byte) error) ([]byte, bool, error) {
+	d.calls++
+	if _, ok := ctx.Deadline(); !ok {
+		d.missing = append(d.missing, "take-if "+kind)
+	}
+	return d.memFlowStore.TakeIf(ctx, kind, key, keep)
+}
+
 // Every shared-store round trip is bounded, even when the caller's context
 // has no deadline: a hung database must not hold a sign-in open forever.
 func TestFlowStoreCallsAreBounded(t *testing.T) {
@@ -255,5 +289,82 @@ func TestFlowStoreCallsAreBounded(t *testing.T) {
 	}
 	if len(st.missing) != 0 {
 		t.Fatalf("store calls without a deadline: %v", st.missing)
+	}
+}
+
+// takeCodeIf leaves a code unspent when keep refuses it, in memory and in a
+// shared store that can decide atomically; a store that cannot spends it.
+func TestTakeCodeIfKeepsRefusedCode(t *testing.T) {
+	errNo := errors.New("refused")
+	for _, mode := range []string{"memory", "shared", "take-only"} {
+		t.Run(mode, func(t *testing.T) {
+			o := newTestOAuthServer(t)
+			switch mode {
+			case "shared":
+				o.FlowStore = newMemFlowStore()
+			case "take-only":
+				o.FlowStore = takeOnlyStore{newMemFlowStore()}
+			}
+			ctx := context.Background()
+			code, err := o.IssueCode(ctx, "alice", testUserPID, "c", testRedirect, "ch", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, ok, err := o.takeCodeIf(ctx, code, func(e authCodeEntry) error {
+				if e.ClientID != "c" {
+					t.Errorf("keep saw client %q", e.ClientID)
+				}
+				return errNo
+			})
+			if !errors.Is(err, errNo) || ok {
+				t.Fatalf("refused take = %v, %v; want the keep error", ok, err)
+			}
+			e, ok, err := o.takeCodeIf(ctx, code, func(authCodeEntry) error { return nil })
+			if mode == "take-only" {
+				if ok || err != nil {
+					t.Fatalf("take-only store kept a refused code: %v, %v", ok, err)
+				}
+				return
+			}
+			if err != nil || !ok || e.ClientID != "c" {
+				t.Fatalf("retry = %+v, %v, %v; want the code", e, ok, err)
+			}
+			if _, ok, err := o.takeCodeIf(ctx, code, func(authCodeEntry) error { return nil }); ok || err != nil {
+				t.Fatalf("third take = %v, %v; a code is redeemed once", ok, err)
+			}
+		})
+	}
+}
+
+// A stored null or client-less code is a failed read on both take paths,
+// never a zero-value code that fails later as a client mismatch.
+func TestTakeCodeMalformedEntryIsAFailedRead(t *testing.T) {
+	for _, payload := range []string{"null", " null ", "{}",
+		`{"ClientID":"c","RedirectURI":null,"CodeChallenge":"ch"}`,
+		`{"ClientID":"c","RedirectURI":"https://client.example/cb","CodeChallenge":null}`,
+	} {
+		for _, path := range []string{"take", "take-if"} {
+			t.Run(path+" "+strings.ReplaceAll(payload, "/", "_"), func(t *testing.T) {
+				o := newTestOAuthServer(t)
+				st := newMemFlowStore()
+				o.FlowStore = st
+				ctx := context.Background()
+				if err := st.Put(ctx, flowstore.KindCode, "k", []byte(payload), time.Minute); err != nil {
+					t.Fatal(err)
+				}
+				var err error
+				if path == "take" {
+					_, _, err = o.takeCode(ctx, "k")
+				} else {
+					_, _, err = o.takeCodeIf(ctx, "k", func(authCodeEntry) error {
+						t.Error("keep called on a malformed entry")
+						return nil
+					})
+				}
+				if !errors.Is(err, ErrServerError) {
+					t.Fatalf("err = %v; want ErrServerError", err)
+				}
+			})
+		}
 	}
 }

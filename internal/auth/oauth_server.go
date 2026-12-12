@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -1593,8 +1594,12 @@ func (s *OAuthServer) issueCodeAt(ctx context.Context, login, principalID, clien
 		return "", fmt.Errorf("malformed principal id %q", principalID)
 	}
 	// Refused before a code exists, so a non-admin is told at sign-in rather
-	// than by the token endpoint.
+	// than by the token endpoint. The same holds for a Bridge resource's
+	// owner, client and client authentication.
 	if _, err := s.checkDownstreamPrincipal(resource, principalID); err != nil {
+		return "", err
+	}
+	if err := s.checkBridgeReadGrant(resource, principalID, clientID, authMethod, nil); err != nil {
 		return "", err
 	}
 	b := make([]byte, 24)
@@ -1614,6 +1619,12 @@ func (s *OAuthServer) issueCodeAt(ctx context.Context, login, principalID, clien
 	}
 	entry.TeamGrantID, entry.SelectedTenant, entry.PersonalGrant = teamGrantID, selectedTenant, personal
 	entry.AuthTime = authTime
+	// The scope is bound here, at consent, and never re-derived: the
+	// exchange and every refresh refuse a grant whose resource policy has
+	// changed since (checkBridgeGrantBinding).
+	if s.bridgeReadPolicy(resource) != nil {
+		entry.Scope = BridgeReadScope
+	}
 	if s.IsCIMDClient(clientID) {
 		// Recorded so the code can only be redeemed with the authentication
 		// the client declared when it was issued, even if its document later
@@ -1648,8 +1659,7 @@ func (s *OAuthServer) takeCode(ctx context.Context, code string) (authCodeEntry,
 	}
 	ctx, cancel := context.WithTimeout(ctx, flowStoreTimeout)
 	defer cancel()
-	var e authCodeEntry
-	ok, err := takeFlow(ctx, s.FlowStore, flowstore.KindCode, code, &e)
+	payload, ok, err := s.FlowStore.Take(ctx, flowstore.KindCode, code)
 	if err != nil {
 		slog.Error("oauth: flow store take code failed", "error", err)
 		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
@@ -1657,7 +1667,76 @@ func (s *OAuthServer) takeCode(ctx context.Context, code string) (authCodeEntry,
 	if !ok {
 		return authCodeEntry{}, false, nil
 	}
+	e, err := decodeCodeEntry(payload)
+	if err != nil {
+		slog.Error("oauth: flow store take code failed", "error", err)
+		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
+	}
 	return e, true, nil
+}
+
+// takeCodeIf is takeCode that leaves the code unspent when keep refuses
+// the entry, and returns keep's error. A shared store that cannot decide
+// atomically (it lacks flowstore.ConditionalTaker) takes the code first and
+// asks keep afterwards, so the refusal there still spends it.
+func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(authCodeEntry) error) (authCodeEntry, bool, error) {
+	if s.FlowStore == nil {
+		return s.codes.loadAndDeleteIf(code, keep)
+	}
+	ct, ok := s.FlowStore.(flowstore.ConditionalTaker)
+	if !ok {
+		e, found, err := s.takeCode(ctx, code)
+		if err != nil || !found {
+			return e, found, err
+		}
+		if err := keep(e); err != nil {
+			return authCodeEntry{}, false, err
+		}
+		return e, true, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, flowStoreTimeout)
+	defer cancel()
+	var refused error
+	payload, found, err := ct.TakeIf(ctx, flowstore.KindCode, code, func(p []byte) error {
+		// A malformed entry is not a refusal: it is taken and reported
+		// below as a failed read, as takeCode does.
+		if e, err := decodeCodeEntry(p); err == nil {
+			refused = keep(e)
+		}
+		return refused
+	})
+	if refused != nil {
+		return authCodeEntry{}, false, refused
+	}
+	if err != nil {
+		slog.Error("oauth: flow store take code failed", "error", err)
+		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
+	}
+	if !found {
+		return authCodeEntry{}, false, nil
+	}
+	e, err := decodeCodeEntry(payload)
+	if err != nil {
+		slog.Error("oauth: flow store take code failed", "error", err)
+		return authCodeEntry{}, false, fmt.Errorf("redeem authorization code: %w", ErrServerError)
+	}
+	return e, true, nil
+}
+
+// decodeCodeEntry decodes a stored authorization code. A payload that does
+// not decode, or decodes to an entry missing a field every redeemable code
+// has (JSON null, {}, or a null client, redirect URI or PKCE challenge), is
+// a failed read, not a code: the token endpoint requires a redirect_uri and
+// a code_verifier, so a code without them was never one it could redeem.
+func decodeCodeEntry(p []byte) (authCodeEntry, error) {
+	var e authCodeEntry
+	if err := decodeFlow(flowstore.KindCode, p, &e); err != nil {
+		return authCodeEntry{}, err
+	}
+	if e.ClientID == "" || e.RedirectURI == "" || e.CodeChallenge == "" {
+		return authCodeEntry{}, fmt.Errorf("decode %s: entry lacks a client, redirect URI or PKCE challenge", flowstore.KindCode)
+	}
+	return e, nil
 }
 
 // flowStoreTimeout bounds one shared-store round trip on the sign-in path.
@@ -1678,10 +1757,23 @@ func takeFlow(ctx context.Context, st flowstore.Store, kind, key string, v any) 
 	if err != nil || !ok {
 		return false, err
 	}
-	if err := json.Unmarshal(payload, v); err != nil {
-		return false, fmt.Errorf("decode %s: %w", kind, err)
+	if err := decodeFlow(kind, payload, v); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+// decodeFlow decodes a stored entry. JSON null decodes into a struct
+// without error and leaves it zero, so it is refused here: every stored
+// entry is an object, and a null one is a failed read.
+func decodeFlow(kind string, payload []byte, v any) error {
+	if bytes.Equal(bytes.TrimSpace(payload), []byte("null")) {
+		return fmt.Errorf("decode %s: null entry", kind)
+	}
+	if err := json.Unmarshal(payload, v); err != nil {
+		return fmt.Errorf("decode %s: %w", kind, err)
+	}
+	return nil
 }
 
 // ExchangeCode validates an authorization code + PKCE verifier and returns a signed JWT.
@@ -1703,7 +1795,32 @@ func (s *OAuthServer) ExchangeCodeWithClientAuth(ctx context.Context, code, code
 // the code is taken, so it does not burn it; one that differs from the
 // resource the code was issued for is refused with ErrInvalidTarget and
 // mints nothing.
-func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string) (string, string, error) {
+func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, scopes ...string) (string, string, error) {
+	g, err := s.ExchangeCodeGrant(ctx, code, codeVerifier, clientID, redirectURI, ca, requested, scopes...)
+	return g.AccessToken, g.RefreshToken, err
+}
+
+// TokenGrant is what a successful token request issued. Scope is the scope
+// bound to the grant: BridgeReadScope for a Bridge grant, else "" (the
+// legacy grant, reported as the general API scope).
+type TokenGrant struct {
+	AccessToken  string
+	RefreshToken string
+	Scope        string
+}
+
+// ExchangeCodeGrant is ExchangeCodeForResource that also reports the scope
+// it bound, so the token response need not read it back out of the token.
+func (s *OAuthServer) ExchangeCodeGrant(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, scopes ...string) (TokenGrant, error) {
+	var scope string
+	access, refresh, err := s.exchangeCode(ctx, code, codeVerifier, clientID, redirectURI, ca, requested, &scope, scopes...)
+	if err != nil {
+		return TokenGrant{}, err
+	}
+	return TokenGrant{AccessToken: access, RefreshToken: refresh, Scope: scope}, nil
+}
+
+func (s *OAuthServer) exchangeCode(ctx context.Context, code, codeVerifier, clientID, redirectURI string, ca ClientAssertion, requested []string, boundScope *string, scopes ...string) (string, string, error) {
 	method, err := s.authenticateClient(ctx, clientID, ca)
 	if err != nil {
 		return "", "", err
@@ -1713,8 +1830,40 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 		if wantResource, err = s.FlowResource(requested); err != nil {
 			return "", "", err
 		}
+		// The scope is left to keep below, which refuses it without
+		// spending the code only once PKCE and the rest have passed, as it
+		// does when no resource is named.
+		if err := s.CheckBridgeReadRequest(wantResource, clientID, scopes); err != nil && !errors.Is(err, ErrInvalidScope) {
+			return "", "", err
+		}
+		if s.bridgeReadPolicy(wantResource) != nil && method != cimd.AuthMethodPrivateKeyJWT {
+			return "", "", ErrInvalidClient
+		}
 	}
-	entry, ok, err := s.takeCode(ctx, code)
+	// A request that would redeem the code but for the scope it names is
+	// refused without spending the code: the scope is the client's own
+	// choice, so it may correct it and retry. When the request names no
+	// resource that check needs the code's resource, so it runs atomically
+	// with the take. Every other refusal below still spends the code.
+	keep := func(e authCodeEntry) error {
+		if e.ClientID != clientID || e.RedirectURI != redirectURI ||
+			(e.AuthMethod == cimd.AuthMethodPrivateKeyJWT && method != cimd.AuthMethodPrivateKeyJWT) ||
+			!verifyPKCE(codeVerifier, e.CodeChallenge) ||
+			(len(requested) > 0 && wantResource != e.Resource) {
+			return nil
+		}
+		// A grant whose bound scope no longer matches its resource's policy
+		// is refused below whatever scope is asked for, so keeping the code
+		// would only invite a retry that cannot succeed.
+		if !s.codeScopeStillBound(e) {
+			return nil
+		}
+		if err := s.CheckBridgeReadRequest(e.Resource, clientID, scopes); errors.Is(err, ErrInvalidScope) {
+			return err
+		}
+		return nil
+	}
+	entry, ok, err := s.takeCodeIf(ctx, code, keep)
 	if err != nil {
 		return "", "", err
 	}
@@ -1736,6 +1885,16 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	if len(requested) > 0 && wantResource != entry.Resource {
 		return "", "", fmt.Errorf("%w: the code was issued for a different resource", ErrInvalidTarget)
 	}
+	bridge := entry.Scope == BridgeReadScope
+	if entry.Scope != "" && !bridge {
+		return "", "", errBridgeGrantChanged
+	}
+	if err := s.checkBridgeGrantBinding(entry.Resource, bridge); err != nil {
+		return "", "", err
+	}
+	if err := s.checkBridgeReadGrant(entry.Resource, entry.PrincipalID, clientID, method, scopes); err != nil {
+		return "", "", err
+	}
 	// The session remembers a private_key_jwt client's method, so it can
 	// only be refreshed with it, whatever the document says later.
 	bound := ""
@@ -1756,12 +1915,25 @@ func (s *OAuthServer) ExchangeCodeForResource(ctx context.Context, code, codeVer
 	if err != nil {
 		return "", "", err
 	}
-	refreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, entry.Groups, clientID, bound, entry.Resource)
+	refreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, entry.Groups, clientID, bound, grantResource(entry.Resource, bridge))
 	if err != nil {
 		return "", "", err
 	}
+	if bridge {
+		*boundScope = BridgeReadScope
+	}
 	s.touchClient(clientID)
 	return accessToken, refreshToken, nil
+}
+
+// codeScopeStillBound reports whether the scope a code was issued with
+// still agrees with its resource's current Bridge policy.
+func (s *OAuthServer) codeScopeStillBound(e authCodeEntry) bool {
+	bridge := e.Scope == BridgeReadScope
+	if e.Scope != "" && !bridge {
+		return false
+	}
+	return s.checkBridgeGrantBinding(e.Resource, bridge) == nil
 }
 
 func (s *OAuthServer) checkMintPrincipal(pid string) error {
@@ -1853,6 +2025,12 @@ func (s *OAuthServer) issueJWTAt(login, principalID string, groups []string, aud
 		Groups:    groups,
 		IssuedAt:  now.Unix(),
 		ExpiresAt: now.Add(ttl).Unix(),
+	}
+	if p := s.bridgeReadPolicy(aud); p != nil {
+		if principalID != p.OwnerPrincipal || clientID != p.ClientID {
+			return "", ErrDownstreamPrincipal
+		}
+		payload.Scope = BridgeReadScope
 	}
 	if s.isGlovoFlow(aud) {
 		payload.TeamGrant, payload.SelectedTenant = teamGrantID, selectedTenant
@@ -1961,7 +2139,23 @@ func (s *OAuthServer) RefreshAccessTokenWithClientAuth(ctx context.Context, refr
 // session's client authentication is checked first, so a private_key_jwt
 // token presented without its assertion is treated as a downgrade whatever
 // resource the request names.
-func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string) (string, string, error) {
+func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, scopes ...string) (string, string, error) {
+	g, err := s.RefreshGrant(ctx, refreshToken, clientID, ca, requested, scopes...)
+	return g.AccessToken, g.RefreshToken, err
+}
+
+// RefreshGrant is RefreshAccessTokenForResource that also reports the scope
+// bound to the session it rotated.
+func (s *OAuthServer) RefreshGrant(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, scopes ...string) (TokenGrant, error) {
+	var scope string
+	access, refresh, err := s.refreshAccessToken(ctx, refreshToken, clientID, ca, requested, &scope, scopes...)
+	if err != nil {
+		return TokenGrant{}, err
+	}
+	return TokenGrant{AccessToken: access, RefreshToken: refresh, Scope: scope}, nil
+}
+
+func (s *OAuthServer) refreshAccessToken(ctx context.Context, refreshToken, clientID string, ca ClientAssertion, requested []string, boundScope *string, scopes ...string) (string, string, error) {
 	method, err := s.authenticateClient(ctx, clientID, ca)
 	if err != nil {
 		return "", "", err
@@ -1997,13 +2191,15 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		downgrade, revokeGrant := false, false
 		var grant teamgrant.Grant
 		var aud string
+		var bridgeGrant bool
 		accept := func(ctx context.Context, tx pgx.Tx, sess refreshstore.Session) error {
-			refused, downgrade, revokeGrant, grant, aud = nil, false, false, teamgrant.Grant{}, ""
+			refused, downgrade, revokeGrant, grant, aud, bridgeGrant = nil, false, false, teamgrant.Grant{}, "", false
 			if err := checkSessionAuthMethod(sess.AuthMethod, method); err != nil {
 				refused, downgrade = err, true
 				return err
 			}
-			if err := resourceRefused(sess.Resource); err != nil {
+			res, bridge := splitGrantResource(sess.Resource)
+			if err := resourceRefused(res); err != nil {
 				refused = err
 				return err
 			}
@@ -2011,7 +2207,7 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 			// checked here too, before the successor is written: a registry
 			// entry removed, or a principal dropped from the admins of an
 			// admin-only resource, refuses without spending the token.
-			a, err := s.sessionAudience(sess.Resource)
+			a, err := s.sessionAudience(res)
 			if err != nil {
 				refused = err
 				return err
@@ -2020,7 +2216,17 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 				refused = err
 				return err
 			}
-			aud = a
+			// Likewise a grant whose bound scope its resource's policy no
+			// longer matches; the successor carries the tagged resource.
+			if err := s.checkBridgeGrantBinding(a, bridge); err != nil {
+				refused = err
+				return err
+			}
+			if err := s.checkBridgeReadGrant(a, sess.PrincipalID, clientID, method, scopes); err != nil {
+				refused = err
+				return err
+			}
+			aud, bridgeGrant = a, bridge
 			if err := s.refreshablePrincipal(sess.Login, sess.PrincipalID); err != nil {
 				refused = err
 				return err
@@ -2093,26 +2299,43 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 		if err != nil {
 			return "", "", err
 		}
+		if bridgeGrant {
+			*boundScope = BridgeReadScope
+		}
 		s.touchClient(clientID)
 		return accessToken, newToken, nil
 	}
 
 	s.refreshTokens.rotation.RLock()
 	defer s.refreshTokens.rotation.RUnlock()
+	// Another client's attempt must not end a Bridge session: refused before
+	// the delete, as the persistent store does for every session.
+	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID != clientID {
+		if res, bridge := splitGrantResource(peeked.Resource); bridge || s.bridgeReadPolicy(res) != nil {
+			return "", "", errors.New("client_id mismatch")
+		}
+	}
 	// A refusal on the resource must not delete the token; a downgrade
 	// falls through and spends it below.
 	if peeked, found := s.refreshTokens.peek(refreshToken); found && peeked.ClientID == clientID &&
 		checkSessionAuthMethod(peeked.AuthMethod, method) == nil {
-		if err := resourceRefused(peeked.Resource); err != nil {
+		res, bridge := splitGrantResource(peeked.Resource)
+		if err := resourceRefused(res); err != nil {
 			return "", "", err
 		}
 		// Likewise a removed registry entry or a principal no longer
 		// allowed on a downstream resource: refused before the delete.
-		aud, err := s.sessionAudience(peeked.Resource)
+		aud, err := s.sessionAudience(res)
 		if err != nil {
 			return "", "", err
 		}
 		if _, err := s.checkDownstreamPrincipal(aud, peeked.PrincipalID); err != nil {
+			return "", "", err
+		}
+		if err := s.checkBridgeGrantBinding(aud, bridge); err != nil {
+			return "", "", err
+		}
+		if err := s.checkBridgeReadGrant(aud, peeked.PrincipalID, clientID, method, scopes); err != nil {
 			return "", "", err
 		}
 	}
@@ -2130,10 +2353,11 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if err := checkSessionAuthMethod(entry.AuthMethod, method); err != nil {
 		return "", "", err
 	}
-	if err := resourceRefused(entry.Resource); err != nil {
+	res, bridge := splitGrantResource(entry.Resource)
+	if err := resourceRefused(res); err != nil {
 		return "", "", err
 	}
-	if s.isGlovoFlow(entry.Resource) {
+	if s.isGlovoFlow(res) {
 		// No team grant is bound without the Postgres store.
 		return "", "", ErrTeamGrantInvalid
 	}
@@ -2149,8 +2373,14 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	if !s.PrincipalMode {
 		groups, fresh = s.sessionGroups(entry.Login, entry.Groups)
 	}
-	aud, err := s.sessionAudience(entry.Resource)
+	aud, err := s.sessionAudience(res)
 	if err != nil {
+		return "", "", err
+	}
+	if err := s.checkBridgeGrantBinding(aud, bridge); err != nil {
+		return "", "", err
+	}
+	if err := s.checkBridgeReadGrant(aud, entry.PrincipalID, clientID, method, scopes); err != nil {
 		return "", "", err
 	}
 	accessToken, err := s.issueJWTFor(entry.Login, entry.PrincipalID, groups, aud, clientID)
@@ -2164,6 +2394,9 @@ func (s *OAuthServer) RefreshAccessTokenForResource(ctx context.Context, refresh
 	newRefreshToken, err := s.issueRefreshToken(entry.Login, entry.PrincipalID, snapshot, clientID, entry.AuthMethod, entry.Resource)
 	if err != nil {
 		return "", "", err
+	}
+	if bridge {
+		*boundScope = BridgeReadScope
 	}
 	s.touchClient(clientID)
 	return accessToken, newRefreshToken, nil
@@ -2370,6 +2603,7 @@ type jwtPayload struct {
 	Issuer   string   `json:"iss"`
 	Subject  string   `json:"sub"`
 	Audience audience `json:"aud,omitempty"`
+	Scope    string   `json:"scope,omitempty"`
 	// PID is the canonical principal the token was minted for
 	// (mctl-api#377). Subject is the GitHub login, or the principal id
 	// itself for a principal with no GitHub login.
@@ -2632,6 +2866,9 @@ type authCodeEntry struct {
 	// AuthTime is the upstream's report of the human's last authentication,
 	// set only for a link code.
 	AuthTime int64 `json:",omitempty"`
+	// Scope is the scope consented to when the code was issued: BridgeReadScope
+	// for a resource with a Bridge policy then, else empty.
+	Scope string `json:",omitempty"`
 }
 
 type pendingAuth struct {
@@ -2693,6 +2930,23 @@ func (s *authCodeStore) loadAndDelete(code string) (authCodeEntry, bool) {
 		return authCodeEntry{}, false
 	}
 	return e, true
+}
+
+// loadAndDeleteIf is loadAndDelete that leaves the code in place when keep
+// refuses it. The entry keep saw is only returned if this call is the one
+// that deletes it, so two callers still cannot both redeem a code.
+func (s *authCodeStore) loadAndDeleteIf(code string, keep func(authCodeEntry) error) (authCodeEntry, bool, error) {
+	v, ok := s.codes.Load(code)
+	if !ok {
+		return authCodeEntry{}, false, nil
+	}
+	if e := v.(authCodeEntry); time.Since(e.CreatedAt) <= authCodeTTL {
+		if err := keep(e); err != nil {
+			return authCodeEntry{}, false, err
+		}
+	}
+	e, ok := s.loadAndDelete(code)
+	return e, ok, nil
 }
 
 func (s *authCodeStore) storePending(state string, p pendingAuth) {

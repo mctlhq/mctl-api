@@ -23,6 +23,9 @@ import (
 	"testing"
 	"time"
 
+	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/mctlhq/mctl-api/internal/auth/cimd"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
 )
 
@@ -170,6 +173,129 @@ func TestResolveDownstreamResource(t *testing.T) {
 	o.DownstreamResources = nil
 	if _, err := o.ResolveResource([]string{testTGRes}); !errors.Is(err, ErrInvalidTarget) {
 		t.Fatalf("removed entry still resolves: %v", err)
+	}
+}
+
+func TestBridgeReadResourceValidation(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const client = "https://chatgpt.com/oauth/client.json"
+	entry := DownstreamResource{
+		Resource:   "https://bridge.fixture.invalid/mcp",
+		BridgeRead: &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client},
+	}
+	o.DownstreamResources = append(o.DownstreamResources, entry)
+	if err := o.ValidateDownstreamResources(); err == nil {
+		t.Fatal("Bridge policy without CIMD accepted")
+	}
+	o.CIMD = cimd.NewResolver(cimd.Options{AllowedHosts: []string{"chatgpt.com"}})
+	o.CIMDAdvertise = true
+	if err := o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	entry.Resource = ConnectResource
+	o.DownstreamResources[len(o.DownstreamResources)-1] = entry
+	if err := o.ValidateDownstreamResources(); err == nil {
+		t.Fatal("Bridge policy accepted on the existing Connect audience")
+	}
+}
+
+func TestBridgeReadSignedScopeOnlyForConfiguredOwnerAndClient(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const client = "https://chatgpt.com/oauth/client.json"
+	const resource = "https://bridge.fixture.invalid/mcp"
+	o.CIMD = cimd.NewResolver(cimd.Options{AllowedHosts: []string{"chatgpt.com"}})
+	o.CIMDAdvertise = true
+	o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{
+		Resource:   resource,
+		BridgeRead: &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client},
+	})
+	for _, bad := range [][2]string{{testAdminPID, client}, {testUserPID, client + "/other"}} {
+		if _, err := o.issueJWTFor("alice", bad[0], nil, resource, bad[1]); !errors.Is(err, ErrDownstreamPrincipal) {
+			t.Fatalf("expected exact Bridge owner and client: %v", err)
+		}
+	}
+	token, err := o.issueJWTFor("alice", testUserPID, nil, resource, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jws, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.EdDSA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := jws.Verify(o.keys.active.public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims jwtPayload
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		t.Fatal(err)
+	}
+	if len(claims.Audience) != 1 || claims.Audience[0] != resource || claims.Scope != BridgeReadScope ||
+		claims.Subject != testUserPID || claims.ClientID != client {
+		t.Fatal("missing exact signed Bridge bindings")
+	}
+	if _, err := o.ValidateJWT(token); err == nil {
+		t.Fatal("general API accepted a Bridge JWT")
+	}
+}
+
+// A Bridge grant's stored resource round-trips, leaves every other stored
+// value as it is, and is never itself a resource: a build that reads it
+// without knowing the tag refuses it rather than minting for it.
+func TestBridgeGrantResourceTag(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const resource = "https://bridge.fixture.invalid/mcp"
+	o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{Resource: resource})
+	stored := grantResource(resource, true)
+	if r, bridge := splitGrantResource(stored); r != resource || !bridge {
+		t.Fatalf("split(%q) = %q, %v", stored, r, bridge)
+	}
+	for _, plain := range []string{"", resource, ConnectResource, "https://support.mctl.ai"} {
+		if grantResource(plain, false) != plain {
+			t.Fatalf("untagged %q changed", plain)
+		}
+		if r, bridge := splitGrantResource(plain); r != plain || bridge {
+			t.Fatalf("split(%q) = %q, %v", plain, r, bridge)
+		}
+	}
+	if _, err := o.ResolveResource([]string{stored}); !errors.Is(err, ErrInvalidTarget) {
+		t.Fatalf("tagged grant resource resolved as a resource: %v", err)
+	}
+	if _, err := o.sessionAudience(stored); !errors.Is(err, ErrInvalidTarget) {
+		t.Fatalf("tagged grant resource minted for: %v", err)
+	}
+}
+
+// A consent passes only with the scope its resource's policy asks for now:
+// none for a resource without a Bridge policy (every record from before the
+// scope was recorded), bridge:read for one with a policy.
+func TestCheckConsentScope(t *testing.T) {
+	o, _ := newDownstreamServer(t)
+	const client = "https://chatgpt.com/oauth/client.json"
+	const resource = "https://bridge.fixture.invalid/mcp"
+	o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{Resource: resource})
+	d := &o.DownstreamResources[len(o.DownstreamResources)-1]
+	for _, r := range []string{"", resource, ConnectResource} {
+		if o.ConsentScope(r) != "" || o.CheckConsentScope(r, "") != nil {
+			t.Fatalf("%q without a policy must ask for no scope", r)
+		}
+	}
+	for _, bad := range []string{BridgeReadScope, "mctl"} {
+		if !errors.Is(o.CheckConsentScope(resource, bad), ErrConsentScopeChanged) {
+			t.Fatalf("scope %q accepted without a policy", bad)
+		}
+	}
+	d.BridgeRead = &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client}
+	if o.ConsentScope(resource) != BridgeReadScope || o.CheckConsentScope(resource, BridgeReadScope) != nil {
+		t.Fatal("matching Bridge consent refused")
+	}
+	for _, bad := range []string{"", "mctl", BridgeReadScope + " mctl"} {
+		if !errors.Is(o.CheckConsentScope(resource, bad), ErrConsentScopeChanged) {
+			t.Fatalf("scope %q accepted for a Bridge resource", bad)
+		}
+	}
+	if o.ConsentScope("") != "" || o.CheckConsentScope("", "") != nil {
+		t.Fatal("the default API resource changed")
 	}
 }
 

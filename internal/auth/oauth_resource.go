@@ -90,6 +90,9 @@ func (s *OAuthServer) ResolveResource(values []string) (string, error) {
 		return s.GlovoResource, nil
 	}
 	if d, ok := s.downstreamResource(n); ok {
+		if d.BridgeRead != nil && v != d.Resource {
+			return "", ErrInvalidTarget
+		}
 		return d.Resource, nil
 	}
 	return "", ErrInvalidTarget

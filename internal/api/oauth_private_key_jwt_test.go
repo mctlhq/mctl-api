@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -23,6 +24,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
@@ -218,6 +220,277 @@ func TestPrivateKeyJWTCodeAndRefresh(t *testing.T) {
 	}, e.assertion(t, "https://api.mctl.ai/oauth/token")))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("refresh: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBridgeReadScopedGrant(t *testing.T) {
+	for _, mode := range []string{"memory", "store"} {
+		t.Run(mode, func(t *testing.T) {
+			const resource = "https://bridge.fixture.invalid/mcp"
+			ctx := context.Background()
+			env := newPKJWTEnv(t)
+			if mode == "store" {
+				env.o.RefreshStore = newPKJWTRefreshStore()
+			}
+			public := useEdDSASigning(t, env.o)
+			env.o.CIMDAdvertise = true
+			env.o.DownstreamResources = []auth.DownstreamResource{{
+				Resource:   resource,
+				BridgeRead: &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID},
+			}}
+			if err := env.o.ValidateDownstreamResources(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := env.o.FlowResource([]string{resource + "/"}); err == nil {
+				t.Fatal("Bridge accepted a resource alias")
+			}
+			verifier := sha256.Sum256([]byte(pkjwtVerifier))
+			issue := func(principal, client, method string) (string, error) {
+				return env.o.IssueCodeWithAuthMethod(ctx, "alice", principal, client, cbURL,
+					base64.RawURLEncoding.EncodeToString(verifier[:]), nil, method, resource)
+			}
+			for _, bad := range [][3]string{
+				{"prn_01JZZZZZZZZZZZZZZZZZZZZZZZ", cimdID, cimd.AuthMethodPrivateKeyJWT},
+				{testPRN, cimdID + "-other", cimd.AuthMethodPrivateKeyJWT},
+				{testPRN, cimdID, cimd.AuthMethodNone},
+			} {
+				if _, err := issue(bad[0], bad[1], bad[2]); err == nil {
+					t.Fatal("unauthorized Bridge code was issued")
+				}
+			}
+
+			code, err := issue(testPRN, cimdID, cimd.AuthMethodPrivateKeyJWT)
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant := codeGrant(code)
+			grant.Set("resource", resource)
+			grant.Set("scope", "mctl")
+			rec, body := tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || body["error"] != "invalid_scope" {
+				t.Fatalf("wrong exchange scope: %d %s", rec.Code, rec.Body.String())
+			}
+			grant.Set("scope", auth.BridgeReadScope)
+			rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+			check := func(rec *httptest.ResponseRecorder, body map[string]any) {
+				t.Helper()
+				if rec.Code != http.StatusOK || body["scope"] != auth.BridgeReadScope {
+					t.Fatalf("expected Bridge token response, got %d %s", rec.Code, rec.Body.String())
+				}
+				token := body["access_token"].(string)
+				jws, err := jose.ParseSigned(token, []jose.SignatureAlgorithm{jose.EdDSA})
+				if err != nil {
+					t.Fatal(err)
+				}
+				payload, err := jws.Verify(public)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var claims map[string]any
+				if err := json.Unmarshal(payload, &claims); err != nil {
+					t.Fatal(err)
+				}
+				if claims["aud"] != resource || claims["sub"] != testPRN ||
+					claims["client_id"] != cimdID || claims["scope"] != auth.BridgeReadScope {
+					t.Fatal("missing exact signed Bridge bindings")
+				}
+				if _, err := env.o.ValidateJWT(token); err == nil {
+					t.Fatal("general API accepted a Bridge token")
+				}
+			}
+			check(rec, body)
+			refresh := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {body["refresh_token"].(string)}, "client_id": {cimdID}}
+			refresh.Set("scope", "mctl")
+			rec, rejected := tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_scope" {
+				t.Fatalf("refresh requested wider scope: %d %s", rec.Code, rec.Body.String())
+			}
+			refresh.Del("scope")
+			refresh.Set("resource", "https://api.mctl.ai/mcp")
+			rec, rejected = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_target" {
+				t.Fatalf("refresh requested a different resource: %d %s", rec.Code, rec.Body.String())
+			}
+			refresh.Del("resource")
+			// Another client holding the token is refused and does not spend it.
+			stolen := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refresh.Get("refresh_token")}, "client_id": {"other-public-client"}}
+			if mode == "memory" { // the fake store does not compare clients; PostgresStore does
+				rec, rejected = tokenRequest(env.h, stolen)
+				if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_grant" {
+					t.Fatalf("refresh by another client: %d %s", rec.Code, rec.Body.String())
+				}
+			}
+			// So is a session whose owner binding changed, until it changes back.
+			env.o.DownstreamResources[0].BridgeRead.OwnerPrincipal = "prn_01JZZZZZZZZZZZZZZZZZZZZZZZ"
+			rec, rejected = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_grant" {
+				t.Fatalf("refresh after owner change: %d %s", rec.Code, rec.Body.String())
+			}
+			env.o.DownstreamResources[0].BridgeRead.OwnerPrincipal = testPRN
+			rec, body = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			check(rec, body)
+			refresh.Set("refresh_token", body["refresh_token"].(string))
+			// A general client that asks for every advertised scope keeps the
+			// legacy answer: the extra name is ignored, not granted.
+			union := codeGrant(env.code(t))
+			union.Set("scope", oauthScope+" "+auth.BridgeReadScope)
+			rec, body = tokenRequest(env.h, withAssertion(union, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusOK || body["scope"] != oauthScope {
+				t.Fatalf("general API union scope: %d %s", rec.Code, rec.Body.String())
+			}
+			general, generalBody := tokenRequest(env.h, withAssertion(codeGrant(env.code(t)), env.assertion(t, "https://api.mctl.ai")))
+			if general.Code != http.StatusOK || generalBody["scope"] != oauthScope {
+				t.Fatalf("general API behavior changed: %d %s", general.Code, general.Body.String())
+			}
+			if _, err := env.o.ValidateJWT(generalBody["access_token"].(string)); err != nil {
+				t.Fatalf("general API token refused: %v", err)
+			}
+			wrongScope := codeGrant(env.code(t))
+			wrongScope.Set("scope", auth.BridgeReadScope)
+			general, generalBody = tokenRequest(env.h, withAssertion(wrongScope, env.assertion(t, "https://api.mctl.ai")))
+			if general.Code != http.StatusBadRequest || generalBody["error"] != "invalid_scope" {
+				t.Fatalf("general API accepted bridge:read: %d %s", general.Code, general.Body.String())
+			}
+			env.o.DownstreamResources = nil
+			rec, rejected = tokenRequest(env.h, withAssertion(refresh, env.assertion(t, "https://api.mctl.ai")))
+			if rec.Code != http.StatusBadRequest || rejected["error"] != "invalid_target" {
+				t.Fatalf("refresh after resource removal: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+// useEdDSASigning switches o to EdDSA signing, which downstream resources
+// need, and returns the public key its tokens verify with.
+func useEdDSASigning(t *testing.T, o *auth.OAuthServer) ed25519.PublicKey {
+	t.Helper()
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+	keys, err := json.Marshal(map[string]any{
+		"active": "fixture", "keys": []map[string]string{
+			{"kid": "fixture", "alg": auth.JWTAlgEdDSA, "private_key_pem": string(pemKey)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.ConfigureSigning(auth.JWTSigningConfig{Alg: auth.JWTAlgEdDSA, KeysJSON: string(keys)}); err != nil {
+		t.Fatal(err)
+	}
+	return public
+}
+
+// The scope of a grant on a downstream resource is bound when its code is
+// issued. A grant made while the resource had no Bridge policy never gains
+// bridge:read when one is added, and a Bridge grant never becomes an
+// ordinary one when its policy is removed: either is refused, without
+// spending the refresh token, until the policy matches the grant again. A
+// matching Bridge grant keeps bridge:read across rotations.
+func TestBridgeReadScopeBoundToGrant(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	policy := func() *auth.BridgeReadPolicy {
+		return &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID}
+	}
+	for _, mode := range []string{"memory", "store"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			env := newPKJWTEnv(t)
+			if mode == "store" {
+				env.o.RefreshStore = newPKJWTRefreshStore()
+			}
+			useEdDSASigning(t, env.o)
+			env.o.CIMDAdvertise = true
+			env.o.DownstreamResources = []auth.DownstreamResource{{Resource: resource}}
+			if err := env.o.ValidateDownstreamResources(); err != nil {
+				t.Fatal(err)
+			}
+			setPolicy := func(p *auth.BridgeReadPolicy) { env.o.DownstreamResources[0].BridgeRead = p }
+			verifier := sha256.Sum256([]byte(pkjwtVerifier))
+			issue := func() string {
+				t.Helper()
+				code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+					base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return code
+			}
+			type result struct {
+				rec  *httptest.ResponseRecorder
+				body map[string]any
+			}
+			post := func(v url.Values, scope []string) result {
+				if len(scope) > 0 {
+					v.Set("scope", scope[0])
+				}
+				rec, body := tokenRequest(env.h, withAssertion(v, env.assertion(t, "https://api.mctl.ai")))
+				return result{rec, body}
+			}
+			exchange := func(code string, scope ...string) result {
+				grant := codeGrant(code)
+				grant.Set("resource", resource)
+				return post(grant, scope)
+			}
+			refresh := func(token string, scope ...string) result {
+				return post(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {cimdID}}, scope)
+			}
+			want := func(r result, scope string) string {
+				t.Helper()
+				if r.rec.Code != http.StatusOK || r.body["scope"] != scope {
+					t.Fatalf("want scope %q, got %d %s", scope, r.rec.Code, r.rec.Body.String())
+				}
+				return r.body["refresh_token"].(string)
+			}
+			// Errorf, so a regression reports every refusal it breaks.
+			refused := func(r result, wantErr string) {
+				t.Helper()
+				if r.rec.Code != http.StatusBadRequest || r.body["error"] != wantErr {
+					t.Errorf("want %s, got %d scope=%v error=%v", wantErr, r.rec.Code, r.body["scope"], r.body["error"])
+				}
+			}
+
+			// A generic grant, made while the resource had no Bridge policy.
+			generic := want(exchange(issue()), oauthScope)
+			pendingGeneric := issue()
+
+			// The resource gains a Bridge policy whose owner, client and
+			// client authentication all match the generic grant: it is not
+			// widened, at exchange or at refresh, asked for or not.
+			setPolicy(policy())
+			refused(refresh(generic), "invalid_grant")
+			refused(refresh(generic, auth.BridgeReadScope), "invalid_grant")
+			refused(exchange(pendingGeneric), "invalid_grant")
+
+			// A Bridge grant keeps its scope across rotations.
+			bridge := want(exchange(issue(), auth.BridgeReadScope), auth.BridgeReadScope)
+			bridge = want(refresh(bridge), auth.BridgeReadScope)
+			bridge = want(refresh(bridge, auth.BridgeReadScope), auth.BridgeReadScope)
+			pendingBridge := issue()
+
+			// The policy is removed, the resource kept: the Bridge grant fails
+			// closed instead of becoming an ordinary downstream grant.
+			setPolicy(nil)
+			refused(exchange(pendingBridge), "invalid_grant")
+			refused(refresh(bridge), "invalid_grant")
+
+			// Neither refusal spent a refresh token: each grant refreshes again
+			// once the policy matches it, with its own scope.
+			generic = want(refresh(generic), oauthScope)
+			setPolicy(policy())
+			bridge = want(refresh(bridge), auth.BridgeReadScope)
+			refused(refresh(generic), "invalid_grant")
+
+			// The resource itself removed: the Bridge grant is refused too.
+			env.o.DownstreamResources = nil
+			refused(refresh(bridge), "invalid_target")
+		})
 	}
 }
 
@@ -539,5 +812,129 @@ func TestDocumentFetchFailureAtTokenEndpointRecovers(t *testing.T) {
 	e.setDoc(pkjwtDocBody(cimd.AuthMethodPrivateKeyJWT), time.Minute)
 	if rec, _ := tokenRequest(e.h, withAssertion(grant, e.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusOK {
 		t.Fatalf("after recovery: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A Bridge code exchanged without a resource, but with a scope the code's
+// resource refuses, answers invalid_scope and stays redeemable: the client
+// may correct the scope and retry with the same code (mctl-api#1317).
+func TestBridgeReadExchangeScopeRefusalKeepsCode(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	ctx := context.Background()
+	env := newPKJWTEnv(t)
+	useEdDSASigning(t, env.o)
+	env.o.CIMDAdvertise = true
+	env.o.DownstreamResources = []auth.DownstreamResource{{
+		Resource:   resource,
+		BridgeRead: &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID},
+	}}
+	if err := env.o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	verifier := sha256.Sum256([]byte(pkjwtVerifier))
+	code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := codeGrant(code)
+	grant.Set("scope", "mctl")
+	rec, body := tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_scope" {
+		t.Fatalf("wrong scope without resource: %d %s", rec.Code, rec.Body.String())
+	}
+	grant.Set("scope", auth.BridgeReadScope+" ")
+	rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusOK || body["scope"] != auth.BridgeReadScope {
+		t.Fatalf("retry with the same code: %d %s", rec.Code, rec.Body.String())
+	}
+	// The code is spent once it is redeemed.
+	rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("code redeemed twice: %d %s", rec.Code, rec.Body.String())
+	}
+	// A refusal that is not about the scope still spends the code.
+	code, err = env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := codeGrant(code)
+	bad.Set("scope", "mctl")
+	bad.Set("code_verifier", "wrong-verifier-wrong-verifier-wrong-verifier-0")
+	if rec, _ := tokenRequest(env.h, withAssertion(bad, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad verifier: %d %s", rec.Code, rec.Body.String())
+	}
+	good := codeGrant(code)
+	if rec, _ := tokenRequest(env.h, withAssertion(good, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("code survived a failed PKCE check: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// A code issued without bridge:read, for a resource that gained a Bridge
+// policy since, cannot be redeemed whatever scope is asked for, so a scope
+// refusal does not keep it: it is spent and answered invalid_grant.
+func TestBridgeReadExchangeOfStaleCodeIsSpent(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	ctx := context.Background()
+	env := newPKJWTEnv(t)
+	useEdDSASigning(t, env.o)
+	env.o.CIMDAdvertise = true
+	env.o.DownstreamResources = []auth.DownstreamResource{{Resource: resource}}
+	if err := env.o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	verifier := sha256.Sum256([]byte(pkjwtVerifier))
+	code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.o.DownstreamResources[0].BridgeRead = &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID}
+	grant := codeGrant(code)
+	grant.Set("scope", "mctl")
+	rec, body := tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("stale code with a wrong scope: %d %s", rec.Code, rec.Body.String())
+	}
+	grant.Set("scope", auth.BridgeReadScope)
+	rec, body = tokenRequest(env.h, withAssertion(grant, env.assertion(t, "https://api.mctl.ai")))
+	if rec.Code != http.StatusBadRequest || body["error"] != "invalid_grant" {
+		t.Fatalf("stale code was kept: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// With an explicit resource, as without one, a wrong scope keeps the code
+// only when the rest of the request is valid: a wrong verifier spends it.
+func TestBridgeReadExplicitResourceScopeRefusalAfterPKCE(t *testing.T) {
+	const resource = "https://bridge.fixture.invalid/mcp"
+	ctx := context.Background()
+	env := newPKJWTEnv(t)
+	useEdDSASigning(t, env.o)
+	env.o.CIMDAdvertise = true
+	env.o.DownstreamResources = []auth.DownstreamResource{{
+		Resource:   resource,
+		BridgeRead: &auth.BridgeReadPolicy{OwnerPrincipal: testPRN, ClientID: cimdID},
+	}}
+	if err := env.o.ValidateDownstreamResources(); err != nil {
+		t.Fatal(err)
+	}
+	verifier := sha256.Sum256([]byte(pkjwtVerifier))
+	code, err := env.o.IssueCodeWithAuthMethod(ctx, "alice", testPRN, cimdID, cbURL,
+		base64.RawURLEncoding.EncodeToString(verifier[:]), nil, cimd.AuthMethodPrivateKeyJWT, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := codeGrant(code)
+	bad.Set("resource", resource)
+	bad.Set("scope", "mctl")
+	bad.Set("code_verifier", "wrong-verifier-wrong-verifier-wrong-verifier-0")
+	if rec, _ := tokenRequest(env.h, withAssertion(bad, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad verifier: %d %s", rec.Code, rec.Body.String())
+	}
+	good := codeGrant(code)
+	good.Set("resource", resource)
+	if rec, _ := tokenRequest(env.h, withAssertion(good, env.assertion(t, "https://api.mctl.ai"))); rec.Code != http.StatusBadRequest {
+		t.Fatalf("code survived a failed PKCE check: %d %s", rec.Code, rec.Body.String())
 	}
 }

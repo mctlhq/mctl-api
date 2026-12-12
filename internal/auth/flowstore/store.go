@@ -64,3 +64,14 @@ type Store interface {
 	// replica.
 	GC(ctx context.Context) error
 }
+
+// ConditionalTaker is implemented by a Store that can decide, atomically
+// with taking an entry, to leave it in place.
+type ConditionalTaker interface {
+	// TakeIf reads the live entry under (kind, key) and passes its payload
+	// to keep. When keep returns an error the entry stays, untouched, and
+	// that error is returned; otherwise the entry is removed and returned
+	// as Take would. No other caller can take the entry while keep runs.
+	// found and the store error mean what they mean for Take.
+	TakeIf(ctx context.Context, kind, key string, keep func(payload []byte) error) (payload []byte, found bool, err error)
+}
