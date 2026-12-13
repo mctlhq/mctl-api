@@ -173,7 +173,7 @@ func TestSourceDecisionPage(t *testing.T) {
 			if rec := request(user, "GET", "/source-binding", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), id) {
 				t.Fatalf("binding read %d %s", rec.Code, rec.Body)
 			}
-			files := map[string][]byte{"requirements.md": []byte("<script>canary</script>"), "design.md": {}, "tasks.md": []byte("do work")}
+			files := map[string][]byte{"requirements.md": []byte("\n---\r\n<script>canary</script>"), "design.md": {}, "tasks.md": []byte("do work")}
 			digest := proposalcontent.Digest(files)
 			payload := map[string]any{"files": files, "base_version": 0, "content_digest": digest}
 			if rec := request(user, "POST", proposal, payload); rec.Code != 201 {
@@ -211,6 +211,9 @@ func TestSourceDecisionPage(t *testing.T) {
 			}
 			if page.Code != 200 || !strings.Contains(page.Body.String(), "&lt;script&gt;canary") || strings.Contains(page.Body.String(), "<script>canary") {
 				t.Fatalf("private page %d %s", page.Code, page.Body)
+			}
+			if !strings.Contains(page.Body.String(), "<pre><code>\n---") || !strings.Contains(page.Body.String(), `\n---\r\n`) {
+				t.Fatal("file boundaries or CRLF hidden")
 			}
 			decision := "approve"
 			want := 200
@@ -257,5 +260,38 @@ func TestSourceDisabled(t *testing.T) {
 	NewRouter(Options{AuthMiddleware: injectUser(auth.NewServiceUser())}).ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("route mounted by default: %d", rec.Code)
+	}
+}
+
+func TestSourceBase64Only(t *testing.T) {
+	for _, value := range []string{`[65]`, `null`, `"QR=="`, `"Q\nQ=="`} {
+		body := `{"base_version":0,"content_digest":"test","files":{"requirements.md":` + value + `}}`
+		if _, _, _, err := decodeProposal(httptest.NewRecorder(), httptest.NewRequest("POST", "/", strings.NewReader(body))); err == nil {
+			t.Errorf("accepted %s", value)
+		}
+	}
+}
+
+func TestSourcePolicyMount(t *testing.T) {
+	root := t.TempDir()
+	mount := filepath.Join(root, "mount")
+	if err := os.Mkdir(mount, 0700); err != nil {
+		t.Fatal(err)
+	}
+	policy := []byte("operator: " + fixtureReviewer + "\nentries: []\n")
+	for _, file := range []string{filepath.Join(root, "outside"), filepath.Join(mount, "generation")} {
+		if err := os.WriteFile(file, policy, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, target := range []string{"generation", "../outside"} {
+		link := filepath.Join(mount, filepath.Base(target)+".yaml")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		_, err := loadSourcePolicy(link)
+		if (err == nil) != (target == "generation") {
+			t.Fatalf("mount boundary %s: %v", target, err)
+		}
 	}
 }

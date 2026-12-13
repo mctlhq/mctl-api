@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -322,7 +323,8 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 <input type="hidden" name="cd" value="{{.SignIn.CD}}">
 <input type="hidden" name="xd" value="{{.SignIn.XD}}">{{end}}
 <button type="submit">Sign in to ZITADEL to decide</button></form>{{end}}
-{{range .Private}}<section><h2>{{.Name}}</h2><pre>{{.Text}}</pre></section>{{end}}
+{{range .Private}}<section><h2>{{.Name}}</h2><pre><code>{{.Text}}</code></pre>
+<details><summary>Exact text with escaped line endings and Unicode</summary><pre><code>{{.Escaped}}</code></pre></details></section>{{end}}
 {{with .Review}}<section aria-label="Advisory proposal review">
 <h2>{{.Title}}</h2>
 <p>{{.Reason}}</p>
@@ -340,7 +342,7 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 {{if .Findings}}<ul>{{range .Findings}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
 {{end}}`)
 
-type sourceDocument struct{ Name, Text string }
+type sourceDocument struct{ Name, Text, Escaped string }
 type decidePageData struct {
 	Private []sourceDocument
 	Review  *decideReviewPanel
@@ -658,7 +660,7 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		}
 		for _, name := range proposalcontent.Names() {
 			if data, ok := version.Files[name]; ok {
-				documents = append(documents, sourceDocument{name, string(data)})
+				documents = append(documents, sourceDocument{name, string(data), strconv.QuoteToASCII(string(data))})
 			}
 		}
 		message = "This records a decision on the private version shown below. No implementation is dispatched."

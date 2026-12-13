@@ -3,12 +3,15 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,10 +39,17 @@ type SourceEntry struct {
 
 func loadSourcePolicy(file string) (SourcePolicy, error) {
 	var empty, p SourcePolicy
-	if file == "" {
+	if !filepath.IsAbs(file) || filepath.Clean(file) != file {
 		return empty, workitems.ErrSourceUnknown
 	}
-	f, err := os.Open(file)
+	// Confine symlinks, including projected volume generations, to the
+	// operator-configured mount. No request value enters this path.
+	root, err := os.OpenRoot(filepath.Dir(file))
+	if err != nil {
+		return empty, workitems.ErrSourceUnknown
+	}
+	defer func() { _ = root.Close() }()
+	f, err := root.Open(filepath.Base(file))
 	if err != nil {
 		return empty, workitems.ErrSourceUnknown
 	}
@@ -84,11 +94,13 @@ type sourceResolver struct {
 }
 
 func (s sourceResolver) get(ctx context.Context, provider, path string, dst any) error {
-	base, token := "https://api.github.com/repos/", s.github
+	base := "https://api.github.com/repos/"
+	credential := s.github
 	if provider == "forgejo" {
-		base, token = "https://git.mctl.ai/api/v1/repos/", s.forgejo
+		base = "https://git.mctl.ai/api/v1/repos/"
+		credential = s.forgejo
 	}
-	secret, err := ghtoken.Resolve(token)
+	secret, err := ghtoken.Resolve(credential)
 	if err != nil || secret == "" {
 		return workitems.ErrSourceUnknown
 	}
@@ -264,10 +276,21 @@ func decodeProposal(w http.ResponseWriter, r *http.Request) (int64, map[string][
 	}
 	var v *int64
 	var digest string
-	var files map[string][]byte
+	var encoded map[string]*string
 	raw := fields["files"]
-	if json.Unmarshal(fields["base_version"], &v) != nil || v == nil || json.Unmarshal(fields["content_digest"], &digest) != nil || rejectDuplicateKeys(raw) != nil || json.Unmarshal(raw, &files) != nil {
+	if json.Unmarshal(fields["base_version"], &v) != nil || v == nil || json.Unmarshal(fields["content_digest"], &digest) != nil || rejectDuplicateKeys(raw) != nil || json.Unmarshal(raw, &encoded) != nil || encoded == nil {
 		return 0, nil, "", bad
+	}
+	files := make(map[string][]byte, len(encoded))
+	for name, value := range encoded {
+		if value == nil {
+			return 0, nil, "", bad
+		}
+		decoded, err := base64.StdEncoding.Strict().DecodeString(*value)
+		if err != nil || base64.StdEncoding.EncodeToString(decoded) != *value {
+			return 0, nil, "", bad
+		}
+		files[name] = decoded
 	}
 	return *v, files, digest, nil
 }
@@ -366,27 +389,39 @@ func (h *Handlers) sourceReviewer(ctx context.Context, u *auth.User, grant strin
 // private orchestration before a bound run can be admitted.
 func (h *Handlers) confirmSource(w http.ResponseWriter, r *http.Request, u *auth.User, c *decideChallenge, decision string) {
 	d := h.devLoopDecide
-	refuse := func() {
-		h.auditDecidePage(r, u, c.identity, c, "denied", "private proposal unavailable")
+	refuse := func(reason string) {
+		h.auditDecidePage(r, u, c.identity, c, "denied", reason)
 		d.failed(w, http.StatusConflict, "Private proposal unavailable or changed.")
 	}
 	a, spec, err := h.sourceReviewer(r.Context(), u, c.bind.ApprovalRef)
 	if err != nil || a.Target != c.sourceTarget || !bindingMatches(&c.bind, a, h.decisionContext(a).ContextDigest) {
-		refuse()
+		refuse("source authorization or context changed")
 		return
 	}
 	kind, reason := workitems.DecisionDeny, decideReasonReject
 	if decision == "approve" {
 		kind, reason = workitems.DecisionApprove, decideReasonApprove
 	}
-	digest, ok := h.guardDecision(w, r, u, a, kind, "", &c.bind)
+	// Keep the JSON refusal inside the API. The browser gets a generic
+	// HTML page and the audit trail gets only a closed reason class.
+	digest, ok := h.guardDecision(httptest.NewRecorder(), r, u, a, kind, "", &c.bind)
 	if !ok {
+		refuse("source decision policy refused")
 		return
 	}
 	in := h.decisionCapture(workitems.ActionDecisionInput{ID: a.ID, Decision: kind, Reason: reason, DecidedBy: principalOf(u), DecidedByPrincipalID: u.PrincipalID()}, digest)
 	decided, err := h.opts.WorkItems.DecideSourceProposal(r.Context(), in, c.workflowID, c.sourceTarget, spec)
 	if err != nil {
-		refuse()
+		switch {
+		case errors.Is(err, workitems.ErrApprovalExpired):
+			refuse("source approval expired")
+		case errors.Is(err, workitems.ErrApprovalSelfDecision), errors.Is(err, workitems.ErrSourceForbidden):
+			refuse("source reviewer refused")
+		case errors.Is(err, workitems.ErrSourceConflict), errors.Is(err, workitems.ErrApprovalAlreadyDecided):
+			refuse("source decision stale")
+		default:
+			refuse("source store unavailable")
+		}
 		return
 	}
 	h.auditActionApproval(r, u, "action_approval.decision", decided, operations.RiskMedium)

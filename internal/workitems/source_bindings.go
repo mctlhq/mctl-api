@@ -330,7 +330,7 @@ type sourceDecision struct {
 
 // Check the current version, grant, execution and reviewer both when showing
 // the MFA page and under the grant lock when its form is submitted.
-func reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, d sourceDecision) (ProposalVersion, error) {
+func (s *Store) reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, d sourceDecision) (ProposalVersion, error) {
 	var zero ProposalVersion
 	parts := strings.Split(d.Target, ":")
 	if len(parts) != 3 || !IsSourceTarget(d.Target) || a.Target != d.Target || a.ActionKind != "mctl-agents-approve" || a.State != ApprovalPending {
@@ -361,6 +361,10 @@ func reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, d s
 	if err != nil {
 		return zero, sourceAccessError(err)
 	}
+	// getActionApproval sampled the clock before the lock waits above.
+	if !s.now().Before(a.ExpiresAt) {
+		return zero, ErrApprovalExpired
+	}
 	if newest != a.ID {
 		return zero, ErrSourceConflict
 	}
@@ -374,7 +378,7 @@ func (s *Store) ProposalForDecision(ctx context.Context, grant, workflow, target
 		if err != nil {
 			return err
 		}
-		out, err = reviewVersion(ctx, tx, a, sourceDecision{workflow, target, reviewer, spec})
+		out, err = s.reviewVersion(ctx, tx, a, sourceDecision{workflow, target, reviewer, spec})
 		return err
 	})
 	if err != nil {
@@ -392,11 +396,11 @@ func (s *Store) DecideSourceProposal(ctx context.Context, in ActionDecisionInput
 	return s.DecideActionApproval(ctx, in)
 }
 
-func recordDisposition(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, in ActionDecisionInput) error {
+func (s *Store) recordDisposition(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, in ActionDecisionInput) error {
 	if in.source == nil {
 		return ErrSourceForbidden
 	}
-	p, err := reviewVersion(ctx, tx, a, *in.source)
+	p, err := s.reviewVersion(ctx, tx, a, *in.source)
 	if err != nil {
 		return err
 	}

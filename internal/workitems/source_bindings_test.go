@@ -156,7 +156,14 @@ func TestSourceLifecycle(t *testing.T) {
 	if _, err := f.s.pool.Exec(ctx, "UPDATE source_proposals SET digest='wrong' WHERE binding_id=$1", f.id); err == nil {
 		t.Fatal("mutable version")
 	}
-	if err := f.s.ArchiveSourceVersions(ctx, f.id, time.Now()); err != nil {
+	// Base the cutoff on the database timestamp, independent of the
+	// clock skew between a local test process and its database container.
+	var cutoff time.Time
+	if err := f.s.pool.QueryRow(ctx, "SELECT max(created_at) + interval '1 second' FROM source_proposals WHERE binding_id=$1", f.id).Scan(&cutoff); err != nil {
+		t.Fatal(err)
+	}
+	f.s.now = func() time.Time { return cutoff }
+	if err := f.s.ArchiveSourceVersions(ctx, f.id, cutoff); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.s.ReadProposal(ctx, f.run, f.id, 1); err != ErrSourceUnknown {
@@ -245,5 +252,31 @@ func TestSourceGrant(t *testing.T) {
 				t.Fatalf("partial decision %s %s", status, current.State)
 			}
 		})
+	}
+}
+
+func TestSourceReviewExpiresWhileWaiting(t *testing.T) {
+	f := newSource(t)
+	p := f.write(t, 0)
+	in := approvalInput(f.s, f.id)
+	in.ActionKind = "mctl-agents-approve"
+	in.Target = SourceTarget(f.id, 1)
+	in.WorkItemID = f.run.Item
+	in.ExecutionID = f.run.Execution
+	in.ArtifactHash = p.Digest
+	a := createApproval(t, f.s, in)
+	// Simulate a fresh grant on the initial lookup and expiry by the
+	// time the transaction has acquired its remaining locks.
+	reads := 0
+	f.s.now = func() time.Time {
+		reads++
+		if reads == 1 {
+			return a.ExpiresAt.Add(-time.Second)
+		}
+		return a.ExpiresAt
+	}
+	out, err := f.s.ProposalForDecision(t.Context(), a.ID, f.wf, a.Target, f.spec.Reviewer, f.spec)
+	if err == nil || out.Files != nil {
+		t.Fatal("expired while waiting but content was returned")
 	}
 }

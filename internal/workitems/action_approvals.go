@@ -864,7 +864,7 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 			return fmt.Errorf("%w: %s is %s", ErrApprovalAlreadyDecided, cur.ID, cur.State)
 		}
 		if in.source != nil || (cur.ActionKind == "mctl-agents-approve" && IsSourceTarget(cur.Target)) {
-			if err := recordDisposition(ctx, tx, cur, in); err != nil {
+			if err := s.recordDisposition(ctx, tx, cur, in); err != nil {
 				return err
 			}
 			if !s.now().Before(cur.ExpiresAt) {
