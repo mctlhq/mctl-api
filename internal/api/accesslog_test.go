@@ -26,6 +26,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -393,12 +394,86 @@ func TestClientMetaNeverRepeatsTheCredential(t *testing.T) {
 	}
 }
 
+// A credential the request did not authenticate with is just as secret. The
+// values are built here so that no scanner reads them as real ones.
+func TestClientMetaRedactsCredentialShapes(t *testing.T) {
+	for name, c := range map[string]struct{ in, want string }{
+		"github token":    {"ghp_" + strings.Repeat("A", 36), "redacted"},
+		"jwt":             {"eyJ" + "hbGci.eyJ" + "zdWIi.c2ln", "redacted"},
+		"agent run token": {"run/art_" + strings.Repeat("b", 32), "redacted"},
+		"ordinary text":   {"smart_client-with-a-long-name/1.0", "smart_client-with-a-long-name/1.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/x", nil)
+			req.Header.Set("Authorization", "Bearer "+accessTestBearer)
+			req.Header.Set("User-Agent", c.in)
+			req.Header.Set("X-Request-Id", c.in)
+			var got ClientMeta
+			middleware.RequestID(clientMetaMiddleware(ProxyTrust{})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got, _ = ClientMetaFromContext(r.Context())
+			}))).ServeHTTP(httptest.NewRecorder(), req)
+			if got.UserAgent != c.want || got.RequestID != c.want {
+				t.Errorf("user agent = %q, request id = %q, want %q", got.UserAgent, got.RequestID, c.want)
+			}
+		})
+	}
+}
+
+// A lookup that hangs must not hold back the others until their answers
+// expire.
+func TestProxyHostsLooksUpSideBySide(t *testing.T) {
+	healthy := make(chan struct{})
+	var once sync.Once
+	var held atomic.Bool
+	p := newProxyHosts(context.Background(), "slow.example.test,ingress.example.test",
+		func(ctx context.Context, _, host string) ([]net.IP, error) {
+			if host == "ingress.example.test." {
+				once.Do(func() { close(healthy) })
+				return []net.IP{net.ParseIP("10.0.0.1")}, nil
+			}
+			select {
+			case <-healthy:
+				return nil, nil
+			case <-ctx.Done():
+				held.Store(true)
+				return nil, ctx.Err()
+			}
+		}, time.Now)
+	if held.Load() || !p.Contains(net.ParseIP("10.0.0.1")) {
+		t.Fatal("a hanging lookup held back the healthy one")
+	}
+}
+
+// An address outlives a failed lookup by missed refreshes only, and a failed
+// lookup is not reported as a name without addresses.
+func TestProxyHostsAfterAFailedLookup(t *testing.T) {
+	if proxyHostsMaxAge > time.Minute {
+		t.Errorf("an unconfirmed address is trusted for %s", proxyHostsMaxAge)
+	}
+	for name, c := range map[string]struct {
+		err  error
+		want bool
+	}{
+		"failed":    {context.DeadlineExceeded, false},
+		"not found": {&net.DNSError{Err: "no such host", IsNotFound: true}, true},
+	} {
+		p := newProxyHosts(context.Background(), "ingress.example.test",
+			func(context.Context, string, string) ([]net.IP, error) { return nil, c.err }, time.Now)
+		if got := p.answeredEmpty("ingress.example.test."); got != c.want {
+			t.Errorf("%s: answeredEmpty = %v, want %v", name, got, c.want)
+		}
+	}
+}
+
 // A name looked up through the search list can answer "not found" when the
 // real candidate only failed, so every lookup is rooted.
 func TestProxyHostsLooksUpRootedNames(t *testing.T) {
+	var mu sync.Mutex
 	seen := map[string]bool{}
 	newProxyHosts(context.Background(), "ingress.ns, ingress.example.test.",
 		func(_ context.Context, _, host string) ([]net.IP, error) {
+			mu.Lock()
+			defer mu.Unlock()
 			seen[host] = true
 			return nil, nil
 		}, time.Now)

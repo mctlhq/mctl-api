@@ -45,8 +45,9 @@ const (
 	proxyHostsTimeout  = 3 * time.Second
 	// proxyHostsMaxAge bounds how long an address is trusted after the last
 	// successful lookup: a failed lookup does not mean the ingress is gone,
-	// but a pod address can be given to another pod.
-	proxyHostsMaxAge = 5 * time.Minute
+	// but a pod address can be given to another pod. It covers a few missed
+	// refreshes and no more.
+	proxyHostsMaxAge = time.Minute
 )
 
 // ProxyHosts is the set of addresses behind one or more DNS names (a headless
@@ -100,7 +101,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
 	p.refresh(ctx)
 	for _, name := range p.names {
-		if !p.resolved(name) {
+		if p.answeredEmpty(name) {
 			slog.Warn("trusted proxy name has no address; is it fully qualified?", "host", name)
 		}
 	}
@@ -127,13 +128,16 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 // refresh replaces the addresses of every name and family that answers. The
 // resolver's "not found" is an answer: the name has no address of that family.
 // Any other failure keeps the last answer, which expires after
-// proxyHostsMaxAge.
+// proxyHostsMaxAge. Lookups run side by side, so one that hangs does not delay
+// the others past their expiry.
 func (p *ProxyHosts) refresh(ctx context.Context) {
+	var wg sync.WaitGroup
 	for _, name := range p.names {
 		for _, network := range proxyFamilies {
-			p.refreshOne(ctx, proxyHostKey{name, network})
+			wg.Go(func() { p.refreshOne(ctx, proxyHostKey{name, network}) })
 		}
 	}
+	wg.Wait()
 }
 
 func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
@@ -162,16 +166,17 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 	p.entries[key] = e
 }
 
-// resolved reports whether the last answers for name held any address.
-func (p *ProxyHosts) resolved(name string) bool {
+// answeredEmpty reports whether every lookup of name was answered and none
+// held an address. A failed lookup is not such an answer.
+func (p *ProxyHosts) answeredEmpty(name string) bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	for _, network := range proxyFamilies {
-		if len(p.entries[proxyHostKey{name, network}].ips) > 0 {
-			return true
+		if e := p.entries[proxyHostKey{name, network}]; e.failed || len(e.ips) > 0 {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // Contains reports whether ip is a current address of one of the names.

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -26,6 +27,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/secretscan"
 )
 
 const maxUserAgentLen = 512
@@ -178,17 +180,26 @@ func ipIn(nets []*net.IPNet, ip net.IP) bool {
 	return false
 }
 
+// agentRunTokenShape is the one credential format of this service that
+// secretscan does not know.
+var agentRunTokenShape = regexp.MustCompile(`\b` + auth.AgentRunTokenPrefix + `[A-Za-z0-9_-]{20,}`)
+
 // minCredentialLen keeps a trivially short Authorization value from matching
 // ordinary text; no credential AuthMiddleware accepts is that short.
 const minCredentialLen = 8
 
-// withoutCredential replaces a value that repeats the request's bearer token:
-// the user agent and the request id are the caller's own text, and both are
-// written to the access log and to audit records. It looks at the whole value,
-// before any truncation could leave a part of the token behind.
+// withoutCredential replaces a value that repeats the request's bearer token or
+// holds something shaped like a credential: the user agent and the request id
+// are the caller's own text, and both are written to the access log and to
+// audit records. It looks at the whole value, before any truncation could leave
+// a part of a token behind. A secret of no known shape that is not the
+// request's own token cannot be told from ordinary text.
 func withoutCredential(r *http.Request, v string) string {
 	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
 	if len(token) >= minCredentialLen && strings.Contains(v, token) {
+		return "redacted"
+	}
+	if _, found := secretscan.Scan([]byte(v)); found || agentRunTokenShape.MatchString(v) {
 		return "redacted"
 	}
 	return v
