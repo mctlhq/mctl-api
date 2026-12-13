@@ -767,6 +767,8 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, writ
 	}
 	var ok bool
 	err := tx.QueryRow(ctx, `SELECT true FROM agent_run_tokens t JOIN work_item_executions e ON t.execution_id=e.id
+ JOIN source_job_tokens j ON j.token_id=t.id AND j.execution_id=t.execution_id AND j.scope=t.scope AND j.item_id=t.work_item_id
+ JOIN source_jobs a ON a.execution_id=j.execution_id AND a.scope=j.scope AND a.item_id=j.item_id AND a.workflow_uid=j.workflow_uid AND a.pod_uid=j.pod_uid
  JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$1 AND t.execution_id=$2 AND t.work_item_id=$3
  AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL
  AND w.tenant=$6 AND w.state IN ('active','waiting') AND e.engine='temporal'

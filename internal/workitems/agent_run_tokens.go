@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
 )
@@ -126,6 +127,15 @@ type MintAgentRunTokenInput struct {
 // once; it is never recoverable afterwards. WorkItemID is taken from the
 // execution, never from the caller.
 func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput) (*AgentRunToken, string, error) {
+	return s.mintAgentRunToken(ctx, s.pool, in)
+}
+
+type tokenDB interface {
+	querier
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Store) mintAgentRunToken(ctx context.Context, db tokenDB, in MintAgentRunTokenInput) (*AgentRunToken, string, error) {
 	ttl := in.TTL
 	if ttl <= 0 {
 		ttl = DefaultAgentRunTokenTTL
@@ -145,7 +155,7 @@ func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput
 	default:
 		// An empty ExecutionID finds no row: it never means "unbound".
 		var phase string
-		err := s.pool.QueryRow(ctx,
+		err := db.QueryRow(ctx,
 			`SELECT work_item_id, phase FROM work_item_executions WHERE id=$1`, in.ExecutionID,
 		).Scan(&workItemID, &phase)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -174,7 +184,7 @@ func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput
 	if row.Permissions == nil {
 		row.Permissions = []string{}
 	}
-	_, err = s.pool.Exec(ctx,
+	_, err = db.Exec(ctx,
 		`INSERT INTO agent_run_tokens
 			(id, token_hash, agent, agent_principal_id, execution_id, work_item_id, permissions,
 			 issued_by_principal_id, created_at, expires_at, scope, tenant, via_principal_id, grant_id)

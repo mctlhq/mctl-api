@@ -33,8 +33,9 @@ type SourcePolicy struct {
 	Entries  []SourceEntry `yaml:"entries"`
 }
 type SourceEntry struct {
-	Spec workitems.SourceSpec `yaml:"source"`
-	Runs []string             `yaml:"run_ids"`
+	Spec workitems.SourceSpec  `yaml:"source"`
+	Runs []string              `yaml:"run_ids"`
+	Jobs []workitems.SourceJob `yaml:"jobs,omitempty"`
 }
 
 func loadSourcePolicy(file string) (SourcePolicy, error) {
@@ -65,7 +66,17 @@ func loadSourcePolicy(file string) (SourcePolicy, error) {
 		return empty, workitems.ErrSourceUnknown
 	}
 	seen := map[string]bool{}
+	roles := map[[2]string]bool{}
+	uids := map[string]bool{}
 	for i := range p.Entries {
+		for _, job := range p.Entries[i].Jobs {
+			role := [2]string{job.Execution, job.Scope}
+			if !job.Valid() || roles[role] || uids[job.WorkflowUID] || uids[job.PodUID] {
+				return empty, workitems.ErrSourceUnknown
+			}
+			roles[role] = true
+			uids[job.WorkflowUID], uids[job.PodUID] = true, true
+		}
 		spec := &p.Entries[i].Spec
 		if !spec.KnownHost() {
 			return empty, errSourceHost
@@ -337,10 +348,15 @@ func (h *Handlers) sourceContent(w http.ResponseWriter, r *http.Request) {
 		sourceFailure(w, workitems.ErrSourceForbidden)
 		return
 	}
+	job, err := s.SourceJobForToken(r.Context(), u.AgentRunID())
+	if err != nil || !slices.Contains(e.Jobs, job) {
+		sourceFailure(w, workitems.ErrSourceForbidden)
+		return
+	}
 	r = r.WithContext(workitems.WithSourceRecheck(r.Context(), func() bool {
 		current, err := loadSourcePolicy(h.opts.SourcePolicyFile)
 		fresh, ok := current.entry(u.WorkItemID())
-		return err == nil && ok && fresh.Spec == e.Spec && slices.Contains(fresh.Runs, u.AgentRunID())
+		return err == nil && ok && fresh.Spec == e.Spec && slices.Contains(fresh.Runs, u.AgentRunID()) && slices.Contains(fresh.Jobs, job)
 	}))
 	run := workitems.ProposalRun{Token: u.AgentRunID(), Execution: u.ExecutionID(), Item: u.WorkItemID(), Scope: u.AgentScopeName(), Spec: e.Spec}
 	id := chi.URLParam(r, "binding")

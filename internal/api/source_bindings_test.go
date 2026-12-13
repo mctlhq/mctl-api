@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/ghtoken"
@@ -160,11 +161,12 @@ func TestSourceDecisionPage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			token, _, err := store.MintAgentRunToken(ctx, workitems.MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: execution})
+			job := workitems.SourceJob{Execution: execution, Scope: "investigate", WorkflowUID: uuid.NewString(), PodUID: uuid.NewString()}
+			token, _, err := store.MintSourceRunToken(ctx, workitems.MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: execution}, spec, job)
 			if err != nil {
 				t.Fatal(err)
 			}
-			policy := SourcePolicy{Operator: fixtureReviewer, Entries: []SourceEntry{{Spec: spec, Runs: []string{token.ID}}}}
+			policy := SourcePolicy{Operator: fixtureReviewer, Entries: []SourceEntry{{Spec: spec, Runs: []string{token.ID}, Jobs: []workitems.SourceJob{job}}}}
 			path := filepath.Join(t.TempDir(), "allow.yaml")
 			b, err := yaml.Marshal(policy)
 			if err != nil {
@@ -199,6 +201,19 @@ func TestSourceDecisionPage(t *testing.T) {
 			digest := proposalcontent.Digest(files)
 			payload := map[string]any{"files": files, "base_version": 0, "content_digest": digest}
 			if tc == "approve" {
+				withoutJob, marshalErr := yaml.Marshal(SourcePolicy{Operator: fixtureReviewer, Entries: []SourceEntry{{Spec: spec, Runs: []string{token.ID}}}})
+				if marshalErr != nil {
+					t.Fatal(marshalErr)
+				}
+				if err := os.WriteFile(path, withoutJob, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if rec := request(user, "GET", "/source-binding", nil); rec.Code != 403 {
+					t.Fatalf("removed job still admitted %d", rec.Code)
+				}
+				if err := os.WriteFile(path, b, 0600); err != nil {
+					t.Fatal(err)
+				}
 				body, _ := json.Marshal(payload)
 				req := httptest.NewRequest("POST", "/api/v1/work-items/"+item+"/executions/"+execution+proposal, &policyUpload{Reader: bytes.NewReader(body), beforeRead: func() {
 					removed, _ := yaml.Marshal(SourcePolicy{Operator: fixtureReviewer, Entries: []SourceEntry{{Spec: spec}}})

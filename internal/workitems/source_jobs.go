@@ -1,0 +1,91 @@
+package workitems
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+// SourceJob identifies the verified Argo Workflow and its one authorized pod.
+// These UIDs come from the cluster binder, never from the exchange body.
+type SourceJob struct {
+	Execution   string `yaml:"execution_id"`
+	Scope       string `yaml:"scope"`
+	WorkflowUID string `yaml:"workflow_uid"`
+	PodUID      string `yaml:"pod_uid"`
+}
+
+func (j SourceJob) Valid() bool {
+	for _, value := range []string{j.WorkflowUID, j.PodUID} {
+		id, err := uuid.Parse(value)
+		if err != nil || id == uuid.Nil || id.String() != value {
+			return false
+		}
+	}
+	return j.WorkflowUID != j.PodUID && j.Execution != "" && (j.Scope == "investigate" || j.Scope == "implement")
+}
+
+// MintSourceRunToken reserves a private execution role and issues its token
+// in one transaction. A replacement pod may not inherit the reservation.
+// Access still requires a separate operator allowlist of the issued row ID.
+func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInput, spec SourceSpec, job SourceJob) (*AgentRunToken, string, error) {
+	if !job.Valid() || job.Execution != in.ExecutionID || job.Scope != in.Scope || in.WithoutExecution || in.GrantID != "" || !spec.Valid() || checkSourcePolicy(ctx) != nil {
+		return nil, "", ErrSourceForbidden
+	}
+	var row *AgentRunToken
+	var secret string
+	run := ProposalRun{Execution: job.Execution, Item: spec.Item, Scope: job.Scope, Spec: spec}
+	err := s.withFinalCheck(ctx, "source-job:"+job.Execution, func(tx pgx.Tx) error {
+		return s.checkSourceDeadline(ctx, tx, run.Token)
+	}, func(tx pgx.Tx) error {
+		var err error
+		row, secret, err = s.mintAgentRunToken(ctx, tx, in)
+		if err != nil || row.WorkItemID != spec.Item {
+			return ErrSourceForbidden
+		}
+		run.Token = row.ID
+		_, err = tx.Exec(ctx, `INSERT INTO source_jobs(execution_id,scope,item_id,workflow_uid,pod_uid) SELECT $1,$2,$3,$4,$5
+ WHERE NOT EXISTS (SELECT 1 FROM source_job_tokens WHERE execution_id=$1 AND scope=$2)
+ AND ($2 <> 'investigate' OR NOT EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1))
+ ON CONFLICT DO NOTHING`, job.Execution, job.Scope, spec.Item, job.WorkflowUID, job.PodUID)
+		if err != nil {
+			return ErrSourceUnknown
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO source_job_tokens(token_id,execution_id,scope,item_id,workflow_uid,pod_uid)
+ SELECT $1,execution_id,scope,item_id,workflow_uid,pod_uid FROM source_jobs
+ WHERE execution_id=$2 AND scope=$3 AND item_id=$4 AND workflow_uid=$5 AND pod_uid=$6`, row.ID, job.Execution, job.Scope, spec.Item, job.WorkflowUID, job.PodUID)
+		if err != nil {
+			return ErrSourceUnknown
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrSourceForbidden
+		}
+		binding, err := s.runSource(ctx, tx, run, "", false, true)
+		if err != nil {
+			return err
+		}
+		if job.Scope == "implement" {
+			head, readErr := readVersion(ctx, tx, binding.ID, 0)
+			if readErr != nil || head.Status != "accepted" || head.Execution != job.Execution {
+				return ErrSourceForbidden
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, "", sourceError(err)
+	}
+	return row, secret, nil
+}
+
+// SourceJobForToken is only used for operator policy matching. It grants
+// nothing. The source transaction separately locks and checks the live token.
+func (s *Store) SourceJobForToken(ctx context.Context, token string) (SourceJob, error) {
+	var job SourceJob
+	err := s.pool.QueryRow(ctx, `SELECT execution_id, scope, workflow_uid::text, pod_uid::text FROM source_job_tokens WHERE token_id=$1`, token).Scan(&job.Execution, &job.Scope, &job.WorkflowUID, &job.PodUID)
+	if err != nil {
+		return SourceJob{}, sourceAccessError(err)
+	}
+	return job, nil
+}

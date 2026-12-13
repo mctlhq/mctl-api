@@ -61,6 +61,17 @@ type sourceFixture struct {
 
 func newSource(t *testing.T) sourceFixture {
 	t.Helper()
+	f := unadmittedSource(t)
+	row, _, err := f.s.MintSourceRunToken(t.Context(), MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: f.run.Execution}, f.spec, fixtureJob(f.run.Execution, "investigate"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run.Token = row.ID
+	return f
+}
+
+func unadmittedSource(t *testing.T) sourceFixture {
+	t.Helper()
 	ctx := t.Context()
 	s := newStoreForTest(t)
 	ddl, err := os.ReadFile("source_bindings.sql")
@@ -77,16 +88,12 @@ func newSource(t *testing.T) sourceFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	row, _, err := s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: e.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
 	spec := SourceSpec{IssueURL: fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", n), IssueRepoID: 1, Item: item.ID, Tenant: item.Tenant, Provider: "forgejo", Host: "git.mctl.ai", Owner: "fixture", Repo: "private-canary", RepoID: 2, Branch: "main", Reviewer: "reviewer"}
 	id, err := s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return sourceFixture{s, spec, id, ProposalRun{row.ID, e.ID, item.ID, "investigate", spec}, wf}
+	return sourceFixture{s, spec, id, ProposalRun{"", e.ID, item.ID, "investigate", spec}, wf}
 }
 
 func (f sourceFixture) write(t *testing.T, v int64) ProposalVersion {
@@ -290,12 +297,19 @@ func TestSourceGrant(t *testing.T) {
 				want, grant = "rejected", ApprovalDenied
 			}
 			if success {
-				token, _, err := f.s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "implementer", Scope: "implement", ExecutionID: f.run.Execution})
-				if err != nil {
+				token, _, err := f.s.MintSourceRunToken(ctx, MintAgentRunTokenInput{Agent: "implementer", Scope: "implement", ExecutionID: f.run.Execution}, f.spec, fixtureJob(f.run.Execution, "implement"))
+				if tc == "deny" {
+					if err != ErrSourceForbidden || token != nil {
+						t.Fatal("implementer admitted after denial")
+					}
+				} else if err != nil {
 					t.Fatal(err)
 				}
 				run := f.run
-				run.Scope, run.Token = "implement", token.ID
+				run.Scope = "implement"
+				if token != nil {
+					run.Token = token.ID
+				}
 				for _, v := range []int64{0, 1, 2} {
 					got, err := f.s.ReadProposal(ctx, run, f.id, v)
 					if tc == "approve" && v != 2 {

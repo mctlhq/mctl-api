@@ -139,10 +139,13 @@ func TestExchangeAgentRunToken_PinIssuesNothingWithoutAGrant(t *testing.T) {
 	t.Run("newest binds no content", func(t *testing.T) {
 		e, _ := pinExchangeEnv(t)
 		e.spentGrant("good-older")
+		// Use a real Temporal execution so this grant is valid both before
+		// and after the source-binding migration. Only its digest is missing.
+		dl := e.startDevLoopRun("no-digest")
 		store, ctx := e.h.opts.WorkItems, context.Background()
 		a, _, err := store.CreateActionApproval(ctx, workitems.ActionApprovalInput{
 			ActionIntent: workitems.ActionIntent{
-				ExecutionID: e.tenant + "-exec", ActionKind: devLoopApprovalKind, Target: pinTarget,
+				ExecutionID: dl.execID, ActionKind: devLoopApprovalKind, Target: pinTarget,
 				ArgsDigest: "sha256:args", PolicyRuleID: "dev-loop.human-approval", PolicyVersion: "v1",
 			},
 			RequestedBy: principalOf(auth.NewServiceUser()), IdempotencyKey: e.tenant + "-no-digest", ExpiresAt: time.Now().Add(time.Hour),
@@ -291,9 +294,10 @@ func TestPinnedRun_PredicateIsTheScopeAndTheGrant(t *testing.T) {
 		}
 	}
 
+	dl := e.startDevLoopRun("not-the-workers")
 	notTheWorkers, _, err := e.h.opts.WorkItems.CreateActionApproval(context.Background(), workitems.ActionApprovalInput{
 		ActionIntent: workitems.ActionIntent{
-			ExecutionID: e.tenant + "-exec", ActionKind: devLoopApprovalKind, Target: pinTarget,
+			ExecutionID: dl.execID, WorkItemID: dl.itemID, ActionKind: devLoopApprovalKind, Target: pinTarget,
 			ArgsDigest: "sha256:args", PolicyRuleID: "dev-loop.human-approval", PolicyVersion: "v1", ArtifactHash: testContentDigest,
 		},
 		RequestedBy: "service:someone-else", IdempotencyKey: e.tenant + "-not-the-workers", ExpiresAt: time.Now().Add(time.Hour),
