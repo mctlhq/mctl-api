@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net"
 	"strings"
@@ -52,12 +53,23 @@ const (
 // Service of the ingress), kept current by Run.
 type ProxyHosts struct {
 	names  []string
-	lookup func(ctx context.Context, host string) ([]net.IP, error)
+	lookup proxyLookup
 	now    func() time.Time
 
 	mu      sync.RWMutex
-	entries map[string]proxyHostEntry
+	entries map[proxyHostKey]proxyHostEntry
 }
+
+// proxyLookup resolves one address family of a name: network is "ip4" or
+// "ip6".
+type proxyLookup func(ctx context.Context, network, host string) ([]net.IP, error)
+
+// The families are resolved apart. A combined lookup succeeds with the
+// addresses of one when the query for the other fails, which would read a
+// failure as "those pods are gone".
+var proxyFamilies = []string{"ip4", "ip6"}
+
+type proxyHostKey struct{ name, network string }
 
 type proxyHostEntry struct {
 	ips    []net.IP
@@ -68,12 +80,10 @@ type proxyHostEntry struct {
 // NewProxyHosts parses a comma-separated list of DNS names and resolves them
 // once. An empty list yields nil, which trusts nothing.
 func NewProxyHosts(ctx context.Context, raw string) *ProxyHosts {
-	return newProxyHosts(ctx, raw, func(ctx context.Context, host string) ([]net.IP, error) {
-		return net.DefaultResolver.LookupIP(ctx, "ip", host)
-	}, time.Now)
+	return newProxyHosts(ctx, raw, net.DefaultResolver.LookupIP, time.Now)
 }
 
-func newProxyHosts(ctx context.Context, raw string, lookup func(context.Context, string) ([]net.IP, error), now func() time.Time) *ProxyHosts {
+func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func() time.Time) *ProxyHosts {
 	var names []string
 	for _, n := range strings.Split(raw, ",") {
 		if n = strings.TrimSpace(n); n != "" {
@@ -83,7 +93,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup func(context.Context,
 	if len(names) == 0 {
 		return nil
 	}
-	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[string]proxyHostEntry{}}
+	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
 	p.refresh(ctx)
 	return p
 }
@@ -105,30 +115,42 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 	}
 }
 
-// refresh replaces the addresses of every name that answers. One that does
-// not keeps its last answer, which expires after proxyHostsMaxAge.
+// refresh replaces the addresses of every name and family that answers. The
+// resolver's "not found" is an answer: the name has no address of that family.
+// Any other failure keeps the last answer, which expires after
+// proxyHostsMaxAge.
 func (p *ProxyHosts) refresh(ctx context.Context) {
 	for _, name := range p.names {
-		lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)
-		ips, err := p.lookup(lctx, name)
-		cancel()
-
-		p.mu.Lock()
-		e := p.entries[name]
-		if err != nil {
-			if !e.failed {
-				slog.Warn("trusted proxy lookup failed; keeping the last answer", "host", name, "error", err, "max_age", proxyHostsMaxAge)
-			}
-			e.failed = true
-		} else {
-			if e.failed {
-				slog.Info("trusted proxy lookup recovered", "host", name)
-			}
-			e = proxyHostEntry{ips: ips, seenAt: p.now()}
+		for _, network := range proxyFamilies {
+			p.refreshOne(ctx, proxyHostKey{name, network})
 		}
-		p.entries[name] = e
-		p.mu.Unlock()
 	}
+}
+
+func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
+	lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)
+	defer cancel()
+	ips, err := p.lookup(lctx, key.network, key.name)
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		ips, err = nil, nil
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e := p.entries[key]
+	if err != nil {
+		if !e.failed {
+			slog.Warn("trusted proxy lookup failed; keeping the last answer", "host", key.name, "network", key.network, "error", err, "max_age", proxyHostsMaxAge)
+		}
+		e.failed = true
+	} else {
+		if e.failed {
+			slog.Info("trusted proxy lookup recovered", "host", key.name, "network", key.network)
+		}
+		e = proxyHostEntry{ips: ips, seenAt: p.now()}
+	}
+	p.entries[key] = e
 }
 
 // Contains reports whether ip is a current address of one of the names.

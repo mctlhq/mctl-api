@@ -79,7 +79,8 @@ func captureLog(t *testing.T) *logSink {
 	return sink
 }
 
-const accessTestServiceToken = "svc-token-that-must-never-be-logged-0123456789"
+// The service token of the test router; it must never reach the log.
+var accessTestBearer = "svc-" + strings.Repeat("z9", 20)
 
 func mustCIDRs(t *testing.T, raw string) []*net.IPNet {
 	t.Helper()
@@ -94,7 +95,7 @@ func mustCIDRs(t *testing.T, raw string) []*net.IPNet {
 // an ingress at 10.0.0.9 and an edge in 198.51.100.0/24.
 func accessTestRouter(t *testing.T, mcpSrv *mctlmcp.Server) http.Handler {
 	t.Helper()
-	t.Setenv("MCTL_AGENT_SERVICE_TOKEN", accessTestServiceToken)
+	t.Setenv("MCTL_AGENT_SERVICE_TOKEN", accessTestBearer)
 	return NewRouter(Options{
 		Registry:          operations.NewRegistry(),
 		AuthMiddleware:    auth.Middleware(nil, nil, nil, nil),
@@ -110,7 +111,7 @@ func throughEdge(method, target, body string) *http.Request {
 	req.Header.Set("X-Forwarded-For", "198.51.100.7")
 	req.Header.Set("Cf-Connecting-Ip", "203.0.113.42")
 	req.Header.Set("User-Agent", "test-client/1.0")
-	req.Header.Set("Authorization", "Bearer "+accessTestServiceToken)
+	req.Header.Set("Authorization", "Bearer "+accessTestBearer)
 	return req
 }
 
@@ -150,7 +151,7 @@ func TestAccessLogRecordsAuthenticatedRead(t *testing.T) {
 	if _, ok := recs[0]["principal"]; !ok {
 		t.Errorf("no principal field: %v", recs[0])
 	}
-	for _, leak := range []string{accessTestServiceToken, "query-value-marker", "cookie-marker", "Bearer"} {
+	for _, leak := range []string{accessTestBearer, "query-value-marker", "cookie-marker", "Bearer"} {
 		if strings.Contains(sink.String(), leak) {
 			t.Errorf("log contains %q", leak)
 		}
@@ -179,7 +180,7 @@ func TestAccessLogSkipsHealthMetricsAndUnauthenticated(t *testing.T) {
 
 	for _, path := range []string{"/healthz", "/readyz", "/metrics"} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.Header.Set("Authorization", "Bearer "+accessTestServiceToken)
+		req.Header.Set("Authorization", "Bearer "+accessTestBearer)
 		h.ServeHTTP(httptest.NewRecorder(), req)
 	}
 	bad := throughEdge(http.MethodGet, "/api/v1/whoami", "")
@@ -215,13 +216,22 @@ func TestAccessLogSubjectAndRefusal(t *testing.T) {
 		serve(accessLog(listenerAPI)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("boom") })))
 	}()
 
+	func() {
+		defer func() { _ = recover() }()
+		serve(accessLog(listenerAPI)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			panic("boom after the status was sent")
+		})))
+	}()
+
 	recs := sink.accessRecords(t)
-	if len(recs) != 3 {
-		t.Fatalf("access records = %d, want 3", len(recs))
+	if len(recs) != 4 {
+		t.Fatalf("access records = %d, want 4", len(recs))
 	}
 	wantFields(t, recs[0], map[string]any{"user": "surface:telegram", "on_behalf_of_user": "linked-human", "status": float64(204)})
 	wantFields(t, recs[1], map[string]any{"status": float64(403), "on_behalf_of_user": nil})
-	wantFields(t, recs[2], map[string]any{"status": float64(500)})
+	wantFields(t, recs[2], map[string]any{"status": float64(500), "panic": true})
+	wantFields(t, recs[3], map[string]any{"status": float64(200), "panic": true})
 }
 
 // The whole path of an MCP read: the tool call, and the loopback REST request
@@ -264,7 +274,7 @@ func TestAccessLogRecordsMCPToolCall(t *testing.T) {
 	}
 	wantFields(t, byKey["mcp_tool"], map[string]any{"tool": "mctl_whoami", "status": "ok", "auth_method": auth.AuthMethodStaticToken})
 	wantFields(t, byKey["http /api/v1/whoami"], map[string]any{"loopback": true})
-	for _, leak := range []string{accessTestServiceToken, "argument-marker"} {
+	for _, leak := range []string{accessTestBearer, "argument-marker"} {
 		if strings.Contains(sink.String(), leak) {
 			t.Errorf("log contains %q", leak)
 		}
@@ -360,8 +370,14 @@ func TestClientMetaBoundsTheRequestID(t *testing.T) {
 func TestProxyHosts(t *testing.T) {
 	now := time.Unix(1000, 0)
 	answer, failure := []net.IP{net.ParseIP("10.0.0.1")}, error(nil)
+	answer6, failure6 := []net.IP{net.ParseIP("fd00::1")}, error(nil)
 	p := newProxyHosts(context.Background(), "ingress.example.test",
-		func(context.Context, string) ([]net.IP, error) { return answer, failure },
+		func(_ context.Context, network, _ string) ([]net.IP, error) {
+			if network == "ip6" {
+				return answer6, failure6
+			}
+			return answer, failure
+		},
 		func() time.Time { return now })
 	trusted := func(ip string) bool { return p.Contains(net.ParseIP(ip)) }
 
@@ -373,6 +389,19 @@ func TestProxyHosts(t *testing.T) {
 	if trusted("10.0.0.1") || !trusted("10.0.0.2") {
 		t.Fatal("a replaced pod address is still trusted, or the new one is not")
 	}
+	// One family failing says nothing about its addresses...
+	answer6, failure6 = nil, &net.DNSError{Err: "server misbehaving", IsTemporary: true}
+	p.refresh(context.Background())
+	if !trusted("fd00::1") || !trusted("10.0.0.2") {
+		t.Fatal("a failed AAAA lookup dropped the IPv6 addresses")
+	}
+	// ...while "not found" says the name has none.
+	failure6 = &net.DNSError{Err: "no such host", IsNotFound: true}
+	p.refresh(context.Background())
+	if trusted("fd00::1") || !trusted("10.0.0.2") {
+		t.Fatal("a not-found AAAA answer kept the old address")
+	}
+	failure6 = nil
 	// A failed lookup is not an empty ingress...
 	answer, failure = nil, errors.New("dns down")
 	now = now.Add(proxyHostsMaxAge)
@@ -386,7 +415,7 @@ func TestProxyHosts(t *testing.T) {
 		t.Fatal("an expired answer is still trusted")
 	}
 
-	var none *ProxyHosts = NewProxyHosts(context.Background(), " ")
+	none := NewProxyHosts(context.Background(), " ")
 	if none.Contains(net.ParseIP("10.0.0.1")) {
 		t.Fatal("no names must trust nothing")
 	}

@@ -57,13 +57,15 @@ func accessLog(listener string) func(http.Handler) http.Handler {
 			start := time.Now()
 			completed := false
 			defer func() {
+				// A status already written is what the client got, panic or
+				// not. With none written, Recoverer answers a panic with 500
+				// after us.
 				status := ww.Status()
-				switch {
-				case !completed:
-					// The handler panicked; Recoverer answers after us.
-					status = http.StatusInternalServerError
-				case status == 0:
+				if status == 0 {
 					status = http.StatusOK
+					if !completed {
+						status = http.StatusInternalServerError
+					}
 				}
 				route := unmatchedPathLabel
 				if rctx := chi.RouteContext(r.Context()); rctx != nil && rctx.RoutePattern() != "" {
@@ -76,6 +78,9 @@ func accessLog(listener string) func(http.Handler) http.Handler {
 					slog.String("route", route),
 					slog.Int("status", status),
 					slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+				}
+				if !completed {
+					attrs = append(attrs, slog.Bool("panic", true))
 				}
 				attrs = append(attrs, accesslog.ActorAttrs(r.Context(), *subject)...)
 				attrs = append(attrs, accesslog.ClientAttrs(r.Context())...)

@@ -298,7 +298,8 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 		// mcp-go applies the filter to tools/list and again to tools/call, so
 		// a hidden tool is also not callable (it answers "not found").
 		server.WithToolFilter(s.ownerOnlyToolFilter),
-		// Outermost: every call is recorded, refused ones included.
+		// Outermost of the middlewares: a call one of the others refuses is
+		// recorded. A tool the filter above hides never gets this far.
 		server.WithToolHandlerMiddleware(accesslog.ToolMiddleware("mctl")),
 		// Reports a failed role lookup on tools/call explicitly.
 		server.WithToolHandlerMiddleware(s.ownerOnlyCallMiddleware),

@@ -1,7 +1,8 @@
 # Access log
 
 mctl-api writes one JSON record to stdout for every authenticated request,
-successful reads included, and one for every MCP tool call. A record has
+successful reads included, and one for every MCP tool call that reaches a
+tool. A record has
 `"msg":"access"` and `"log_type":"access"`:
 
 ```
@@ -16,7 +17,8 @@ successful reads included, and one for every MCP tool call. A record has
 | `oauth_client_id`, `execution_id` | when present | OAuth client, agent execution |
 | `client_ip`, `user_agent`, `request_id` | all | origin of the request |
 | `loopback` | MCP reads | the REST request a tool made in-process; same origin and request id as the outer call |
-| `listener`, `method`, `route`, `status` | `http` | router, HTTP method, route pattern |
+| `listener`, `method`, `route`, `status` | `http` | router, HTTP method, route pattern, status sent |
+| `panic` | `http`, when the handler panicked | `true` |
 | `on_behalf_of_user`, `on_behalf_of_principal` | relays and delegations | the human a surface or agent acted for |
 | `mcp_server`, `tool`, `status` | `mcp_tool` | tool name and `ok`, `error` or `panic` |
 
@@ -27,6 +29,10 @@ Not covered: `/healthz`, `/readyz`, `/metrics`, and the routes that do not use
 the bearer middleware (OAuth endpoints, webhooks, browser approval pages, the
 agent run token exchange). A request the bearer middleware itself refuses is
 not an authenticated request and has no record.
+
+A call to a tool the caller cannot see (an owner-only tool, or an unknown
+name) is answered "not found" before any tool code, so it has only the `http`
+record of its `POST /mcp`.
 
 ## Client address
 

@@ -70,7 +70,11 @@ func SafeRequestID(id string) string {
 		return "invalid"
 	}
 	if strings.IndexFunc(id, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("._-/:", r))
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return false
+		}
+		return !strings.ContainsRune("._-/:", r)
 	}) >= 0 {
 		return "invalid"
 	}
