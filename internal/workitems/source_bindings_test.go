@@ -648,3 +648,45 @@ func TestSourceRouteLinks(t *testing.T) {
 		t.Error("lost grant link")
 	}
 }
+
+func TestSourceExclusiveAttachment(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	other := open(t, f.s, CreateInput{}).ID
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: other, Engine: EngineTemporal, EngineRef: f.wf + "#retry", Phase: PhaseSucceeded}
+	if _, _, err := f.s.AttachExecution(ctx, in); err == nil {
+		t.Error("attached private workflow to another item")
+	}
+	in.WorkItemID = f.spec.Item
+	in.EngineRef = f.wf + "#request"
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.DispatchPublicApproval(ctx, f.wf+"-public", true, func() error {
+		in.EngineRef = f.wf + "-public#request"
+		if _, _, err := f.s.AttachExecution(ctx, in); err == nil {
+			t.Error("attached public workflow to private item")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSourceSharedHistory(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	wf := spec.workflow()
+	for range 2 {
+		if _, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: spec.Item, Engine: EngineTemporal, EngineRef: wf + "#request", Phase: PhaseSucceeded}); err != nil {
+			t.Fatal(err)
+		}
+		spec.Item = open(t, f.s, CreateInput{}).ID
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
+		t.Fatal("bound a workflow shared across items")
+	}
+}

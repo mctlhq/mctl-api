@@ -116,13 +116,44 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  UNION SELECT CASE WHEN x=node THEN y ELSE x END FROM route JOIN edges ON node=x OR node=y
  ) `
 
+// Only Temporal execution identities form workflow links. New attachments
+// share a lock with each other but cannot cross binding or route admission.
+func guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref string) error {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext('source-admission'))"); err != nil {
+		return ErrSourceUnknown
+	}
+	installed, err := sourceSchema(ctx, tx, false)
+	if err != nil || !installed {
+		return err
+	}
+	workflow, _, _ := strings.Cut(ref, "#")
+	var mismatch bool
+	err = tx.QueryRow(ctx, `WITH pairs AS (
+ SELECT item_id,record->>'work_item_id' AS sealed_item,
+ 'dev-loop-mctlhq-'||split_part(issue_url,'/',5)||'-'||split_part(issue_url,'/',7) AS wf,
+ 'dev-loop-mctlhq-'||split_part(record->>'issue_url','/',5)||'-'||split_part(record->>'issue_url','/',7) AS sealed_wf
+ FROM source_bindings)
+ SELECT EXISTS(SELECT 1 FROM pairs WHERE (item_id=$1 OR sealed_item=$1 OR lower(wf)=lower($2) OR lower(sealed_wf)=lower($2))
+ AND (item_id IS DISTINCT FROM $1 OR sealed_item IS DISTINCT FROM $1 OR wf IS DISTINCT FROM $2 OR sealed_wf IS DISTINCT FROM $2))`, item, workflow).Scan(&mismatch)
+	if err != nil {
+		return ErrSourceUnknown
+	}
+	if mismatch {
+		return ErrSourceForbidden
+	}
+	return nil
+}
+
 func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
 	if _, err := sourceSchema(ctx, q, true); err != nil {
 		return err
 	}
 	var occupied bool
 	err := q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS(SELECT 1 FROM source_public_routes
- WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))`, spec.Item, "", spec.workflow()).Scan(&occupied)
+ WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))
+ OR EXISTS(SELECT 1 FROM work_item_executions WHERE engine='temporal'
+ AND (work_item_id=$1 OR lower(split_part(engine_ref,'#',1))=lower($3))
+ AND (work_item_id<>$1 OR split_part(engine_ref,'#',1)<>$3))`, spec.Item, "", spec.workflow()).Scan(&occupied)
 	if err != nil {
 		return ErrSourceUnknown
 	}
@@ -188,7 +219,6 @@ func (s *Store) DispatchPublicApproval(ctx context.Context, workflow string, req
 	if workflow == "" {
 		return ErrSourceForbidden
 	}
-	sent := false
 	err := s.withTx(ctx, "source-admission", func(tx pgx.Tx) error {
 		required := requireSchema || s.requireSourceSchema
 		if err := checkPublicApproval(ctx, tx, "", "", workflow, required); err != nil {
@@ -199,9 +229,8 @@ func (s *Store) DispatchPublicApproval(ctx context.Context, workflow string, req
 			return err
 		}
 		if !installed {
-			// The migration takes the same lock. Do not cross the upgrade boundary.
-			sent = true
-			return signal()
+			// Rollout requires draining legacy dispatches before migration.
+			return nil
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO source_public_routes(workflow,item_id)
  SELECT lower($1::text),'' UNION ALL SELECT lower($1::text),work_item_id FROM work_item_executions
@@ -212,7 +241,7 @@ func (s *Store) DispatchPublicApproval(ctx context.Context, workflow string, req
 		}
 		return nil
 	})
-	if err != nil || sent {
+	if err != nil {
 		return err
 	}
 	return signal()
@@ -232,7 +261,7 @@ func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha st
 	data, seal := b.sealed()
 	err = s.withTx(ctx, "source-admission", func(tx pgx.Tx) error {
 		var active bool
-		if err := tx.QueryRow(ctx, `SELECT true FROM work_items WHERE id=$1 AND tenant=$2 AND state IN ('active','waiting') FOR SHARE`, spec.Item, spec.Tenant).Scan(&active); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT true FROM work_items WHERE id=$1 AND tenant=$2 AND state IN ('active','waiting') FOR SHARE NOWAIT`, spec.Item, spec.Tenant).Scan(&active); err != nil {
 			return sourceAccessError(err)
 		}
 		if _, found, err := sourceIndex(ctx, tx, spec, number); err != nil {

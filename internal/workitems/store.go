@@ -671,6 +671,11 @@ func containsExecution(execs []Execution, id string) bool {
 }
 
 func insertExecution(ctx context.Context, tx pgx.Tx, m Mutation, itemID, engine, ref, phase, from string, attempt int, attachPath string, now time.Time) (*Execution, error) {
+	if engine == EngineTemporal {
+		if err := guardSourceAttachment(ctx, tx, itemID, ref); err != nil {
+			return nil, err
+		}
+	}
 	var ended *time.Time
 	if IsTerminalPhase(phase) {
 		ended = &now
