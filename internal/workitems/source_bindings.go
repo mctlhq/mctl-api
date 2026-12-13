@@ -110,8 +110,10 @@ func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha st
 		if err := tx.QueryRow(ctx, `SELECT true FROM work_items WHERE id=$1 AND tenant=$2 AND state IN ('active','waiting') FOR SHARE`, spec.Item, spec.Tenant).Scan(&active); err != nil {
 			return sourceAccessError(err)
 		}
-		if err := sourceOccupation(ctx, tx, spec); err != nil {
+		if _, found, err := sourceIndex(ctx, tx, spec, number); err != nil {
 			return err
+		} else if found {
+			return ErrSourceExists
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO source_bindings(id,issue_url,issue_repo_id,issue_number,item_id,record,seal) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, b.ID, spec.IssueURL, issueID, number, spec.Item, data, seal)
 		if err != nil {
@@ -157,13 +159,17 @@ func lockedSource(ctx context.Context, tx pgx.Tx, id string) (SourceBinding, err
 	return sealedSource(ctx, tx, id, false)
 }
 
-// The caller holds the source advisory lock. Only retention may include tombstones.
-func sealedSource(ctx context.Context, tx pgx.Tx, id string, includeRevoked bool) (SourceBinding, error) {
+// Retention and operator lookup include tombstones. Run access holds the source lock.
+func sealedSource(ctx context.Context, tx querier, id string, includeRevoked bool) (SourceBinding, error) {
 	var b SourceBinding
 	var raw []byte
 	var seal string
-	err := tx.QueryRow(ctx, `SELECT record,seal FROM source_bindings b WHERE id=$1 AND ($2 OR NOT EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=b.id))`, id, includeRevoked).Scan(&raw, &seal)
-	if err != nil || json.Unmarshal(raw, &b) != nil || b.ID != id || !b.Valid() {
+	err := tx.QueryRow(ctx, `SELECT record,seal FROM source_bindings b WHERE id=$1
+ AND issue_url=record->>'issue_url' AND item_id=record->>'work_item_id'
+ AND issue_repo_id::text=record->>'issue_repo_id'
+ AND issue_number::text=split_part(record->>'issue_url','/',7)
+ AND ($2 OR NOT EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=b.id))`, id, includeRevoked).Scan(&raw, &seal)
+	if err != nil || json.Unmarshal(raw, &b) != nil || b.ID != id || !bindingKey.MatchString(id) || !b.Valid() || b.Creator == "" || !commitID.MatchString(b.SHA) || b.SHA == strings.Repeat("0", 40) {
 		return SourceBinding{}, ErrSourceUnknown
 	}
 	if _, expected := b.sealed(); expected != seal {
@@ -190,6 +196,8 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 // Keep revocation available even if the proposal history needs repair.
 func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
 	var valid bool
+	var head int64
+	var revoked bool
 	err := tx.QueryRow(ctx, `WITH history AS (
  SELECT count(*) AS n, coalesce(max(version),0) AS head, count(DISTINCT execution_id) AS runs,min(execution_id) AS owner
  FROM source_proposals WHERE binding_id=$1
@@ -221,9 +229,14 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  OR g.execution_id<>d.execution_id OR g.artifact_hash<>d.digest
  OR (g.state='denied')<>(d.status='rejected')
  OR (d.status='accepted' AND d.version<>head)
- ) FROM history`, b.ID, b.Item, b.workflow()).Scan(&valid)
+ ) ,head,EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=$1) FROM history`, b.ID, b.Item, b.workflow()).Scan(&valid, &head, &revoked)
 	if err != nil || !valid {
 		return ErrSourceUnknown
+	}
+	if head > 0 && !revoked {
+		if _, err := readVersion(ctx, tx, b.ID, head); err != nil {
+			return ErrSourceUnknown
+		}
 	}
 	return nil
 }
@@ -597,22 +610,34 @@ func (s *Store) SourceIndex(ctx context.Context, spec SourceSpec) (string, bool,
 	if !spec.Valid() {
 		return "", false, ErrSourceForbidden
 	}
-	var id string
-	var same bool
 	number, err := strconv.ParseInt(issueKey.FindStringSubmatch(spec.IssueURL)[2], 10, 64)
 	if err != nil {
 		return "", false, ErrSourceForbidden
 	}
-	err = s.pool.QueryRow(ctx, `SELECT id,issue_url=$1 AND item_id=$2 FROM source_bindings
- WHERE lower(issue_url)=lower($1) OR item_id=$2 OR (issue_repo_id=$3 AND issue_number=$4::bigint) LIMIT 1`,
-		spec.IssueURL, spec.Item, spec.IssueRepoID, number).Scan(&id, &same)
+	return sourceIndex(ctx, s.pool, spec, number)
+}
+
+// Consult both the indexes and the sealed identity. Neither a drifted
+// index nor an ambiguous match can establish a free slot or a valid ID.
+func sourceIndex(ctx context.Context, q querier, spec SourceSpec, number int64) (string, bool, error) {
+	var id string
+	var count int
+	err := q.QueryRow(ctx, `SELECT id,count(*) OVER() FROM source_bindings
+ WHERE lower(issue_url)=lower($1) OR item_id=$2 OR (issue_repo_id=$3 AND issue_number=$4::bigint)
+ OR lower(record->>'issue_url')=lower($1) OR record->>'work_item_id'=$2
+ OR (record->>'issue_repo_id'=$3::bigint::text AND split_part(record->>'issue_url','/',7)=$4::bigint::text)
+ LIMIT 1`, spec.IssueURL, spec.Item, spec.IssueRepoID, number).Scan(&id, &count)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, sourceOccupation(ctx, s.pool, spec)
+		return "", false, sourceOccupation(ctx, q, spec)
 	}
-	if err != nil {
+	if err != nil || count != 1 {
 		return "", false, ErrSourceUnknown
 	}
-	if !same {
+	b, err := sealedSource(ctx, q, id, true)
+	if err != nil {
+		return "", false, err
+	}
+	if b.IssueURL != spec.IssueURL || b.Item != spec.Item {
 		return "", true, ErrSourceExists
 	}
 	return id, true, nil

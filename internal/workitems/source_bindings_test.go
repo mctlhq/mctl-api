@@ -389,7 +389,7 @@ func TestSourceRunExpiresAtLock(t *testing.T) {
 }
 
 func TestSourceIncompleteRestore(t *testing.T) {
-	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation"} {
+	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation", "bad-content"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newSource(t)
 			ctx := t.Context()
@@ -404,6 +404,8 @@ func TestSourceIncompleteRestore(t *testing.T) {
 			case "lost-revocation":
 				f.write(t, 0)
 				_, err = f.s.pool.Exec(ctx, "INSERT INTO source_archives(binding_id,version) VALUES($1,1)", f.id)
+			case "bad-content":
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,$2,$3,$4)`, f.id, f.run.Execution, "sha256:"+strings.Repeat("0", 64), files)
 			case "lost-execution":
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,'missing',$2,$3)`, f.id, digest, files)
 			case "lost-disposition", "pending":
@@ -459,5 +461,29 @@ func TestSourceOrphanGrant(t *testing.T) {
 	}
 	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != ErrSourceUnknown {
 		t.Errorf("bind: %v", err)
+	}
+}
+
+func TestSourceIndexDrift(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	n := time.Now().UnixNano()
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", n)
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	b := SourceBinding{SourceSpec: spec, ID: fmt.Sprintf("sb_%016x", n), SHA: strings.Repeat("a", 40), Creator: "operator"}
+	raw, seal := b.sealed()
+	if _, err := f.s.pool.Exec(ctx, `INSERT INTO source_bindings(id,issue_url,issue_repo_id,issue_number,item_id,record,seal) VALUES($1,$2,99,$3,$4,$5,$6)`, b.ID, spec.IssueURL+"0", n, spec.Item, raw, seal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.pool.Exec(ctx, `INSERT INTO source_revocations(binding_id,revoked_by) VALUES($1,'operator')`, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceUnknown {
+		t.Errorf("lookup: %v", err)
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", b.SHA, 1, 2); err != ErrSourceUnknown {
+		t.Errorf("rebind: %v", err)
 	}
 }
