@@ -579,7 +579,7 @@ func (s *Store) Resume(ctx context.Context, in ResumeInput) (*WorkItem, *Executi
 			return err
 		}
 		now := s.now()
-		if item, exec, err = resumeTx(ctx, tx, cur, in, AttachPathResume, now); err != nil {
+		if item, exec, err = s.resumeTx(ctx, tx, cur, in, AttachPathResume, now); err != nil {
 			return err
 		}
 		if err := remember(ctx, tx, cur.ID, opResume, exec.ID, in.Mutation, now); err != nil {
@@ -597,7 +597,7 @@ func (s *Store) Resume(ctx context.Context, in ResumeInput) (*WorkItem, *Executi
 // resumeTx is Resume's decision and write, for a caller that holds the
 // item's lock and has already handled idempotency: Resume itself, and the
 // fulfilment of a resume execution request.
-func resumeTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ResumeInput, attachPath string, now time.Time) (*WorkItem, *Execution, error) {
+func (s *Store) resumeTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ResumeInput, attachPath string, now time.Time) (*WorkItem, *Execution, error) {
 	if cur.StateVersion != in.ExpectedStateVersion {
 		return nil, nil, &ConflictError{Err: ErrVersionConflict, Current: cur}
 	}
@@ -632,7 +632,7 @@ func resumeTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ResumeInput, att
 				in.Engine, in.EngineRef, execs[i].ID, cur.ID)
 		}
 	}
-	exec, err := insertExecution(ctx, tx, in.Mutation, cur.ID, in.Engine, in.EngineRef, PhasePending, from, len(execs)+1, attachPath, now)
+	exec, err := s.insertExecution(ctx, tx, in.Mutation, cur.ID, in.Engine, in.EngineRef, PhasePending, from, len(execs)+1, attachPath, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -670,9 +670,9 @@ func containsExecution(execs []Execution, id string) bool {
 	return false
 }
 
-func insertExecution(ctx context.Context, tx pgx.Tx, m Mutation, itemID, engine, ref, phase, from string, attempt int, attachPath string, now time.Time) (*Execution, error) {
+func (s *Store) insertExecution(ctx context.Context, tx pgx.Tx, m Mutation, itemID, engine, ref, phase, from string, attempt int, attachPath string, now time.Time) (*Execution, error) {
 	if engine == EngineTemporal {
-		if err := guardSourceAttachment(ctx, tx, itemID, ref); err != nil {
+		if err := s.guardSourceAttachment(ctx, tx, itemID, ref); err != nil {
 			return nil, err
 		}
 	}
@@ -872,7 +872,7 @@ func (s *Store) AttachExecution(ctx context.Context, in ExecutionInput) (*Execut
 			}
 			out = existing
 		case errors.Is(err, pgx.ErrNoRows):
-			if out, err = attachNewTx(ctx, tx, cur, in, AttachPathAttach, now); err != nil {
+			if out, err = s.attachNewTx(ctx, tx, cur, in, AttachPathAttach, now); err != nil {
 				return err
 			}
 			created = true
@@ -890,7 +890,7 @@ func (s *Store) AttachExecution(ctx context.Context, in ExecutionInput) (*Execut
 // attachNewTx attaches an engine run not yet correlated with cur, for a
 // caller that holds the item's lock: AttachExecution, and the fulfilment of
 // a start execution request.
-func attachNewTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ExecutionInput, attachPath string, now time.Time) (*Execution, error) {
+func (s *Store) attachNewTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ExecutionInput, attachPath string, now time.Time) (*Execution, error) {
 	if IsTerminal(cur.State) {
 		return nil, &ConflictError{Err: fmt.Errorf("%w: attach to %s", ErrInvalidTransition, cur.State), Current: cur}
 	}
@@ -905,7 +905,7 @@ func attachNewTx(ctx context.Context, tx pgx.Tx, cur *WorkItem, in ExecutionInpu
 			}
 		}
 	}
-	out, err := insertExecution(ctx, tx, in.Mutation, cur.ID, in.Engine, in.EngineRef, in.Phase, "", len(execs)+1, attachPath, now)
+	out, err := s.insertExecution(ctx, tx, in.Mutation, cur.ID, in.Engine, in.EngineRef, in.Phase, "", len(execs)+1, attachPath, now)
 	if err != nil {
 		return nil, err
 	}

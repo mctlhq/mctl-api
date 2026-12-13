@@ -118,11 +118,11 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
 
 // Only Temporal execution identities form workflow links. New attachments
 // share a lock with each other but cannot cross binding or route admission.
-func guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref string) error {
+func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref string) error {
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext('source-admission'))"); err != nil {
 		return ErrSourceUnknown
 	}
-	installed, err := sourceSchema(ctx, tx, false)
+	installed, err := sourceSchema(ctx, tx, s.requireSourceSchema)
 	if err != nil || !installed {
 		return err
 	}
@@ -268,6 +268,17 @@ func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha st
 			return err
 		} else if found {
 			return ErrSourceExists
+		}
+		// Provider resolution can outlive the first attempt. Lock and
+		// recheck it after the admission lock and before reserving the issue.
+		var live bool
+		err := tx.QueryRow(ctx, `SELECT phase IN `+openPhasesSQL+` FROM work_item_executions
+ WHERE work_item_id=$1 AND engine='temporal' ORDER BY attempt LIMIT 1 FOR SHARE`, spec.Item).Scan(&live)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return ErrSourceUnknown
+		}
+		if err == nil && !live {
+			return ErrSourceForbidden
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO source_bindings(id,issue_url,issue_repo_id,issue_number,item_id,record,seal) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, b.ID, spec.IssueURL, issueID, number, spec.Item, data, seal)
 		if err != nil {

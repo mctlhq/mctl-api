@@ -612,6 +612,10 @@ func TestSourceDispatchGuard(t *testing.T) {
 	if err := checkPublicApproval(ctx, tx, "", "", f.wf, false); err != nil {
 		t.Errorf("pre-migration: %v", err)
 	}
+	f.s.requireSourceSchema = true
+	if _, err := f.s.insertExecution(ctx, tx, as("service:mctl-agent"), f.spec.Item, EngineTemporal, "other#retry", PhaseRunning, "", 2, AttachPathAttach, time.Now()); err != ErrSourceUnknown {
+		t.Fatalf("missing required schema: %v", err)
+	}
 	if _, err := tx.Exec(ctx, "CREATE TEMP TABLE source_bindings(id text)"); err != nil {
 		t.Fatal(err)
 	}
@@ -688,5 +692,31 @@ func TestSourceSharedHistory(t *testing.T) {
 	}
 	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
 		t.Fatal("bound a workflow shared across items")
+	}
+}
+
+func TestSourceClosedBeforeBind(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != nil {
+		t.Fatal(err)
+	}
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: spec.Item, Engine: EngineTemporal, EngineRef: spec.workflow() + "#first", Phase: PhaseSucceeded}
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.EngineRef = spec.workflow() + "#retry"
+	in.Phase = PhaseRunning
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != ErrSourceForbidden {
+		t.Errorf("closed first attempt: %v", err)
+	}
+	if _, found, err := f.s.SourceIndex(ctx, spec); err != nil || found {
+		t.Errorf("reserved after refusal: %v", err)
 	}
 }
