@@ -960,3 +960,19 @@ func TestSourceProposalRouteEvidence(t *testing.T) {
 		t.Error("bound a second time")
 	}
 }
+
+func TestSourceLostAttemptWitness(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	if _, err := f.s.pool.Exec(ctx, `INSERT INTO agent_run_tokens(id,token_hash,agent,execution_id,work_item_id,created_at,expires_at)
+ VALUES($1,$2,'issue-investigator',$3,$4,now(),now()+interval '1 hour')`, f.id, []byte(f.id), "lost-"+f.id, f.spec.Item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.ResolveSource(ctx, f.run); err == nil {
+		t.Error("resolved despite missing execution")
+	}
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: f.spec.Item, Engine: EngineTemporal, EngineRef: f.wf + "#later", Phase: PhaseSucceeded}
+	if _, _, err := f.s.AttachExecution(ctx, in); err == nil {
+		t.Error("attached despite missing execution")
+	}
+}

@@ -128,6 +128,7 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  FROM source_proposals p JOIN source_bindings b ON b.id=p.binding_id
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM agent_run_tokens
  WHERE work_item_id<>'' AND execution_id<>''
+ UNION ALL SELECT 'e:'||execution_id,'w:'||lower(engine_run) FROM execution_provenance WHERE engine='temporal'
  UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
  WHERE work_item_id<>'' AND execution_id<>'' AND (action_kind='mctl-agents-approve' OR starts_with(target,'source:'))
@@ -148,6 +149,9 @@ func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref 
 	}
 	workflow, _, _ := strings.Cut(ref, "#")
 	if installed {
+		if err := checkSourceAttempts(ctx, tx, item); err != nil {
+			return err
+		}
 		var id string
 		err = tx.QueryRow(ctx, "SELECT id FROM source_bindings WHERE item_id=$1", item).Scan(&id)
 		if err == nil {
@@ -182,7 +186,7 @@ func reservePublicRoute(ctx context.Context, tx pgx.Tx, item, execution, workflo
  OR EXISTS (SELECT 1 FROM action_approval_requests WHERE action_kind='mctl-agents-approve'
  AND NOT starts_with(target,'source:') AND ('i:'||work_item_id IN (SELECT node FROM route) OR 'e:'||execution_id IN (SELECT node FROM route))) AS active
  ), reservations(wf,item) AS (
- SELECT substr(y,3),substr(x,3) FROM edges WHERE starts_with(y,'w:') AND x IN (SELECT node FROM route)
+ SELECT substr(y,3),substr(x,3) FROM edges WHERE starts_with(x,'i:') AND starts_with(y,'w:') AND x IN (SELECT node FROM route)
  UNION SELECT substr(node,3),'' FROM route WHERE starts_with(node,'w:')
  UNION SELECT lower($3::text),substr(node,3) FROM route WHERE starts_with(node,'i:')
  )
@@ -195,14 +199,38 @@ func reservePublicRoute(ctx context.Context, tx pgx.Tx, item, execution, workflo
 	return nil
 }
 
+// A contiguous set of remaining attempts can still have lost its tail.
+// Cross-check independent execution references before treating it as intact.
+func checkSourceAttempts(ctx context.Context, q querier, item string) error {
+	var valid bool
+	err := q.QueryRow(ctx, `WITH refs(id) AS (
+ SELECT execution_id FROM agent_run_tokens WHERE work_item_id=$1
+ UNION ALL SELECT result_id FROM work_item_requests WHERE work_item_id=$1 AND operation IN ('execution','resume')
+ UNION ALL SELECT detail->>'execution_id' FROM work_item_events WHERE work_item_id=$1 AND kind IN ('execution_attached','resumed')
+ UNION ALL SELECT execution_id FROM work_item_execution_requests WHERE work_item_id=$1
+ UNION ALL SELECT resumed_from_execution_id FROM work_item_execution_requests WHERE work_item_id=$1
+ UNION ALL SELECT resumed_from_execution_id FROM work_item_executions WHERE work_item_id=$1
+ )
+ SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
+ AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.id<>'' AND NOT EXISTS
+ (SELECT 1 FROM work_item_executions e WHERE e.id=r.id AND e.work_item_id=$1))
+ AND NOT EXISTS (SELECT 1 FROM agent_run_tokens t JOIN work_item_executions e ON e.id=t.execution_id
+ WHERE e.work_item_id=$1 AND t.work_item_id<>$1)
+ AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN execution_provenance p ON p.execution_id=e.id
+ WHERE e.work_item_id=$1 AND (p.engine<>e.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)))
+ FROM work_item_executions WHERE work_item_id=$1`, item).Scan(&valid)
+	if err != nil || !valid {
+		return ErrSourceUnknown
+	}
+	return nil
+}
+
 func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
 	if _, err := sourceSchema(ctx, q, true); err != nil {
 		return err
 	}
-	var contiguous bool
-	if err := q.QueryRow(ctx, `SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
- FROM work_item_executions WHERE work_item_id=$1`, spec.Item).Scan(&contiguous); err != nil || !contiguous {
-		return ErrSourceUnknown
+	if err := checkSourceAttempts(ctx, q, spec.Item); err != nil {
+		return err
 	}
 	var occupied, drift bool
 	err := q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS(SELECT 1 FROM source_public_routes
