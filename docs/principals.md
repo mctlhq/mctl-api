@@ -26,6 +26,7 @@ everything in this document stay exactly as they are.
 | Dex JWT | `dex` | token `iss` | token `sub` | human |
 | `MCTL_AGENT_SERVICE_TOKEN` | `service` | — | `mctl-agent` | service |
 | surface token | `service` | — | `surface:<name>` | service |
+| `MCTL_DIALOGS_STATUS_TOKEN` | `service` | — | `service:dialogs-status` | service |
 | agent run token (mctl-api#376) | `agent` | — | `agent:<name>` | agent |
 | dev mode (`AUTH_REQUIRED=false`) | `dev` | — | `dev-user` | human |
 | surface link (mirror) | `<surface>` | — | the surface-native id | — (the linked human's) |
@@ -37,6 +38,36 @@ JWT, a relayed human): it maps through the live GitHub identity that
 currently holds that login, or asks GitHub (`GET /users/{login}`) for the id.
 A login belongs to one GitHub identity at a time: when GitHub reports it for
 a different id, the older row stops answering for it.
+
+### Dialogs-status principal
+
+`service:dialogs-status` is the read-only credential of a voice-assistant
+integration that answers "is my service healthy, is my release out" for a
+fixed set of tenants. It is a static token like the support-incident
+producer, not an OAuth session, and it is bound to tenants:
+
+- `MCTL_DIALOGS_STATUS_TOKEN`: at least 32 characters, compared in constant
+  time, and refused (the principal stays disabled, with an error log naming
+  the clashing variable, never the value) when it equals any other static
+  principal's token. Unset: the principal does not exist.
+- `MCTL_DIALOGS_STATUS_TEAMS`: comma-separated tenant names, required with
+  the token. Missing, empty, malformed, duplicated or `admins` refuses
+  startup.
+
+What it may do, enforced server-side in three places:
+
+1. The API's dialogs-status gate (`internal/api/dialogs_status_gate.go`)
+   admits only `POST`/`GET`/`DELETE /mcp` and
+   `GET /api/v1/status/{team}/{service}` for a bound team. Every other route
+   answers 403 `dialogs_status_route_not_allowed` and writes a
+   `dialogs_status.denied` audit row.
+2. On `/mcp`, `tools/list` shows it only `mctl_get_service_status`, and any
+   other tool answers "not found" on `tools/call`. A middleware refuses that
+   tool for a `team` outside its tenants with `dialogs_status_denied`.
+3. The status handler's own tenant check: `HasTenantAccess` admits exactly
+   the bound tenants. The principal is not an admin, holds no named
+   permission and has no groups, so principal mode
+   (`TENANT_AUTHZ_MODE=principal`) changes nothing for it.
 
 ## Resolution (every authenticated request)
 

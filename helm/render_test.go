@@ -827,6 +827,39 @@ func TestDeploymentSupportIncidentProducerToken(t *testing.T) {
 	}
 }
 
+func TestDeploymentDialogsStatusToken(t *testing.T) {
+	d, _ := renderDeployment(t)
+	for _, name := range []string{"MCTL_DIALOGS_STATUS_TOKEN", "MCTL_DIALOGS_STATUS_TEAMS"} {
+		if _, ok := findEnv(mainContainer(t, d), name); ok {
+			t.Errorf("default render should not set %s", name)
+		}
+	}
+
+	d, _ = renderDeployment(t, "--set", "dialogsStatusTokenSecret=mctl-api-dialogs-status", "--set-string", "dialogsStatusTeams=labs")
+	env, ok := findEnv(mainContainer(t, d), "MCTL_DIALOGS_STATUS_TOKEN")
+	if !ok || env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil {
+		t.Fatalf("expected MCTL_DIALOGS_STATUS_TOKEN from a secretKeyRef, got %+v", env)
+	}
+	ref := env.ValueFrom.SecretKeyRef
+	if ref.Name != "mctl-api-dialogs-status" || ref.Key != "MCTL_DIALOGS_STATUS_TOKEN" || !ref.Optional {
+		t.Errorf("unexpected secretKeyRef: %+v", ref)
+	}
+	if teams, ok := findEnv(mainContainer(t, d), "MCTL_DIALOGS_STATUS_TEAMS"); !ok || teams.Value != "labs" {
+		t.Errorf("MCTL_DIALOGS_STATUS_TEAMS = %+v", teams)
+	}
+
+	helmPath := requireHelm(t)
+	// #nosec G204 -- helmPath is resolved via exec.LookPath("helm"), and the
+	// arguments are fixed literals.
+	cmd := exec.Command(helmPath, "template", "mctl-api", ".", "--set", "dialogsStatusTokenSecret=mctl-api-dialogs-status")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := cmd.Run(); err == nil || !strings.Contains(out.String(), "dialogsStatusTeams") {
+		t.Fatalf("a token Secret without dialogsStatusTeams rendered: %v %s", err, out.String())
+	}
+}
+
 type ingressPath struct {
 	Path string `yaml:"path"`
 }

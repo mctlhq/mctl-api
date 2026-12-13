@@ -227,6 +227,16 @@ usageWriterTokenSecret: ""
 # leaves the principal disabled rather than failing the pod.
 supportIncidentProducerTokenSecret: ""
 
+# Optional: Secret holding MCTL_DIALOGS_STATUS_TOKEN, the bearer token of the
+# read-only dialogs-status principal (service:dialogs-status) a voice
+# assistant integration uses. It may call only the MCP tool
+# mctl_get_service_status, and only for the tenants in dialogsStatusTeams
+# (comma-separated, rendered as MCTL_DIALOGS_STATUS_TEAMS; required with the
+# Secret). The reference is optional, so an absent Secret leaves the
+# principal disabled rather than failing the pod.
+dialogsStatusTokenSecret: ""
+dialogsStatusTeams: ""
+
 # Optional: Secret holding MCTL_EVIDENCE_WRITER_TOKEN, the bearer token of
 # the evidence-writer principal (service:mctl-agents-evidence,
 # mctl-api#409). It may only append execution-evidence records. The

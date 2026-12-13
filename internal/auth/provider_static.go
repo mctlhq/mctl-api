@@ -163,6 +163,33 @@ func (p *supportIncidentProducerProvider) Verify(_ context.Context, raw string) 
 	return &Verified{Identity: Identity{Provider: ProviderService, Subject: SupportIncidentProducerUserID, Display: SupportIncidentProducerUserID, Kind: KindService}}, nil
 }
 
+// dialogsStatusProvider is the static-secret provider for
+// MCTL_DIALOGS_STATUS_TOKEN. It closes over the token and the tenants
+// validated once at startup (dialogsStatusConfig) and hands the tenants on in
+// Claims, so userFromVerified binds the principal to exactly them.
+type dialogsStatusProvider struct {
+	token func() string
+	teams func() []string
+}
+
+func newDialogsStatusProvider(token func() string, teams func() []string) *dialogsStatusProvider {
+	return &dialogsStatusProvider{token: token, teams: teams}
+}
+
+func (*dialogsStatusProvider) Name() string           { return ProviderService }
+func (*dialogsStatusProvider) Claims(tokenShape) bool { return true }
+
+func (p *dialogsStatusProvider) Verify(_ context.Context, raw string) (*Verified, error) {
+	teams := p.teams()
+	if len(teams) == 0 || !secretMatches(p.token(), raw) {
+		return nil, ErrNoProvider
+	}
+	return &Verified{
+		Identity: Identity{Provider: ProviderService, Subject: DialogsStatusUserID, Display: DialogsStatusUserID, Kind: KindService},
+		Claims:   Claims{DialogsStatusTeams: append([]string(nil), teams...)},
+	}, nil
+}
+
 // securityProviderProvider is the static-secret provider for the
 // per-provider security tokens (MCTL_SECURITY_PROVIDER_TOKENS, mctl-api#774).
 // Like surfaceProvider it closes over a map validated once at startup.

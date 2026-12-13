@@ -1,0 +1,215 @@
+package api_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"testing"
+
+	mctlapi "github.com/mctlhq/mctl-api/internal/api"
+	"github.com/mctlhq/mctl-api/internal/argocd"
+	"github.com/mctlhq/mctl-api/internal/audit"
+	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/gitops"
+	mctlmcp "github.com/mctlhq/mctl-api/internal/mcp"
+	"github.com/mctlhq/mctl-api/internal/operations"
+)
+
+const dialogsE2EToken = "dialogs-status-e2e-token-0123456789abcdef"
+
+// dialogsStatusBackend serves the real router, behind the real auth
+// middleware, with the real in-process MCP server calling back into it over
+// loopback, as production does. Only the dialogs-status token is configured
+// besides the admin service token.
+func dialogsStatusBackend(t *testing.T) (*httptest.Server, *audit.Logger) {
+	t.Helper()
+	t.Setenv("AUTH_REQUIRED", "true")
+	t.Setenv("MCTL_AGENT_SERVICE_TOKEN", "svc-token-dialogs-e2e")
+	t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsE2EToken)
+	t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", "labs")
+	log := audit.NewLogger()
+	backend := httptest.NewUnstartedServer(nil)
+	srv := mctlmcp.NewServer("http://"+backend.Listener.Addr().String(), "")
+	app := func(team string) *argocd.AppStatus {
+		return &argocd.AppStatus{Name: team + "-web", Project: "apps", DestNamespace: team, Health: "Healthy", SyncStatus: "Synced", Revision: team + "-rev"}
+	}
+	backend.Config.Handler = mctlapi.NewRouter(mctlapi.Options{
+		AuthMiddleware: auth.Middleware(nil, nil, nil, nil),
+		MCPServer:      srv,
+		Registry:       operations.NewRegistry(),
+		GitReader: &fakeGitReader{
+			tenants: []gitops.Tenant{{Name: "labs"}, {Name: "other"}},
+			services: []gitops.Service{
+				{Team: "labs", Name: "web", ComponentType: "base-service"},
+				{Team: "other", Name: "web", ComponentType: "base-service"},
+			},
+		},
+		ArgoCD:   &fakeArgoCD{apps: map[string]*argocd.AppStatus{"labs-web": app("labs"), "other-web": app("other")}},
+		AuditLog: log,
+		Executor: &fakeExecutor{},
+	})
+	backend.Start()
+	t.Cleanup(backend.Close)
+	return backend, log
+}
+
+func dialogsMCP(t *testing.T, base string, msg map[string]any) (int, string) {
+	t.Helper()
+	b, _ := json.Marshal(msg)
+	req, _ := http.NewRequest(http.MethodPost, base+"/mcp", bytes.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+dialogsE2EToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+
+func dialogsCall(t *testing.T, base, tool string, args map[string]any) string {
+	t.Helper()
+	status, body := dialogsMCP(t, base, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": tool, "arguments": args},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("tools/call %s: HTTP %d %s", tool, status, body)
+	}
+	return body
+}
+
+var toolNameRe = regexp.MustCompile(`"name":"(mctl_[a-z_]+)"`)
+
+// The voice integration's whole path: initialize, tools/list, and
+// mctl_get_service_status for its own tenant, through the real auth
+// middleware, the API gate, the MCP filter and middleware, and the loopback
+// REST read. Everything else is refused, server-side.
+func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
+	backend, _ := dialogsStatusBackend(t)
+
+	status, body := dialogsMCP(t, backend.URL, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{},
+			"clientInfo": map[string]any{"name": "dialogs", "version": "0"}},
+	})
+	if status != http.StatusOK || !strings.Contains(body, `"serverInfo"`) {
+		t.Fatalf("initialize: %d %s", status, body)
+	}
+	if status, body := dialogsMCP(t, backend.URL, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); status >= 300 {
+		t.Fatalf("notifications/initialized: %d %s", status, body)
+	}
+
+	_, body = dialogsMCP(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	var names []string
+	for _, m := range toolNameRe.FindAllStringSubmatch(body, -1) {
+		names = append(names, m[1])
+	}
+	if len(names) != 1 || names[0] != auth.DialogsStatusTool {
+		t.Fatalf("tools/list = %v, want only %s", names, auth.DialogsStatusTool)
+	}
+
+	t.Run("allowed: own tenant", func(t *testing.T) {
+		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "web"})
+		if strings.Contains(body, `"isError":true`) || !strings.Contains(body, "labs-rev") || !strings.Contains(body, "Healthy") {
+			t.Fatalf("allowed call: %s", body)
+		}
+	})
+	t.Run("refused: another tenant", func(t *testing.T) {
+		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "other", "service": "web"})
+		if !strings.Contains(body, `"isError":true`) || !strings.Contains(body, mctlmcp.DialogsStatusCodeDenied) || strings.Contains(body, "other-rev") {
+			t.Fatalf("other tenant: %s", body)
+		}
+	})
+	t.Run("refused: another tenant through a qualified service name", func(t *testing.T) {
+		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
+		if strings.Contains(body, "other-rev") {
+			t.Fatalf("path tricks read another tenant: %s", body)
+		}
+	})
+	for _, c := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"mctl_list_services", map[string]any{"team": "labs"}},
+		{"mctl_get_service_logs", map[string]any{"team": "labs", "service": "web"}},
+		{"mctl_whoami", map[string]any{}},
+		{"mctl_deploy_service", map[string]any{"team_name": "labs", "component_name": "web", "action": "deploy"}},
+		{"mctl_scale_service", map[string]any{"team": "labs", "service": "web", "replicas": 0}},
+	} {
+		t.Run("refused: "+c.tool, func(t *testing.T) {
+			body := dialogsCall(t, backend.URL, c.tool, c.args)
+			// Hidden by the filter, so mcp-go answers "not found" as a
+			// JSON-RPC error: the handler never runs.
+			if !strings.Contains(body, `"error"`) || !strings.Contains(body, "not found") {
+				t.Fatalf("%s was not refused: %s", c.tool, body)
+			}
+		})
+	}
+}
+
+// The same token straight at REST: the status read of its own tenant, and
+// nothing else. Refusals are audited.
+func TestDialogsStatus_RESTIsConfined(t *testing.T) {
+	backend, log := dialogsStatusBackend(t)
+	do := func(method, path string) (int, string) {
+		req, _ := http.NewRequest(method, backend.URL+path, strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+dialogsE2EToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	if code, body := do(http.MethodGet, "/api/v1/status/labs/web"); code != http.StatusOK || !strings.Contains(body, "labs-rev") {
+		t.Fatalf("own tenant status: %d %s", code, body)
+	}
+	refused := []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/status/other/web"},
+		{http.MethodGet, "/api/v1/status/admins/web"},
+		{http.MethodGet, "/api/v1/status/labs/web/extra"},
+		{http.MethodGet, "/api/v1/status/lab%73/web"},
+		{http.MethodGet, "/api/v1/status/labs"},
+		{http.MethodPost, "/api/v1/status/labs/web"},
+		{http.MethodGet, "/api/v1/whoami"},
+		{http.MethodGet, "/api/v1/services"},
+		{http.MethodGet, "/api/v1/services?team=labs"},
+		{http.MethodGet, "/api/v1/tenants"},
+		{http.MethodGet, "/api/v1/logs/labs/web"},
+		{http.MethodGet, "/api/v1/incidents"},
+		{http.MethodPost, "/api/v1/incidents"},
+		{http.MethodPost, "/api/v1/operations/deploy/execute"},
+		{http.MethodPost, "/api/v1/usage/records"},
+	}
+	for _, c := range refused {
+		code, body := do(c.method, c.path)
+		if code != http.StatusForbidden || !strings.Contains(body, "dialogs_status_route_not_allowed") {
+			t.Errorf("%s %s: %d %s, want 403 dialogs_status_route_not_allowed", c.method, c.path, code, body)
+		}
+	}
+	// A method /mcp is not routed for never reaches a gate at all.
+	if code, body := do(http.MethodPut, "/mcp"); code < 400 {
+		t.Errorf("PUT /mcp: %d %s", code, body)
+	}
+	denied := 0
+	for _, e := range log.List(1000) {
+		if e.Operation == "dialogs_status.denied" && e.Status == "denied" && e.UserID == auth.DialogsStatusUserID {
+			denied++
+			if strings.Contains(e.Parameters["route"], dialogsE2EToken) || strings.Contains(e.Message, dialogsE2EToken) {
+				t.Fatalf("audit row carries the token: %+v", e)
+			}
+		}
+	}
+	if denied != len(refused) {
+		t.Errorf("denied audit rows = %d, want %d", denied, len(refused))
+	}
+}
