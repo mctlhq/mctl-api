@@ -130,6 +130,14 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  WHERE work_item_id<>'' AND execution_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||(detail->>'execution_id') FROM work_item_events
  WHERE kind IN ('execution_attached','resumed','execution_request_fulfilled','execution_orphan_closed') AND detail->>'execution_id'<>''
+ UNION ALL SELECT 'i:'||ev.work_item_id,'w:'||lower(split_part(ev.detail->>'engine_ref','#',1))
+ FROM work_item_events ev LEFT JOIN work_item_executions ex ON ex.id=ev.detail->>'execution_id'
+ WHERE ev.kind IN ('execution_attached','execution_orphan_closed') AND ev.detail->>'engine_ref'<>''
+ AND (ex.id IS NULL OR ex.engine='temporal' OR ev.detail->>'engine'='temporal')
+ UNION ALL SELECT 'i:'||work_item_id,'e:'||result_id FROM work_item_requests
+ WHERE operation IN ('execution','resume') AND result_id<>''
+ UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM work_item_execution_requests WHERE execution_id<>''
+ UNION ALL SELECT 'i:'||work_item_id,'e:'||resumed_from_execution_id FROM work_item_execution_requests WHERE resumed_from_execution_id<>''
  UNION ALL SELECT 'e:'||execution_id,'w:'||lower(engine_run) FROM execution_provenance WHERE engine='temporal'
  UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
@@ -221,7 +229,10 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
  OR (ev.kind='execution_attached' AND (ev.detail->>'engine' IS DISTINCT FROM e.engine
  OR ev.detail->>'engine_ref' IS DISTINCT FROM e.engine_ref))
  OR (ev.kind='resumed' AND coalesce(ev.detail->>'resumed_from_execution_id','')<>e.resumed_from_execution_id)))
- AND NOT EXISTS (SELECT 1 FROM work_item_execution_requests WHERE work_item_id=$1 AND state='fulfilled' AND execution_id='')
+ AND NOT EXISTS (SELECT 1 FROM work_item_execution_requests WHERE work_item_id=$1 AND (state='fulfilled')<>(execution_id<>''))
+ AND NOT EXISTS (SELECT 1 FROM work_item_requests WHERE work_item_id=$1 AND operation IN ('execution','resume') AND result_id='')
+ AND NOT EXISTS (SELECT 1 FROM work_item_events ev JOIN work_item_executions e ON e.id=ev.detail->>'execution_id'
+ WHERE ev.work_item_id=$1 AND ev.kind='execution_orphan_closed' AND ev.detail->>'engine_ref' IS DISTINCT FROM e.engine_ref)
  AND NOT EXISTS (SELECT 1 FROM agent_run_tokens WHERE work_item_id=$1 AND execution_id='')
  AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.id<>'' AND NOT EXISTS
  (SELECT 1 FROM work_item_executions e WHERE e.id=r.id AND e.work_item_id=$1))

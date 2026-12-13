@@ -1057,3 +1057,24 @@ func TestSourceRestoredEventAndGrant(t *testing.T) {
 		t.Error("ignored orphan grant")
 	}
 }
+
+func TestSourceRestoreWitnesses(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	item := open(t, f.s, CreateInput{}).ID
+	wf := f.wf + "-earlier"
+	if _, err := f.s.pool.Exec(ctx, `INSERT INTO work_item_events(work_item_id,seq,kind,actor_principal,detail,created_at)
+ VALUES($1,2,'execution_attached','fixture',jsonb_build_object('execution_id','lost','engine','temporal','engine_ref',$2::text),now())`, item, wf+"#one"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { t.Error("legacy signal from damaged history"); return nil }); err == nil {
+		t.Error("missing workflow execution")
+	}
+	if _, err := f.s.pool.Exec(ctx, `INSERT INTO work_item_requests(work_item_id,idempotency_key,operation,request_hash,actor,result_id,created_at)
+ VALUES($1,'resume','resume','hash','fixture','',now())`, f.spec.Item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.ResolveSource(ctx, f.run); err == nil {
+		t.Error("empty resume result")
+	}
+}
