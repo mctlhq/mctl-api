@@ -1,6 +1,7 @@
 package workitems
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -837,5 +838,55 @@ func TestSourceGrantPolicyAtCommit(t *testing.T) {
 	in.AllowSource = func(spec SourceSpec) bool { calls++; return calls == 1 && spec == f.spec }
 	if got, _, err := f.s.CreateActionApproval(t.Context(), in); err != ErrSourceForbidden || got != nil {
 		t.Fatalf("revoked replay: %v", err)
+	}
+}
+
+func TestSourceExpiresDuringPolicyCheck(t *testing.T) {
+	f := newSource(t)
+	p := f.write(t, 0)
+	now := f.s.now()
+	f.s.now = func() time.Time { return now }
+	late := func() context.Context {
+		calls := 0
+		now = time.Now()
+		return WithSourceRecheck(t.Context(), func() bool {
+			calls++
+			if calls == 2 {
+				now = now.Add(7 * 24 * time.Hour)
+			}
+			return true
+		})
+	}
+	if _, err := f.s.ReadProposal(late(), f.run, f.id, 2); err != ErrSourceForbidden {
+		t.Errorf("absence: %v", err)
+	}
+	if _, err := f.s.ReadProposal(late(), f.run, f.id, 1); err != ErrSourceForbidden {
+		t.Errorf("content: %v", err)
+	}
+	if _, err := f.s.ResolveSource(late(), f.run); err != ErrSourceForbidden {
+		t.Errorf("binding: %v", err)
+	}
+	if _, err := f.s.WriteProposal(late(), f.run, f.id, 1, p.Files, p.Digest); err != ErrSourceForbidden {
+		t.Errorf("write: %v", err)
+	}
+}
+
+func TestSourceRevokedExecutionRecord(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	if err := f.s.RevokeSource(ctx, f.id, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: f.spec.Item, Engine: EngineTemporal, EngineRef: f.wf + "#request", Phase: PhaseSucceeded}
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.EngineRef = f.wf + "#next"
+	in.Phase = PhaseRunning
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.CheckPublicApproval(ctx, f.spec.Item, "", f.wf, true); err != ErrSourceForbidden {
+		t.Fatalf("public approval: %v", err)
 	}
 }

@@ -147,7 +147,7 @@ func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref 
 		var id string
 		err = tx.QueryRow(ctx, "SELECT id FROM source_bindings WHERE item_id=$1", item).Scan(&id)
 		if err == nil {
-			b, err := lockedSource(ctx, tx, id)
+			b, err := lockSourceRecord(ctx, tx, id, true)
 			if err != nil {
 				return err
 			}
@@ -351,6 +351,10 @@ func sourceError(err error) error {
 // All changes for a binding serialize on the same advisory lock, including
 // the grant decision, revocation and retention. A missing row is unknown.
 func lockedSource(ctx context.Context, tx pgx.Tx, id string) (SourceBinding, error) {
+	return lockSourceRecord(ctx, tx, id, false)
+}
+
+func lockSourceRecord(ctx context.Context, tx pgx.Tx, id string, includeRevoked bool) (SourceBinding, error) {
 	var b SourceBinding
 	if !bindingKey.MatchString(id) {
 		return b, ErrSourceUnknown
@@ -358,7 +362,7 @@ func lockedSource(ctx context.Context, tx pgx.Tx, id string) (SourceBinding, err
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "source:"+id); err != nil {
 		return b, ErrSourceUnknown
 	}
-	return sealedSource(ctx, tx, id, false)
+	return sealedSource(ctx, tx, id, includeRevoked)
 }
 
 // Retention and operator lookup include tombstones. Run access holds the source lock.
@@ -693,6 +697,19 @@ func readVersion(ctx context.Context, tx pgx.Tx, id string, v int64) (ProposalVe
 	return p, nil
 }
 
+func (s *Store) runDeadline(ctx context.Context, r ProposalRun) func(pgx.Tx) error {
+	return func(tx pgx.Tx) error { return s.checkSourceDeadline(ctx, tx, r.Token) }
+}
+
+func (s *Store) reviewDeadline(expires *time.Time) func(pgx.Tx) error {
+	return func(pgx.Tx) error {
+		if !expires.IsZero() && !s.now().Before(*expires) {
+			return ErrApprovalExpired
+		}
+		return nil
+	}
+}
+
 func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, base int64, files map[string][]byte, digest string) (ProposalVersion, error) {
 	var out ProposalVersion
 	if base < 0 || !validFiles(files, digest) {
@@ -702,7 +719,7 @@ func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, bas
 	if err != nil {
 		return out, ErrSourceInvalid
 	}
-	err = s.withTx(ctx, "publish:"+id, func(tx pgx.Tx) error {
+	err = s.withFinalCheck(ctx, "publish:"+id, s.runDeadline(ctx, r), func(tx pgx.Tx) error {
 		if _, err := s.runSource(ctx, tx, r, id, true, false); err != nil {
 			return err
 		}
@@ -746,7 +763,7 @@ func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v in
 	if v < 0 {
 		return out, ErrSourceInvalid
 	}
-	err := s.withTx(ctx, "read:"+id, func(tx pgx.Tx) error {
+	err := s.withFinalCheck(ctx, "read:"+id, s.runDeadline(ctx, r), func(tx pgx.Tx) error {
 		if _, err := s.runSource(ctx, tx, r, id, false, false); err != nil {
 			return err
 		}
@@ -867,11 +884,13 @@ func (s *Store) reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalR
 
 func (s *Store) ProposalForDecision(ctx context.Context, grant, workflow, target, reviewer string, spec SourceSpec) (ProposalVersion, error) {
 	var out ProposalVersion
-	err := s.withTx(ctx, "action-approval:"+grant, func(tx pgx.Tx) error {
+	var expires time.Time
+	err := s.withFinalCheck(ctx, "action-approval:"+grant, s.reviewDeadline(&expires), func(tx pgx.Tx) error {
 		a, err := s.getActionApproval(ctx, tx, grant, " FOR SHARE")
 		if err != nil {
 			return err
 		}
+		expires = a.ExpiresAt
 		out, err = s.reviewVersion(ctx, tx, a, sourceDecision{workflow, target, reviewer, spec})
 		return err
 	})
@@ -909,7 +928,7 @@ func (s *Store) recordDisposition(ctx context.Context, tx pgx.Tx, a *ActionAppro
 // ResolveSource never infers "unbound" from a missing or inaccessible record.
 func (s *Store) ResolveSource(ctx context.Context, r ProposalRun) (SourceBinding, error) {
 	var out SourceBinding
-	err := s.withTx(ctx, "resolve:"+r.Item, func(tx pgx.Tx) error {
+	err := s.withFinalCheck(ctx, "resolve:"+r.Item, s.runDeadline(ctx, r), func(tx pgx.Tx) error {
 		var err error
 		out, err = s.runSource(ctx, tx, r, "", false, true)
 		return err

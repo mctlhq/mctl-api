@@ -892,7 +892,8 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 		return nil, invalid("decision must be %q or %q", DecisionApprove, DecisionDeny)
 	}
 	var out *ActionApprovalRequest
-	err := s.withTx(ctx, "action-approval:"+in.ID, func(tx pgx.Tx) error {
+	var expires time.Time
+	err := s.withFinalCheck(ctx, "action-approval:"+in.ID, s.reviewDeadline(&expires), func(tx pgx.Tx) error {
 		cur, err := s.getActionApproval(ctx, tx, in.ID, " FOR UPDATE")
 		if err != nil {
 			return err
@@ -920,6 +921,7 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 			}
 		}
 		if in.source != nil || (cur.ActionKind == "mctl-agents-approve" && IsSourceTarget(cur.Target)) {
+			expires = cur.ExpiresAt
 			if err := s.recordDisposition(ctx, tx, cur, in); err != nil {
 				return err
 			}

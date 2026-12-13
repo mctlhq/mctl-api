@@ -268,6 +268,10 @@ func NewStore(ctx context.Context, connStr string, opts ...StoreOption) (*Store,
 func (s *Store) Close() { s.releaseOnce.Do(func() { pgshared.Release(s.pool) }) }
 
 func (s *Store) withTx(ctx context.Context, lockKey string, fn func(pgx.Tx) error) error {
+	return s.withFinalCheck(ctx, lockKey, nil, fn)
+}
+
+func (s *Store) withFinalCheck(ctx context.Context, lockKey string, final, fn func(pgx.Tx) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("workitems: begin: %w", err)
@@ -279,6 +283,13 @@ func (s *Store) withTx(ctx context.Context, lockKey string, fn func(pgx.Tx) erro
 	result := fn(tx)
 	if err := checkSourcePolicy(ctx); err != nil {
 		return err
+	}
+	// Policy reload may block. Time-sensitive results must remain valid
+	// after it completes, even when the result confirms version absence.
+	if final != nil && (result == nil || result == ErrVersionAbsent || result == ErrSourceConflict) {
+		if err := final(tx); err != nil {
+			return err
+		}
 	}
 	if result != nil {
 		return result
