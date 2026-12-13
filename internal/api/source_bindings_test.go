@@ -189,6 +189,13 @@ func TestSourceDecisionPage(t *testing.T) {
 			grant["target"] = workitems.SourceTarget(id, 1)
 			grant["artifact_hash"] = digest
 			grant["work_item_id"] = item
+			if tc == "approve" {
+				d.h.opts.SourcePolicyFile = path + ".missing"
+				if got := d.workItemsEnv.do(svc, "POST", "/api/v1/action-approvals", grant); got.code != 403 {
+					t.Errorf("missing policy: %d", got.code)
+				}
+				d.h.opts.SourcePolicyFile = path
+			}
 			res := d.workItemsEnv.do(svc, "POST", "/api/v1/action-approvals", grant)
 			if res.code != 201 {
 				t.Fatalf("grant: %d %s", res.code, res.raw)

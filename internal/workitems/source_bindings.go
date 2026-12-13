@@ -249,6 +249,11 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  SELECT n=head AND runs<=1
  AND (SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
  FROM work_item_executions WHERE work_item_id=$2)
+ AND NOT EXISTS (
+ SELECT 1 FROM source_proposals p WHERE p.binding_id=$1
+ AND NOT EXISTS (SELECT 1 FROM source_archives a WHERE a.binding_id=$1 AND a.version=p.version)
+ AND EXISTS (SELECT 1 FROM source_archives a JOIN source_proposals old USING(binding_id,version)
+ WHERE a.binding_id=$1 AND a.version>p.version AND old.created_at>=p.created_at))
  AND NOT EXISTS (SELECT 1 FROM source_archives a WHERE a.binding_id=$1
  AND (a.version>head OR (a.version=head AND NOT EXISTS (
  SELECT 1 FROM source_revocations WHERE binding_id=$1))))
@@ -523,17 +528,20 @@ func IsSourceTarget(target string) bool      { return strings.HasPrefix(target, 
 
 // Lock the binding before the execution grant lock, in the same order
 // as reviewVersion. A malformed pending grant must never poison history.
-func validateSourceGrant(ctx context.Context, tx pgx.Tx, in ActionApprovalInput) error {
+func validateSourceGrant(ctx context.Context, tx pgx.Tx, in ActionApprovalInput, replay bool) error {
 	parts := strings.Split(in.Target, ":")
 	if len(parts) != 3 {
 		return ErrSourceForbidden
 	}
 	b, err := lockedSource(ctx, tx, parts[1])
-	if err != nil || b.Item != in.WorkItemID {
+	if err != nil || b.Item != in.WorkItemID || in.AllowSource == nil || !in.AllowSource(b.SourceSpec) {
 		return ErrSourceForbidden
 	}
 	if err := checkSourceHistory(ctx, tx, b); err != nil {
 		return err
+	}
+	if replay {
+		return nil
 	}
 	p, err := readVersion(ctx, tx, b.ID, 0)
 	if err != nil || p.Status != "proposed" || p.Execution != in.ExecutionID ||

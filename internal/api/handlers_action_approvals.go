@@ -518,6 +518,16 @@ func (h *Handlers) CreateActionApproval(w http.ResponseWriter, r *http.Request) 
 		in.SubjectPrincipalID = subject.PrincipalID
 		in.SubjectKind = subject.Kind
 	}
+	if workitems.IsSourceTarget(in.Target) {
+		in.AllowSource = func(spec workitems.SourceSpec) bool {
+			policy, err := loadSourcePolicy(h.opts.SourcePolicyFile)
+			if err != nil {
+				return false
+			}
+			entry, ok := policy.entry(spec.Item)
+			return ok && entry.Spec == spec
+		}
+	}
 	a, created, err := h.opts.WorkItems.CreateActionApproval(r.Context(), in)
 	if err != nil {
 		// Every run of one agent shares its principal, so an agent's key can

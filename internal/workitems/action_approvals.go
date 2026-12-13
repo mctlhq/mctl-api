@@ -363,6 +363,8 @@ func IntentHash(in ActionIntent) string {
 // ActionApprovalInput creates a request.
 type ActionApprovalInput struct {
 	ActionIntent
+	// Operator policy is supplied only by the server. Check it under the binding lock.
+	AllowSource func(SourceSpec) bool `json:"-"`
 	// RequestedBy is the authenticated principal; never from a body.
 	RequestedBy string
 	// RequestedByPrincipalID and ViaPrincipalID are recorded only
@@ -598,6 +600,11 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 				return fmt.Errorf("%w: key %q names %s with intent %s, not %s",
 					ErrApprovalIdempotencyConflict, in.IdempotencyKey, existing.ID, existing.IntentHash, hash)
 			}
+			if IsSourceTarget(in.Target) {
+				if err := validateSourceGrant(ctx, tx, in, true); err != nil {
+					return err
+				}
+			}
 			out = existing
 			return nil
 		case !errors.Is(err, pgx.ErrNoRows):
@@ -624,7 +631,7 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 		// A newer grant cannot slip between a private head check and its disposition.
 		if in.ActionKind == "mctl-agents-approve" {
 			if IsSourceTarget(in.Target) {
-				if err := validateSourceGrant(ctx, tx, in); err != nil {
+				if err := validateSourceGrant(ctx, tx, in, false); err != nil {
 					return err
 				}
 			}

@@ -205,6 +205,7 @@ func TestSourceGrant(t *testing.T) {
 			in.ActionKind = "mctl-agents-approve"
 			in.WorkItemID = f.run.Item
 			in.ExecutionID = f.run.Execution
+			in.AllowSource = func(spec SourceSpec) bool { return spec == f.spec }
 			in.Target = SourceTarget(f.id, 1)
 			in.ArtifactHash = p.Digest
 			if tc == "digest" {
@@ -309,6 +310,7 @@ func TestSourceReviewExpiresWhileWaiting(t *testing.T) {
 	p := f.write(t, 0)
 	in := approvalInput(f.s, f.id)
 	in.ActionKind = "mctl-agents-approve"
+	in.AllowSource = func(spec SourceSpec) bool { return spec == f.spec }
 	in.Target = SourceTarget(f.id, 1)
 	in.WorkItemID = f.run.Item
 	in.ExecutionID = f.run.Execution
@@ -407,7 +409,7 @@ func TestSourceRunExpiresAtLock(t *testing.T) {
 }
 
 func TestSourceIncompleteRestore(t *testing.T) {
-	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation", "bad-content", "bad-history", "mislinked", "intent", "kind", "target"} {
+	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation", "archive-gap", "bad-content", "bad-history", "mislinked", "intent", "kind", "target"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newSource(t)
 			ctx := t.Context()
@@ -422,6 +424,12 @@ func TestSourceIncompleteRestore(t *testing.T) {
 			case "lost-revocation":
 				f.write(t, 0)
 				_, err = f.s.pool.Exec(ctx, "INSERT INTO source_archives(binding_id,version) VALUES($1,1)", f.id)
+			case "archive-gap":
+				f.write(t, 0)
+				f.write(t, 1)
+				f.write(t, 2)
+				base = 3
+				_, err = f.s.pool.Exec(ctx, "INSERT INTO source_archives(binding_id,version) VALUES($1,2)", f.id)
 			case "bad-history":
 				base = 2
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,$2,$3,$4),($1,2,$2,$5,$4)`, f.id, f.run.Execution, "sha256:"+strings.Repeat("0", 64), files, digest)
@@ -435,6 +443,7 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				in.ActionKind = "mctl-agents-approve"
 				in.WorkItemID = f.run.Item
 				in.ExecutionID = f.run.Execution
+				in.AllowSource = func(spec SourceSpec) bool { return spec == f.spec }
 				in.Target = SourceTarget(f.id, 1)
 				in.ArtifactHash = digest
 				if scenario == "kind" || scenario == "target" {
