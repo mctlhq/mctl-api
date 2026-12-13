@@ -22,25 +22,26 @@ func privateExchangeJob(b *k8s.AgentRunBinding) (workitems.SourceJob, bool) {
 }
 
 func (h *Handlers) mintPrivateJob(r *http.Request, in workitems.MintAgentRunTokenInput, job workitems.SourceJob) (*workitems.AgentRunToken, string, error) {
-	lookup := func() (workitems.SourceSpec, bool) {
-		p, err := loadSourcePolicy(h.opts.SourcePolicyFile)
-		if err == nil {
-			for i := range p.Entries {
-				e := &p.Entries[i]
-				if slices.Contains(e.Jobs, job) {
-					return e.Spec, true
-				}
-			}
-		}
-		return workitems.SourceSpec{}, false
-	}
-	spec, ok := lookup()
+	spec, ok := h.sourceJobSpec(job)
 	if !ok {
 		return nil, "", workitems.ErrSourceForbidden
 	}
 	ctx := workitems.WithSourceRecheck(r.Context(), func() bool {
-		current, exists := lookup()
+		current, exists := h.sourceJobSpec(job)
 		return exists && current == spec
 	})
 	return h.opts.WorkItems.MintSourceRunToken(ctx, in, spec, job)
+}
+
+func (h *Handlers) sourceJobSpec(job workitems.SourceJob) (workitems.SourceSpec, bool) {
+	p, err := loadSourcePolicy(h.opts.SourcePolicyFile)
+	if err == nil {
+		for i := range p.Entries {
+			e := &p.Entries[i]
+			if slices.Contains(e.Jobs, job) {
+				return e.Spec, true
+			}
+		}
+	}
+	return workitems.SourceSpec{}, false
 }

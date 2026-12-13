@@ -105,6 +105,15 @@ func TestSourcePrivateExchange(t *testing.T) {
 	if first == check(http.StatusCreated) {
 		t.Fatal("rotation reused row")
 	}
+	var run string
+	if err = pool.QueryRow(ctx, "SELECT first_run::text FROM source_submissions WHERE execution_id=$1 AND scope='investigate'", execution).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	job, ok := privateExchangeJob(b)
+	if !ok {
+		t.Fatal("invalid job")
+	}
+	t.Run("authority", func(t *testing.T) { checkSourceAuthority(t, e.h, job, uuid.MustParse(run)) })
 	b.PodUID = uuid.NewString()
 	check(http.StatusForbidden)
 	write()

@@ -61,7 +61,7 @@ exact transition against Temporal and policy before calling it. Pin the
 expected active run in the investigation launch and supply the approved
 successor UUID. A competing writer must reload state and verify the chain
 again. A stale writer cannot overwrite the winner. The chain admits at most
-16 transitions. Neither an RPC nor an operator CLI is registered here.
+16 transitions. No transition RPC or operator CLI is registered here.
 
 SourceRunForJob returns the metadata expected by the investigation authority
 in mctlhq/mctl-agents#1217. The route uses the Temporal namespace, workflow
@@ -80,6 +80,26 @@ The original binding revocation remains available independently. Preserve
 every revision and token link during backup and recovery. Incomplete or
 older draft histories must remain offline. Restoring an entire database to
 a point before revocation requires separate reconciliation of revocations.
+
+### Read the grant from the trusted authority
+
+ServeSourceGrant handles one connection for a provisioned investigation job.
+No listener or public HTTP route is registered. Supply the verified job,
+a dedicated server key pair and the exact non-CA authority leaf from a
+trusted source outside the request. Pin a distinct pair for every job.
+Disable admission before replacing or retiring these identities. Restrict
+network reachability to the authority. Bound concurrent connections and
+stop serving the route on retirement. Keep this key material separate
+from the worker and job channels.
+
+Require mutually authenticated TLS 1.3 and ALPN `mctl-source-grant/1`.
+The request contains exactly a 16-byte run UUID in network order followed
+by a fresh 32-byte nonce. The API checks the mounted job policy and reads
+the current grant with policy rechecks. Success returns SHA-256 of the
+request, an unsigned four-byte big-endian length and at most 8192 bytes
+of UTF-8 SourceRunGrant JSON. All other outcomes close the connection
+without application diagnostics. The caller must match the route and run
+against its own configuration. Never reuse a successful lookup.
 
 ### Authorize the exact job
 
