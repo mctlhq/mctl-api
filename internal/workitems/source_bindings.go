@@ -163,6 +163,37 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 	}))
 }
 
+// Check for observable partial restores under the source lock. A version
+// number is never reused, and a decision and its grant commit atomically.
+// Keep revocation available even if the proposal history needs repair.
+func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
+	var valid bool
+	err := tx.QueryRow(ctx, `WITH history AS (
+ SELECT count(*) AS n, coalesce(max(version),0) AS head, count(DISTINCT execution_id) AS runs
+ FROM source_proposals WHERE binding_id=$1
+ ), decisions AS (
+ SELECT d.version,d.approval_id,d.status,p.digest,p.execution_id
+ FROM source_dispositions d LEFT JOIN source_proposals p USING(binding_id,version)
+ WHERE d.binding_id=$1
+ ), grants AS (
+ SELECT id,state,target,execution_id,work_item_id,artifact_hash FROM action_approval_requests
+ WHERE action_kind='mctl-agents-approve' AND starts_with(target,'source:'||$1||':')
+ AND state IN ('approved','denied','consumed','in_flight','executed')
+ )
+ SELECT n=head AND runs<=1 AND NOT EXISTS (
+ SELECT 1 FROM decisions d FULL JOIN grants g ON g.id=d.approval_id
+ WHERE g.id IS NULL OR d.approval_id IS NULL OR d.digest IS NULL
+ OR g.target <> 'source:'||$1||':'||d.version::text OR g.work_item_id<>$2
+ OR g.execution_id<>d.execution_id OR g.artifact_hash<>d.digest
+ OR (g.state='denied')<>(d.status='rejected')
+ OR (d.status='accepted' AND d.version<>head)
+ ) FROM history`, b.ID, b.Item).Scan(&valid)
+	if err != nil || !valid {
+		return ErrSourceUnknown
+	}
+	return nil
+}
+
 // ArchiveSourceVersions removes superseded or revoked content from normal
 // reads without deleting audit history. Never resurrect an earlier version.
 func (s *Store) ArchiveSourceVersions(ctx context.Context, id string, before time.Time) error {
@@ -170,10 +201,14 @@ func (s *Store) ArchiveSourceVersions(ctx context.Context, id string, before tim
 		return ErrSourceInvalid
 	}
 	return sourceError(s.withTx(ctx, "source:"+id, func(tx pgx.Tx) error {
-		if _, err := sealedSource(ctx, tx, id, true); err != nil {
+		b, err := sealedSource(ctx, tx, id, true)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO source_archives(binding_id,version)
+		if err := checkSourceHistory(ctx, tx, b); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO source_archives(binding_id,version)
  SELECT binding_id,version FROM source_proposals WHERE binding_id=$1 AND created_at<$2
  AND (version < (SELECT max(version) FROM source_proposals WHERE binding_id=$1)
  OR EXISTS (SELECT 1 FROM source_revocations WHERE binding_id=$1))
@@ -264,7 +299,10 @@ func (s *Store) runSource(ctx context.Context, tx pgx.Tx, r ProposalRun, id stri
 	if b.SourceSpec != r.Spec {
 		return SourceBinding{}, ErrSourceForbidden
 	}
-	return b, nil
+	if err := checkSourceHistory(ctx, tx, b); err != nil {
+		return SourceBinding{}, err
+	}
+	return b, s.checkSourceDeadline(ctx, tx, r.Token)
 }
 
 // PostgreSQL may evaluate WHERE before waiting for a row lock. Sample
@@ -405,6 +443,9 @@ func (s *Store) reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalR
 	}
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+a.ExecutionID); err != nil {
 		return zero, ErrSourceUnknown
+	}
+	if err := checkSourceHistory(ctx, tx, b); err != nil {
+		return zero, err
 	}
 	p, err := readVersion(ctx, tx, b.ID, 0)
 	if err != nil {

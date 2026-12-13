@@ -380,3 +380,45 @@ func TestSourceRunExpiresAtLock(t *testing.T) {
 		t.Error("published with expired token")
 	}
 }
+
+func TestSourceIncompleteRestore(t *testing.T) {
+	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newSource(t)
+			ctx := t.Context()
+			files := sourceFiles()
+			digest := proposalcontent.Digest(files)
+			var err error
+			base := int64(1)
+			switch scenario {
+			case "gap":
+				base = 2
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,2,$2,$3,$4)`, f.id, f.run.Execution, digest, files)
+			case "lost-disposition":
+				f.write(t, 0)
+				in := approvalInput(f.s, f.id)
+				in.ActionKind = "mctl-agents-approve"
+				in.WorkItemID = f.run.Item
+				in.ExecutionID = f.run.Execution
+				in.Target = SourceTarget(f.id, 1)
+				in.ArtifactHash = digest
+				a := createApproval(t, f.s, in)
+				_, err = f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET state='approved',decided_at=now() WHERE id=$1", a.ID)
+			case "lost-grant":
+				f.write(t, 0)
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_dispositions(binding_id,version,approval_id,status) VALUES($1,1,$2,'accepted')`, f.id, f.id)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, v := range []int64{0, 1, 3} {
+				if got, err := f.s.ReadProposal(ctx, f.run, f.id, v); err != ErrSourceUnknown || got.Files != nil {
+					t.Errorf("read %d: %v", v, err)
+				}
+			}
+			if _, err := f.s.WriteProposal(ctx, f.run, f.id, base, files, digest); err != ErrSourceUnknown {
+				t.Errorf("write: %v", err)
+			}
+		})
+	}
+}

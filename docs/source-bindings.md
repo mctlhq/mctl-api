@@ -40,3 +40,8 @@ go test -p 1 ./...
 ```
 
 The byte vector is shared with mctl-agents #1215. PostgreSQL fixtures cover immutable history, concurrent writers, stale decisions, rollback, archive and revocation. The HTTP fixtures exercise the existing fake IdP and local handlers without starting a DevLoop.
+
+
+## Recovery
+
+Keep routes disabled during restore. Restore the binding, revocation, proposal, disposition, archive and work-item tables to the same transaction boundary. Verify the result against an independent backup inventory before re-enabling. The API rejects visible gaps and mismatched decisions and grants. It cannot detect a consistent rollback of all evidence, including a missing tail without a surviving decision, or a lost tombstone with no surviving reference. Retain independent protected recovery records. Revocation remains available for a sealed binding even with inconsistent proposal history.
