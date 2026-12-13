@@ -133,7 +133,13 @@ func (s sourceResolver) resolve(ctx context.Context, spec workitems.SourceSpec) 
 	if !spec.Valid() {
 		return "", workitems.ErrSourceForbidden
 	}
-	issue, number, _ := strings.Cut(strings.TrimPrefix(spec.IssueURL, "https://github.com/"), "/issues/")
+	path := strings.TrimPrefix(spec.IssueURL, "https://github.com/")
+	// A repository may itself be named "issues". Valid requires a numeric suffix.
+	i := strings.LastIndex(path, "/issues/")
+	if i < 0 {
+		return "", workitems.ErrSourceForbidden
+	}
+	issue, number := path[:i], path[i+len("/issues/"):]
 	source := spec.Owner + "/" + spec.Repo
 	check := func(provider, path string, id int64) error {
 		var repo struct {

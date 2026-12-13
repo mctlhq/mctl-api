@@ -631,7 +631,7 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  FROM source_dispositions d LEFT JOIN source_proposals p USING(binding_id,version)
  WHERE d.binding_id=$1
  ), related AS (
- SELECT id,state,target,execution_id,work_item_id,artifact_hash`+relatedSourceGrants+`
+ SELECT id,state,target,execution_id,work_item_id,artifact_hash,created_at`+relatedSourceGrants+`
  ), grants AS (
  SELECT * FROM related WHERE state<>'pending'
  )
@@ -651,6 +651,9 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  SELECT 1 FROM related g WHERE g.work_item_id<>$2 OR NOT EXISTS (
  SELECT 1 FROM source_proposals p WHERE p.binding_id=$1 AND g.target='source:'||$1||':'||p.version::text
  AND p.execution_id=g.execution_id AND p.digest=g.artifact_hash))
+ AND NOT EXISTS (
+ SELECT 1 FROM grants g JOIN related r ON r.target=g.target AND r.id<>g.id
+ WHERE r.created_at>=g.created_at)
  AND NOT EXISTS (
  SELECT 1 FROM decisions d FULL JOIN grants g ON g.id=d.approval_id
  WHERE g.id IS NULL OR d.approval_id IS NULL OR d.digest IS NULL

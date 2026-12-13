@@ -33,7 +33,7 @@ type sourceTransport func(*http.Request) (*http.Response, error)
 func (f sourceTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestSourceResolver(t *testing.T) {
-	for _, tc := range []string{"ok", "repo drift", "redirect", "unknown host", "unavailable", "pull request"} {
+	for _, tc := range []string{"ok", "issues repo", "repo drift", "redirect", "unknown host", "unavailable", "pull request"} {
 		t.Run(tc, func(t *testing.T) {
 			calls := 0
 			resolver := sourceResolver{github: ghtoken.Static("fixture-a"), forgejo: ghtoken.Static("fixture-b"), transport: sourceTransport(func(r *http.Request) (*http.Response, error) {
@@ -47,6 +47,12 @@ func TestSourceResolver(t *testing.T) {
 						t.Fatal("unexpected credential")
 					}
 					body = `{"id":1,"full_name":"mctlhq/example"}`
+					if tc == "issues repo" {
+						if r.URL.Path != "/repos/mctlhq/issues" && r.URL.Path != "/repos/mctlhq/issues/issues/7" {
+							t.Fatal("incorrect issue repository path")
+						}
+						body = `{"id":1,"full_name":"mctlhq/issues"}`
+					}
 					if strings.HasSuffix(r.URL.Path, "/issues/7") {
 						body = `{"number":7}`
 						if tc == "pull request" {
@@ -78,11 +84,14 @@ func TestSourceResolver(t *testing.T) {
 				return &http.Response{StatusCode: status, Header: hdr, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
 			spec := fixtureSource()
+			if tc == "issues repo" {
+				spec.IssueURL = "https://github.com/mctlhq/issues/issues/7"
+			}
 			if tc == "unknown host" {
 				spec.Host = "other.invalid"
 			}
 			sha, err := resolver.resolve(t.Context(), spec)
-			if tc == "ok" {
+			if tc == "ok" || tc == "issues repo" {
 				if err != nil || sha != strings.Repeat("a", 40) {
 					t.Fatal("resolve")
 				}

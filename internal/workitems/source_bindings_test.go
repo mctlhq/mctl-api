@@ -228,6 +228,11 @@ func TestSourceGrant(t *testing.T) {
 				}
 				return
 			}
+			var prior string
+			if tc == "approve" {
+				prior = createApproval(t, f.s, in).ID
+				in.IdempotencyKey += "-replacement"
+			}
 			a := createApproval(t, f.s, in)
 			decision := ActionDecisionInput{ID: a.ID, Decision: DecisionApprove, DecidedBy: "github:alice", DecidedByPrincipalID: "reviewer", ContextDigest: "strong"}
 			if tc == "deny" {
@@ -303,6 +308,15 @@ func TestSourceGrant(t *testing.T) {
 				}
 			}
 			if tc == "approve" {
+				if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET created_at=$2 WHERE id=$1", prior, a.CreatedAt.Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if got, err := f.s.ReadProposal(ctx, f.run, f.id, 1); err != ErrSourceUnknown || got.Files != nil {
+					t.Errorf("accepted a stale decision: %v", err)
+				}
+				if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET created_at=$2 WHERE id=$1", prior, a.CreatedAt.Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET decided_by_principal_id='wrong' WHERE id=$1", a.ID); err != nil {
 					t.Fatal(err)
 				}
