@@ -651,6 +651,10 @@ func TestSourceRouteLinks(t *testing.T) {
 	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { t.Error("signalled despite surviving grant"); return nil }); err == nil {
 		t.Error("lost grant link")
 	}
+	other := open(t, f.s, CreateInput{}).ID
+	if _, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: other, Engine: EngineTemporal, EngineRef: wf + "#later", Phase: PhaseRunning}); err == nil {
+		t.Error("attached despite orphan grant")
+	}
 }
 
 func TestSourceExclusiveAttachment(t *testing.T) {
@@ -718,5 +722,27 @@ func TestSourceClosedBeforeBind(t *testing.T) {
 	}
 	if _, found, err := f.s.SourceIndex(ctx, spec); err != nil || found {
 		t.Errorf("reserved after refusal: %v", err)
+	}
+}
+
+func TestSourceIncompleteAdmission(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: spec.Item, Engine: EngineTemporal, EngineRef: spec.workflow() + "#first", Phase: PhaseRunning}
+	e, _, err := f.s.AttachExecution(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.pool.Exec(ctx, "UPDATE work_item_executions SET attempt=2 WHERE id=$1", e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err == nil {
+		t.Error("gap treated as free")
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
+		t.Error("bound across gap")
 	}
 }

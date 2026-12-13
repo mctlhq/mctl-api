@@ -123,30 +123,40 @@ func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref 
 		return ErrSourceUnknown
 	}
 	installed, err := sourceSchema(ctx, tx, s.requireSourceSchema)
-	if err != nil || !installed {
+	if err != nil {
 		return err
 	}
 	workflow, _, _ := strings.Cut(ref, "#")
-	var mismatch bool
-	err = tx.QueryRow(ctx, `WITH pairs AS (
- SELECT item_id,record->>'work_item_id' AS sealed_item,
- 'dev-loop-mctlhq-'||split_part(issue_url,'/',5)||'-'||split_part(issue_url,'/',7) AS wf,
- 'dev-loop-mctlhq-'||split_part(record->>'issue_url','/',5)||'-'||split_part(record->>'issue_url','/',7) AS sealed_wf
- FROM source_bindings)
- SELECT EXISTS(SELECT 1 FROM pairs WHERE (item_id=$1 OR sealed_item=$1 OR lower(wf)=lower($2) OR lower(sealed_wf)=lower($2))
- AND (item_id IS DISTINCT FROM $1 OR sealed_item IS DISTINCT FROM $1 OR wf IS DISTINCT FROM $2 OR sealed_wf IS DISTINCT FROM $2))`, item, workflow).Scan(&mismatch)
-	if err != nil {
-		return ErrSourceUnknown
+	if installed {
+		var id string
+		err = tx.QueryRow(ctx, "SELECT id FROM source_bindings WHERE item_id=$1", item).Scan(&id)
+		if err == nil {
+			b, err := lockedSource(ctx, tx, id)
+			if err != nil {
+				return err
+			}
+			if b.Item != item || b.workflow() != workflow {
+				return ErrSourceForbidden
+			}
+			return checkSourceHistory(ctx, tx, b)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return ErrSourceUnknown
+		}
 	}
-	if mismatch {
-		return ErrSourceForbidden
-	}
-	return nil
+	// A missing item binding cannot authorize a cross-item attachment.
+	// Include evidence from the workflow and all of its previous executions.
+	return checkPublicApproval(ctx, tx, item, "", workflow, s.requireSourceSchema)
 }
 
 func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
 	if _, err := sourceSchema(ctx, q, true); err != nil {
 		return err
+	}
+	var contiguous bool
+	if err := q.QueryRow(ctx, `SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
+ FROM work_item_executions WHERE work_item_id=$1`, spec.Item).Scan(&contiguous); err != nil || !contiguous {
+		return ErrSourceUnknown
 	}
 	var occupied bool
 	err := q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS(SELECT 1 FROM source_public_routes
@@ -450,8 +460,7 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  SELECT * FROM related WHERE state<>'pending'
  )
  SELECT n=head AND runs<=1
- AND (SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
- FROM work_item_executions WHERE work_item_id=$2)
+
  AND NOT EXISTS (
  SELECT 1 FROM source_proposals p WHERE p.binding_id=$1
  AND NOT EXISTS (SELECT 1 FROM source_archives a WHERE a.binding_id=$1 AND a.version=p.version)
