@@ -816,3 +816,26 @@ func TestSourceGrantCreationClock(t *testing.T) {
 		t.Errorf("newest grant: %v", err)
 	}
 }
+
+func TestSourceGrantPolicyAtCommit(t *testing.T) {
+	f := newSource(t)
+	p := f.write(t, 0)
+	in := approvalInput(f.s, f.id)
+	in.ActionKind = "mctl-agents-approve"
+	in.Target = SourceTarget(f.id, 1)
+	in.WorkItemID = f.run.Item
+	in.ExecutionID = f.run.Execution
+	in.ArtifactHash = p.Digest
+	calls := 0
+	in.AllowSource = func(spec SourceSpec) bool { calls++; return calls == 1 && spec == f.spec }
+	if got, created, err := f.s.CreateActionApproval(t.Context(), in); err != ErrSourceForbidden || created || got != nil {
+		t.Fatalf("revoked grant creation: %v", err)
+	}
+	calls = 0
+	in.AllowSource = func(spec SourceSpec) bool { return spec == f.spec }
+	createApproval(t, f.s, in)
+	in.AllowSource = func(spec SourceSpec) bool { calls++; return calls == 1 && spec == f.spec }
+	if got, _, err := f.s.CreateActionApproval(t.Context(), in); err != ErrSourceForbidden || got != nil {
+		t.Fatalf("revoked replay: %v", err)
+	}
+}

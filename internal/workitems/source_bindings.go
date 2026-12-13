@@ -779,39 +779,39 @@ func IsSourceTarget(target string) bool      { return strings.HasPrefix(target, 
 
 // Lock the binding before the execution grant lock, in the same order
 // as reviewVersion. A malformed pending grant must never poison history.
-func validateSourceGrant(ctx context.Context, tx pgx.Tx, in ActionApprovalInput, replay bool) error {
+func validateSourceGrant(ctx context.Context, tx pgx.Tx, in ActionApprovalInput, replay bool) (SourceSpec, error) {
 	parts := strings.Split(in.Target, ":")
 	if len(parts) != 3 {
-		return ErrSourceForbidden
+		return SourceSpec{}, ErrSourceForbidden
 	}
 	b, err := lockedSource(ctx, tx, parts[1])
 	if err != nil || b.Item != in.WorkItemID || in.AllowSource == nil {
-		return ErrSourceForbidden
+		return SourceSpec{}, ErrSourceForbidden
 	}
 	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+in.ExecutionID); err != nil {
-		return ErrSourceUnknown
+		return SourceSpec{}, ErrSourceUnknown
 	}
 	if !in.AllowSource(b.SourceSpec) {
-		return ErrSourceForbidden
+		return SourceSpec{}, ErrSourceForbidden
 	}
 	if err := checkSourceHistory(ctx, tx, b); err != nil {
-		return err
+		return SourceSpec{}, err
 	}
 	if replay {
-		return nil
+		return b.SourceSpec, nil
 	}
 	p, err := readVersion(ctx, tx, b.ID, 0)
 	if err != nil || p.Status != "proposed" || p.Execution != in.ExecutionID ||
 		p.Digest != in.ArtifactHash || SourceTarget(b.ID, p.Version) != in.Target {
-		return ErrSourceForbidden
+		return SourceSpec{}, ErrSourceForbidden
 	}
 	var active bool
 	if err := tx.QueryRow(ctx, `SELECT true FROM work_item_executions e JOIN work_items w ON w.id=e.work_item_id
  WHERE e.id=$1 AND w.id=$2 AND w.tenant=$3 AND w.state IN ('active','waiting')
  AND e.phase IN `+openPhasesSQL+` FOR SHARE OF e,w`, in.ExecutionID, b.Item, b.Tenant).Scan(&active); err != nil {
-		return sourceAccessError(err)
+		return SourceSpec{}, sourceAccessError(err)
 	}
-	return nil
+	return b.SourceSpec, nil
 }
 
 type sourceDecision struct {

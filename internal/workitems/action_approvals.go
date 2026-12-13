@@ -610,8 +610,12 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 					ErrApprovalIdempotencyConflict, in.IdempotencyKey, existing.ID, existing.IntentHash, hash)
 			}
 			if IsSourceTarget(in.Target) {
-				if err := validateSourceGrant(ctx, tx, in, true); err != nil {
+				spec, err := validateSourceGrant(ctx, tx, in, true)
+				if err != nil {
 					return err
+				}
+				if !in.AllowSource(spec) {
+					return ErrSourceForbidden
 				}
 			}
 			out = existing
@@ -637,10 +641,11 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 		if IsSourceTarget(in.Target) && in.ActionKind != "mctl-agents-approve" {
 			return ErrSourceForbidden
 		}
+		var grantSource SourceSpec
 		// A newer grant cannot slip between a private head check and its disposition.
 		if in.ActionKind == "mctl-agents-approve" {
 			if IsSourceTarget(in.Target) {
-				if err := validateSourceGrant(ctx, tx, in, false); err != nil {
+				if grantSource, err = validateSourceGrant(ctx, tx, in, false); err != nil {
 					return err
 				}
 				// Order grants at the serialized insertion point. Do not allow
@@ -677,6 +682,16 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 			in.RiskLevel, in.SideEffect, in.IntentSource, in.PolicyDecision, reasons), now)
 		if err != nil {
 			return fmt.Errorf("workitems: insert action approval: %w", err)
+		}
+		// The execution and INSERT may both wait. Recheck the exact
+		// sealed mapping and deadline before allowing this transaction to commit.
+		if IsSourceTarget(in.Target) {
+			if !in.AllowSource(grantSource) {
+				return ErrSourceForbidden
+			}
+			if !s.now().Before(out.ExpiresAt) {
+				return ErrApprovalExpired
+			}
 		}
 		created = true
 		return nil
