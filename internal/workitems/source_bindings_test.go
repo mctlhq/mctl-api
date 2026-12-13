@@ -976,3 +976,25 @@ func TestSourceLostAttemptWitness(t *testing.T) {
 		t.Error("attached despite missing execution")
 	}
 }
+
+func TestSourceMovedExecution(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	other := open(t, f.s, CreateInput{}).ID
+	e, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: other, Engine: EngineTemporal, EngineRef: spec.workflow() + "#first", Phase: PhaseSucceeded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.pool.Exec(ctx, "UPDATE work_item_executions SET engine_ref=$2 WHERE id=$1", e.ID, "moved-"+e.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err == nil {
+		t.Error("ignored provenance")
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
+		t.Error("bound moved workflow")
+	}
+}

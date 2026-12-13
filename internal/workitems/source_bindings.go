@@ -237,11 +237,18 @@ func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
  WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))
  OR EXISTS(SELECT 1 FROM work_item_executions WHERE engine='temporal'
  AND (work_item_id=$1 OR lower(split_part(engine_ref,'#',1))=lower($3))
- AND (work_item_id<>$1 OR split_part(engine_ref,'#',1)<>$3)),
+ AND (work_item_id<>$1 OR split_part(engine_ref,'#',1)<>$3))
+ OR EXISTS(SELECT 1 FROM route WHERE starts_with(node,'w:') AND node<>'w:'||lower($3)),
  EXISTS(SELECT 1 FROM source_proposals p JOIN source_bindings b ON b.id=p.binding_id
  WHERE 'e:'||p.execution_id IN (SELECT node FROM route)
  AND (b.item_id<>$1 OR b.issue_url<>$4 OR b.record->>'work_item_id' IS DISTINCT FROM $1
- OR b.record->>'issue_url' IS DISTINCT FROM $4))`, spec.Item, "", spec.workflow(), spec.IssueURL).Scan(&occupied, &drift)
+ OR b.record->>'issue_url' IS DISTINCT FROM $4))
+ OR EXISTS (SELECT 1 FROM execution_provenance p LEFT JOIN work_item_executions e ON e.id=p.execution_id
+ WHERE p.engine='temporal' AND 'e:'||p.execution_id IN (SELECT node FROM route)
+ AND (e.id IS NULL OR e.engine<>p.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)))
+ OR EXISTS(SELECT 1 FROM route WHERE starts_with(node,'i:') AND node<>'i:'||$1
+ AND NOT EXISTS (SELECT 1 FROM work_item_executions WHERE engine='temporal' AND 'i:'||work_item_id=node
+ AND lower(split_part(engine_ref,'#',1))=lower($3)))`, spec.Item, "", spec.workflow(), spec.IssueURL).Scan(&occupied, &drift)
 	if err != nil || drift {
 		return ErrSourceUnknown
 	}
