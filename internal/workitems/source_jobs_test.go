@@ -8,7 +8,7 @@ import (
 )
 
 func (f sourceFixture) launch(scope string) SourceLaunch {
-	return SourceLaunch{Spec: f.spec, Binding: f.id, Execution: f.run.Execution, Scope: scope, Namespace: "default", FirstRun: "11111111-1111-4111-8111-111111111111"}
+	return SourceLaunch{Spec: f.spec, Binding: f.id, Execution: f.run.Execution, Scope: scope, Namespace: "default", WorkflowType: "PrivateWorkflow", TaskQueue: "private-queue", CurrentRun: "11111111-1111-4111-8111-111111111111", FirstRun: "11111111-1111-4111-8111-111111111111"}
 }
 
 func (f sourceFixture) reserve(t *testing.T, scope string) string {

@@ -1,0 +1,233 @@
+package workitems
+
+import (
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/mctlhq/mctl-api/internal/proposalcontent"
+)
+
+func TestSourceRunGrantFingerprint(t *testing.T) {
+	b := SourceBinding{SourceSpec: SourceSpec{IssueURL: "https://github.com/mctlhq/example/issues/27", Item: "wi_a"}, ID: "sb_" + strings.Repeat("1", 16), SHA: strings.Repeat("2", 40)}
+	// Compact string-array SHA-256 from the Python authority fixture.
+	if sourceRunFingerprint(b, "we_b") != "02933de1dbb0c4c5d0e3e14a47dd5d22c297a8e4fe589f08ef70ca568f1417c6" {
+		t.Fatal("fingerprint drift")
+	}
+}
+
+func TestSourceRunGrantLifecycle(t *testing.T) {
+	f := newSource(t)
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	job, err := f.s.SourceJobForToken(ctx, f.run.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := f.launch("investigate")
+	grant, err := f.s.SourceRunForJob(ctx, f.spec, job, l.FirstRun)
+	if err != nil || grant.Route.JobUID != job.PodUID || grant.Route.Workflow != f.wf || grant.Route.Namespace != l.Namespace || grant.Run != l.FirstRun || grant.FirstRun != l.FirstRun || grant.WorkflowType != l.WorkflowType || grant.TaskQueue != l.TaskQueue || grant.SourceDigest == "" {
+		t.Fatalf("initial grant: %v", err)
+	}
+	wrong := job
+	wrong.PodUID = uuid.NewString()
+	if got, err := f.s.SourceRunForJob(ctx, f.spec, wrong, l.FirstRun); err == nil || got != (SourceRunGrant{}) {
+		t.Fatal("replacement pod admitted")
+	}
+	if _, err = f.s.SourceRunForJob(t.Context(), f.spec, job, l.FirstRun); err == nil {
+		t.Fatal("unverified policy")
+	}
+	next := uuid.NewString()
+	if err = f.s.AdvanceSourceRun(ctx, l, next); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.s.AdvanceSourceRun(ctx, l, uuid.NewString()); err == nil {
+		t.Fatal("stale writer advanced chain")
+	}
+	l.CurrentRun = next
+	if err = f.s.AdvanceSourceRun(ctx, l, l.FirstRun); err == nil {
+		t.Fatal("resurrected prior grant")
+	}
+	restarted, err := NewStore(ctx, os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if _, err = restarted.SourceRunForJob(ctx, f.spec, job, l.FirstRun); err == nil {
+		t.Fatal("stale lookup")
+	}
+	got, err := restarted.SourceRunForJob(ctx, f.spec, job, next)
+	grant.Run = next
+	if err != nil || got != grant {
+		t.Fatalf("successor after restart: %v", err)
+	}
+	if _, err = restarted.ResolveSource(ctx, f.run); err != ErrSourceForbidden {
+		t.Fatalf("stale token read: %v", err)
+	}
+	files := sourceFiles()
+	if _, err = restarted.WriteProposal(ctx, f.run, f.id, 0, files, proposalcontent.Digest(files)); err != ErrSourceForbidden {
+		t.Fatalf("stale token write: %v", err)
+	}
+	input := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}
+	rotated, _, err := restarted.MintSourceRunToken(ctx, input, f.spec, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run.Token = rotated.ID
+	f.write(t, 0)
+	if err = restarted.RevokeSourceRun(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.s.SourceRunForJob(ctx, f.spec, job, next); err == nil {
+		t.Fatal("grant survived revocation")
+	}
+	if _, err = f.s.ReadProposal(ctx, f.run, f.id, 1); err != ErrSourceForbidden {
+		t.Fatalf("revoked grant read: %v", err)
+	}
+	if err = f.s.AdvanceSourceRun(ctx, l, uuid.NewString()); err == nil {
+		t.Fatal("tombstone bypassed")
+	}
+	if row, secret, err := f.s.MintSourceRunToken(ctx, input, f.spec, job); err == nil || row != nil || secret != "" {
+		t.Fatal("rotation after revocation")
+	}
+	if sub, err := f.s.ReserveSourceSubmission(ctx, l); err == nil || sub != (SourceSubmission{}) {
+		t.Fatal("revoked reservation recovered")
+	}
+}
+
+func TestSourceRunGrantRace(t *testing.T) {
+	f := newSource(t)
+	l := f.launch("investigate")
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	var calls int
+	revoked := WithSourceRecheck(t.Context(), func() bool { calls++; return calls == 1 })
+	if err := f.s.AdvanceSourceRun(revoked, l, uuid.NewString()); err != ErrSourceForbidden {
+		t.Fatalf("policy rollback: %v", err)
+	}
+	for _, field := range []string{"namespace", "queue", "workflow", "binding", "first", "scope", "tenant"} {
+		bad := l
+		switch field {
+		case "namespace":
+			bad.Namespace = "other"
+		case "queue":
+			bad.TaskQueue = "other"
+		case "workflow":
+			bad.WorkflowType = "other"
+		case "binding":
+			bad.Binding = "sb_0000000000000000"
+		case "first":
+			bad.FirstRun = uuid.NewString()
+		case "scope":
+			bad.Scope = "implement"
+		case "tenant":
+			bad.Spec.Tenant += "x"
+		}
+		if err := f.s.AdvanceSourceRun(ctx, bad, uuid.NewString()); err == nil {
+			t.Fatalf("accepted %s change", field)
+		}
+	}
+	results := make(chan error, 8)
+	for range cap(results) {
+		go func() { results <- f.s.AdvanceSourceRun(ctx, l, uuid.NewString()) }()
+	}
+	wins := 0
+	for range cap(results) {
+		switch err := <-results; err {
+		case nil:
+			wins++
+		case ErrSourceForbidden:
+		default:
+			t.Fatal(err)
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("successors: %d", wins)
+	}
+	if _, err := f.s.pool.Exec(ctx, "DELETE FROM source_run_grants WHERE execution_id=$1", l.Execution); err == nil {
+		t.Fatal("mutable grant")
+	}
+}
+
+func TestSourceRunGrantDepth(t *testing.T) {
+	f := newSource(t)
+	l := f.launch("investigate")
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	for range 16 {
+		next := uuid.NewString()
+		if err := f.s.AdvanceSourceRun(ctx, l, next); err != nil {
+			t.Fatal(err)
+		}
+		l.CurrentRun = next
+	}
+	if err := f.s.AdvanceSourceRun(ctx, l, uuid.NewString()); err != ErrSourceForbidden {
+		t.Fatalf("limit: %v", err)
+	}
+	if err := f.s.RevokeSourceRun(ctx, l); err != nil {
+		t.Fatalf("could not revoke at bound: %v", err)
+	}
+}
+
+func TestSourceRunGrantRevokeRace(t *testing.T) {
+	f := newSource(t)
+	l := f.launch("investigate")
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	job, err := f.s.SourceJobForToken(ctx, f.run.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := uuid.NewString()
+	changed := make(chan error, 1)
+	go func() { changed <- f.s.AdvanceSourceRun(ctx, l, next) }()
+	if err = f.s.RevokeSourceRun(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+	if err = <-changed; err != nil && err != ErrSourceForbidden {
+		t.Fatal(err)
+	}
+	for _, run := range []string{l.FirstRun, next} {
+		if _, err = f.s.SourceRunForJob(ctx, f.spec, job, run); err == nil {
+			t.Fatal("grant after revoke race")
+		}
+	}
+}
+
+// A request that started before revocation must recheck under the execution
+// lock even if its file-backed policy and bearer remain unchanged.
+func TestSourceRunGrantRevokeBeforeWriteLock(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	started, resume := make(chan struct{}), make(chan struct{})
+	first := true
+	blocked := WithSourceRecheck(ctx, func() bool {
+		if first {
+			first = false
+			close(started)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return false
+			}
+		}
+		return true
+	})
+	done := make(chan error, 1)
+	go func() {
+		files := sourceFiles()
+		_, err := f.s.WriteProposal(blocked, f.run, f.id, 0, files, proposalcontent.Digest(files))
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("write finished before authorization: %v", err)
+	}
+	err := f.s.RevokeSourceRun(WithSourceRecheck(ctx, func() bool { return true }), f.launch("investigate"))
+	close(resume)
+	if writeErr := <-done; err != nil || writeErr != ErrSourceForbidden {
+		t.Fatalf("revoke=%v write=%v", err, writeErr)
+	}
+	var count int
+	if err = f.s.pool.QueryRow(ctx, "SELECT count(*) FROM source_proposals WHERE binding_id=$1", f.id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("stale write persisted: %d %v", count, err)
+	}
+}

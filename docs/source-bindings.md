@@ -4,7 +4,8 @@ Implementation for [mctl-agents #1174](https://github.com/mctlhq/mctl-agents/iss
 
 ## Private job admission
 
-S3 requires source_submissions, source_jobs and source_job_tokens in the
+S3 requires source_submissions, source_jobs, source_job_tokens,
+source_run_grants and source_token_grants in the
 optional migration. Reapply the additive SQL before any private exchange.
 The public route checks still recognize a six-table S2 deployment.
 Disable private routes during upgrades. Never enable a mixed set of API
@@ -22,7 +23,8 @@ service account, policy or cluster role is deployed by this change.
 
 The unregistered DispatchSourceSubmission helper is for a trusted launcher.
 Supply the reviewed spec, binding ID, execution ID, role, Temporal namespace
-and pinned first run UUID. WithSourceRecheck must reauthorize this exact
+and pinned first run UUID, current run UUID, workflow type and task queue.
+WithSourceRecheck must reauthorize this exact
 launch against current independent policy, including the Temporal grant.
 Never source these fields from an issue or an agent request. The helper
 checks the live execution and sealed source and commits a claim for this
@@ -43,6 +45,41 @@ recovery. Never recreate it, even after garbage collection. Restore the
 claim, job and token records together. The six S2 tables may stand alone,
 but partial S3 schemas fail closed. A legacy draft with job records and no
 claims must remain offline pending a reviewed recovery.
+
+### Keep Temporal grants current
+
+The investigation claim and first grant commit together. Initial admission
+requires the current run to be the original run. The two roles share the
+same execution and grant chain. Implementation must present its active run.
+Each exchange links the new token row to that run in source_token_grants.
+A token for an earlier run cannot read or publish private content after the
+transition. Rotation must use the original Pod, the current policy and a
+newly authorized token row.
+
+Only a trusted launcher may call AdvanceSourceRun. Independently verify the
+exact transition against Temporal and policy before calling it. Pin the
+expected active run in the investigation launch and supply the approved
+successor UUID. A competing writer must reload state and verify the chain
+again. A stale writer cannot overwrite the winner. The chain admits at most
+16 transitions. Neither an RPC nor an operator CLI is registered here.
+
+SourceRunForJob returns the metadata expected by the investigation authority
+in mctlhq/mctl-agents#1217. The route uses the Temporal namespace, workflow
+ID and verified Pod UID. The source fingerprint covers the issue URL, item,
+execution, binding ID and sealed SHA. Supply an independent policy callback
+for that exact job and run. The authority must verify current Temporal state
+and reread the grant for each request. Do not forward Temporal history to
+the agent. A grant is not a content credential.
+
+RevokeSourceRun appends a permanent tombstone for the whole execution,
+including a successor that wins a concurrent transition. Grant transitions,
+token issuance and source access serialize on the execution lock. Requests
+that already acquired the lock may finish before revocation commits. After
+commit, prior grants cannot mint tokens or authorize new reads or writes.
+The original binding revocation remains available independently. Preserve
+every revision and token link during backup and recovery. Incomplete or
+older draft histories must remain offline. Restoring an entire database to
+a point before revocation requires separate reconciliation of revocations.
 
 ### Authorize the exact job
 
@@ -79,7 +116,7 @@ worker isolation and recovery procedure have independent approval.
 
 Do not admit a bound workflow with this change alone. Agents must select the store from durable binding state, park on unknown, and stop using public checkout, approval and artifact paths before any such run. A binding or its tombstone always wins over a missing or unreadable lookup. Only a separate positive determination of never-bound permits public routing. S2 provides no public fallback. Provider authorization, private evidence, consumer parity and synthetic admission require separate work.
 
-In a separately approved migration, apply [the additive SQL](../internal/workitems/source_bindings.sql) as a migration owner in the work-items database with the intended schema first on a trusted search path. Grant the existing runtime role SELECT and INSERT only on source_public_routes, source_submissions, source_jobs, source_job_tokens, source_bindings, source_revocations, source_proposals, source_dispositions and source_archives. Use a different owner from the runtime. Deny public schema creation, DDL, trigger management, TRUNCATE, DELETE and UPDATE to the runtime. Validate backup protection, access logs, database error detail and retention privately before enabling. File bytes use JSON base64 encoding, which provides no encryption. The append-only triggers guard ordinary writes. The seal detects record drift. A privileged database administrator can replace both data and seals.
+In a separately approved migration, apply [the additive SQL](../internal/workitems/source_bindings.sql) as a migration owner in the work-items database with the intended schema first on a trusted search path. Grant the existing runtime role SELECT and INSERT only on source_public_routes, source_submissions, source_jobs, source_job_tokens, source_run_grants, source_token_grants, source_bindings, source_revocations, source_proposals, source_dispositions and source_archives. Use a different owner from the runtime. Deny public schema creation, DDL, trigger management, TRUNCATE, DELETE and UPDATE to the runtime. Validate backup protection, access logs, database error detail and retention privately before enabling. File bytes use JSON base64 encoding, which provides no encryption. The append-only triggers guard ordinary writes. The seal detects record drift. A privileged database administrator can replace both data and seals.
 
 After migration, set MCTL_SOURCE_SCHEMA_REQUIRED=true on every replica before enabling MCTL_SOURCE_POLICY_FILE. Keep the schema requirement in independent deployment configuration permanently, including rollback and recovery. Missing tables must block public approval even after disabling private routes. It names a trusted, read-only YAML file by absolute path. Symlinks must stay inside its parent directory. Replace it atomically and consistently on every replica. The file is read on each request and at both review steps. Do not store it in this repository. A missing or malformed file denies access. Use dedicated read-only credentials through MCTL_SOURCE_GITHUB_TOKEN_FILE and, for Forgejo, MCTL_SOURCE_FORGEJO_TOKEN_FILE. There is no fallback to GitOps credentials or an ambient proxy. Validate provider connectivity and API response shapes in an authorized environment before use. The test suite uses a fake transport.
 

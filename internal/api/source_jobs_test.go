@@ -113,8 +113,9 @@ func TestSourcePrivateExchange(t *testing.T) {
 
 func reservePrivateWorkflow(t *testing.T, s *workitems.Store, spec workitems.SourceSpec, id, execution string) string {
 	t.Helper()
+	first := uuid.NewString()
 	sub, err := s.ReserveSourceSubmission(workitems.WithSourceRecheck(t.Context(), func() bool { return true }), workitems.SourceLaunch{
-		Spec: spec, Binding: id, Execution: execution, Scope: "investigate", Namespace: "default", FirstRun: uuid.NewString()})
+		Spec: spec, Binding: id, Execution: execution, Scope: "investigate", Namespace: "default", WorkflowType: "PrivateWorkflow", TaskQueue: "private-queue", CurrentRun: first, FirstRun: first})
 	if err != nil || !sub.Create {
 		t.Fatalf("reserve: %v", err)
 	}

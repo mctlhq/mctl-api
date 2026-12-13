@@ -53,6 +53,31 @@ CREATE TABLE IF NOT EXISTS source_job_tokens (
  FOREIGN KEY(execution_id,scope,item_id,workflow_uid,pod_uid)
  REFERENCES source_jobs(execution_id,scope,item_id,workflow_uid,pod_uid)
 );
+-- One chain per execution. A NULL run is a terminal revocation.
+CREATE TABLE IF NOT EXISTS source_run_grants (
+ execution_id text NOT NULL,
+ root_scope text NOT NULL DEFAULT 'investigate' CHECK(root_scope='investigate'),
+ revision integer NOT NULL CHECK(revision BETWEEN 1 AND 18),
+ run_id uuid,
+ previous_run uuid,
+ workflow_type text NOT NULL CHECK(workflow_type<>''),
+ task_queue text NOT NULL CHECK(task_queue<>''),
+ recorded_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(execution_id,revision),
+ UNIQUE(execution_id,run_id),
+ UNIQUE(execution_id,previous_run),
+ FOREIGN KEY(execution_id,root_scope) REFERENCES source_submissions(execution_id,scope),
+ FOREIGN KEY(execution_id,previous_run) REFERENCES source_run_grants(execution_id,run_id),
+ CHECK ((revision=1 AND previous_run IS NULL AND run_id IS NOT NULL)
+     OR (revision>1 AND previous_run IS NOT NULL)),
+ CHECK (revision<=17 OR run_id IS NULL)
+);
+CREATE TABLE IF NOT EXISTS source_token_grants (
+ token_id text PRIMARY KEY REFERENCES source_job_tokens(token_id),
+ execution_id text NOT NULL,
+ run_id uuid NOT NULL,
+ FOREIGN KEY(execution_id,run_id) REFERENCES source_run_grants(execution_id,run_id)
+);
 CREATE TABLE IF NOT EXISTS source_revocations (
  binding_id text PRIMARY KEY REFERENCES source_bindings(id),
  revoked_by text NOT NULL,
@@ -89,7 +114,7 @@ END $$;
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['source_submissions','source_jobs','source_job_tokens','source_public_routes','source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
+ FOREACH t IN ARRAY ARRAY['source_run_grants','source_token_grants','source_submissions','source_jobs','source_job_tokens','source_public_routes','source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
   EXECUTE format('REVOKE ALL ON TABLE %I FROM PUBLIC',t);
   EXECUTE format('CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION source_append_only()',t);
  END LOOP;

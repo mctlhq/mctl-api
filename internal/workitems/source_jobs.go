@@ -69,6 +69,13 @@ func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInpu
 		if tag.RowsAffected() != 1 {
 			return ErrSourceForbidden
 		}
+		grant, err := currentSourceGrant(ctx, tx, job.Execution)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO source_token_grants(token_id,execution_id,run_id) VALUES($1,$2,$3)`, row.ID, job.Execution, grant.Run); err != nil {
+			return ErrSourceUnknown
+		}
 		binding, err := s.runSource(ctx, tx, run, "", false, true)
 		if err != nil {
 			return err

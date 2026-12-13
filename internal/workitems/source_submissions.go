@@ -3,7 +3,6 @@ package workitems
 import (
 	"context"
 	"regexp"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -14,6 +13,7 @@ import (
 type SourceLaunch struct {
 	Spec                                           SourceSpec
 	Binding, Execution, Scope, Namespace, FirstRun string
+	WorkflowType, TaskQueue, CurrentRun            string
 }
 
 type SourceSubmission struct {
@@ -52,14 +52,14 @@ var privateWorkflowName = regexp.MustCompile(`^mctl-agents-private-(investigate|
 // by name. An absent Argo object never permits another create.
 func (s *Store) ReserveSourceSubmission(ctx context.Context, launch SourceLaunch) (SourceSubmission, error) {
 	var out SourceSubmission
-	first, err := uuid.Parse(launch.FirstRun)
-	allowed, ok := ctx.Value(sourcePolicyKey{}).(func() bool)
-	if err != nil || first == uuid.Nil || first.String() != launch.FirstRun || !ok || allowed == nil || !allowed() ||
-		!launch.Spec.Valid() || !bindingKey.MatchString(launch.Binding) || launch.Execution == "" || strings.TrimSpace(launch.Namespace) == "" ||
+	first := launch.FirstRun
+	if !validRun(launch.CurrentRun) || !validRunLabel(launch.WorkflowType) || !validRunLabel(launch.TaskQueue) ||
+		!validRun(first) || !grantPolicy(ctx) ||
+		!launch.Spec.Valid() || !bindingKey.MatchString(launch.Binding) || launch.Execution == "" || !validRunLabel(launch.Namespace) ||
 		(launch.Scope != "investigate" && launch.Scope != "implement") {
 		return out, ErrSourceForbidden
 	}
-	err = s.withTx(ctx, "source-job:"+launch.Execution, func(tx pgx.Tx) error {
+	err := s.withTx(ctx, "source-job:"+launch.Execution, func(tx pgx.Tx) error {
 		var live bool
 		err := tx.QueryRow(ctx, `SELECT true FROM work_item_executions e JOIN work_items w ON e.work_item_id=w.id
  WHERE e.id=$1 AND e.work_item_id=$2 `+sourceLiveExecutionSQL+` FOR SHARE OF e,w`, launch.Execution, launch.Spec.Item, launch.Spec.Tenant, launch.Spec.workflow()).Scan(&live)
@@ -100,6 +100,22 @@ func (s *Store) ReserveSourceSubmission(ctx context.Context, launch SourceLaunch
  AND binding_id=$3 AND temporal_namespace=$4 AND first_run=$5`, launch.Execution, launch.Scope, b.ID, launch.Namespace, first).Scan(&out.Workflow)
 		if err != nil {
 			return sourceAccessError(err)
+		}
+		if out.Create && launch.Scope == "investigate" {
+			if launch.CurrentRun != launch.FirstRun {
+				return ErrSourceForbidden
+			}
+			if _, err := tx.Exec(ctx, `INSERT INTO source_run_grants(execution_id,revision,run_id,workflow_type,task_queue)
+         VALUES ($1,1,$2,$3,$4)`, launch.Execution, first, launch.WorkflowType, launch.TaskQueue); err != nil {
+				return ErrSourceUnknown
+			}
+		}
+		active, err := currentSourceGrant(ctx, tx, launch.Execution)
+		if err != nil {
+			return err
+		}
+		if !active.matches(launch) {
+			return ErrSourceForbidden
 		}
 		return nil
 	})

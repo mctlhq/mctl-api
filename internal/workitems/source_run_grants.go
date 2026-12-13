@@ -1,0 +1,220 @@
+package workitems
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"unicode"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+// SourceRunGrant is the metadata read by the trusted Temporal authority.
+// No source locator, execution credential or proposal is returned.
+type SourceRunGrant struct {
+	Route        SourceRunRoute `json:"route"`
+	FirstRun     string         `json:"first_run"`
+	Run          string         `json:"run"`
+	WorkflowType string         `json:"workflow_type"`
+	TaskQueue    string         `json:"task_queue"`
+	SourceDigest string         `json:"source_digest"`
+}
+
+type SourceRunRoute struct {
+	Namespace string `json:"namespace"`
+	Workflow  string `json:"workflow"`
+	JobUID    string `json:"job_uid"`
+}
+
+type sourceGrantHead struct {
+	SourceRunGrant
+	revision int
+	binding  string
+}
+
+func validRun(v string) bool {
+	id, err := uuid.Parse(v)
+	return err == nil && id != uuid.Nil && id.String() == v
+}
+
+func validRunLabel(v string) bool {
+	return len(v) > 0 && len(v) <= 255 && strings.TrimSpace(v) == v && strings.IndexFunc(v, unicode.IsControl) < 0
+}
+
+func (g sourceGrantHead) matches(l SourceLaunch) bool {
+	return g.binding == l.Binding && g.Route.Namespace == l.Namespace && g.FirstRun == l.FirstRun &&
+		g.Run == l.CurrentRun && g.WorkflowType == l.WorkflowType && g.TaskQueue == l.TaskQueue
+}
+
+// The caller holds the execution lock. Validate the entire bounded history
+// so gaps, forks, a tombstone or a mismatched original claim park the job.
+func currentSourceGrant(ctx context.Context, tx pgx.Tx, execution string) (sourceGrantHead, error) {
+	var head sourceGrantHead
+	err := tx.QueryRow(ctx, `SELECT temporal_namespace,first_run::text,binding_id FROM source_submissions
+ WHERE execution_id=$1 AND scope='investigate'`, execution).Scan(&head.Route.Namespace, &head.FirstRun, &head.binding)
+	if err != nil {
+		return sourceGrantHead{}, sourceAccessError(err)
+	}
+	if !validRun(head.FirstRun) || !validRunLabel(head.Route.Namespace) {
+		return sourceGrantHead{}, ErrSourceForbidden
+	}
+	rows, err := tx.Query(ctx, `SELECT revision,coalesce(previous_run::text,''),coalesce(run_id::text,''),workflow_type,task_queue
+ FROM source_run_grants WHERE execution_id=$1 ORDER BY revision LIMIT 18`, execution)
+	if err != nil {
+		return sourceGrantHead{}, ErrSourceUnknown
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n int
+		var previous, run, kind, queue string
+		if err := rows.Scan(&n, &previous, &run, &kind, &queue); err != nil {
+			return sourceGrantHead{}, ErrSourceUnknown
+		}
+		if n != head.revision+1 || n > 17 || previous != head.Run || !validRun(run) {
+			return sourceGrantHead{}, ErrSourceForbidden
+		}
+		if n == 1 {
+			if run != head.FirstRun || !validRunLabel(kind) || !validRunLabel(queue) {
+				return sourceGrantHead{}, ErrSourceForbidden
+			}
+			head.WorkflowType, head.TaskQueue = kind, queue
+		} else if head.WorkflowType != kind || head.TaskQueue != queue {
+			return sourceGrantHead{}, ErrSourceForbidden
+		}
+		head.revision, head.Run = n, run
+	}
+	if rows.Err() != nil {
+		return sourceGrantHead{}, ErrSourceUnknown
+	}
+	if head.revision == 0 {
+		return sourceGrantHead{}, ErrSourceForbidden
+	}
+	return head, nil
+}
+
+func grantPolicy(ctx context.Context) bool {
+	allowed, ok := ctx.Value(sourcePolicyKey{}).(func() bool)
+	return ok && allowed != nil && allowed()
+}
+
+// AdvanceSourceRun requires a launcher-side policy callback that independently
+// verifies the exact successor. A matching first run alone grants nothing.
+func (s *Store) AdvanceSourceRun(ctx context.Context, l SourceLaunch, next string) error {
+	if !validRun(next) || next == l.CurrentRun {
+		return ErrSourceForbidden
+	}
+	return s.changeSourceRun(ctx, l, next)
+}
+
+// RevokeSourceRun revokes the entire chain identified by its immutable pins.
+// A racing successor cannot escape revocation by winning the execution lock.
+func (s *Store) RevokeSourceRun(ctx context.Context, l SourceLaunch) error {
+	return s.changeSourceRun(ctx, l, "")
+}
+
+func (s *Store) changeSourceRun(ctx context.Context, l SourceLaunch, next string) error {
+	if !grantPolicy(ctx) || !l.Spec.Valid() || l.Execution == "" || l.Scope != "investigate" {
+		return ErrSourceForbidden
+	}
+	return sourceError(s.withTx(ctx, "source-job:"+l.Execution, func(tx pgx.Tx) error {
+		g, err := currentSourceGrant(ctx, tx, l.Execution)
+		if err != nil {
+			return err
+		}
+		if next == "" {
+			// Authorization is for revoking this whole execution.
+			l.CurrentRun = g.Run
+		}
+		if !g.matches(l) {
+			return ErrSourceForbidden
+		}
+		b, err := lockedSource(ctx, tx, l.Binding)
+		if err != nil {
+			return err
+		}
+		if b.SourceSpec != l.Spec {
+			return ErrSourceForbidden
+		}
+		if next != "" {
+			if g.revision >= 17 {
+				return ErrSourceForbidden
+			}
+			if err := checkGrantExecution(ctx, tx, b, l.Execution); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO source_run_grants(execution_id,revision,previous_run,run_id,workflow_type,task_queue)
+ VALUES($1,$2,$3,NULLIF($4::text,'')::uuid,$5,$6) ON CONFLICT DO NOTHING`, l.Execution, g.revision+1, g.Run, next, g.WorkflowType, g.TaskQueue)
+		if err != nil {
+			return ErrSourceUnknown
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrSourceForbidden
+		}
+		return nil
+	}))
+}
+
+func checkGrantExecution(ctx context.Context, tx pgx.Tx, b SourceBinding, execution string) error {
+	var live bool
+	if err := tx.QueryRow(ctx, `SELECT true FROM work_item_executions e JOIN work_items w ON e.work_item_id=w.id
+ WHERE e.id=$1 AND e.work_item_id=$2 `+sourceLiveExecutionSQL+` FOR SHARE OF e,w`, execution, b.Item, b.Tenant, b.workflow()).Scan(&live); err != nil {
+		return sourceAccessError(err)
+	}
+	return checkSourceHistory(ctx, tx, b)
+}
+
+// SourceRunForJob is restricted to the authenticated investigation authority.
+// Recheck the job's independent policy before and after reading the grant.
+func (s *Store) SourceRunForJob(ctx context.Context, spec SourceSpec, job SourceJob, run string) (SourceRunGrant, error) {
+	var out SourceRunGrant
+	if !grantPolicy(ctx) || !spec.Valid() || !job.Valid() || job.Scope != "investigate" || !validRun(run) {
+		return out, ErrSourceForbidden
+	}
+	err := s.withTx(ctx, "source-job:"+job.Execution, func(tx pgx.Tx) error {
+		g, err := currentSourceGrant(ctx, tx, job.Execution)
+		if err != nil {
+			return err
+		}
+		if g.Run != run {
+			return ErrSourceForbidden
+		}
+		var ok bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM source_jobs j JOIN source_submissions sub USING(execution_id,scope)
+ WHERE j.execution_id=$1 AND j.scope=$2 AND j.item_id=$3 AND sub.workflow=$4 AND j.workflow_uid=$5 AND j.pod_uid=$6`,
+			job.Execution, job.Scope, spec.Item, job.Workflow, job.WorkflowUID, job.PodUID).Scan(&ok); err != nil {
+			return sourceAccessError(err)
+		}
+		b, err := lockedSource(ctx, tx, g.binding)
+		if err != nil {
+			return err
+		}
+		if b.SourceSpec != spec {
+			return ErrSourceForbidden
+		}
+		if err := checkGrantExecution(ctx, tx, b, job.Execution); err != nil {
+			return err
+		}
+		out = g.SourceRunGrant
+		out.Route.Workflow = spec.workflow()
+		out.Route.JobUID = job.PodUID
+		out.SourceDigest = sourceRunFingerprint(b, job.Execution)
+		return nil
+	})
+	if err != nil {
+		return SourceRunGrant{}, sourceError(err)
+	}
+	if !grantPolicy(ctx) {
+		return SourceRunGrant{}, ErrSourceForbidden
+	}
+	return out, nil
+}
+
+// Same ordered, compact JSON string array as private_execution.source_fingerprint.
+func sourceRunFingerprint(b SourceBinding, execution string) string {
+	data, _ := json.Marshal([]string{b.IssueURL, b.Item, execution, b.ID, b.SHA})
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
