@@ -128,6 +128,8 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  FROM source_proposals p JOIN source_bindings b ON b.id=p.binding_id
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM agent_run_tokens
  WHERE work_item_id<>'' AND execution_id<>''
+ UNION ALL SELECT 'i:'||work_item_id,'e:'||(detail->>'execution_id') FROM work_item_events
+ WHERE kind IN ('execution_attached','resumed') AND detail->>'execution_id'<>''
  UNION ALL SELECT 'e:'||execution_id,'w:'||lower(engine_run) FROM execution_provenance WHERE engine='temporal'
  UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
@@ -217,7 +219,15 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
  AND NOT EXISTS (SELECT 1 FROM agent_run_tokens t JOIN work_item_executions e ON e.id=t.execution_id
  WHERE e.work_item_id=$1 AND t.work_item_id<>$1)
  AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN execution_provenance p ON p.execution_id=e.id
- WHERE e.work_item_id=$1 AND (p.engine<>e.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)))
+ WHERE e.work_item_id=$1 AND (p.engine<>e.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)
+ OR p.parent_execution_id<>e.resumed_from_execution_id))
+ AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN work_item_executions parent ON parent.id=e.resumed_from_execution_id
+ WHERE e.work_item_id=$1 AND (parent.work_item_id<>e.work_item_id OR parent.attempt>=e.attempt))
+ AND NOT EXISTS (SELECT 1 FROM (
+ SELECT e.attempt,lag(e.attempt) OVER (ORDER BY ev.seq) AS previous
+ FROM work_item_events ev JOIN work_item_executions e ON e.id=ev.detail->>'execution_id'
+ WHERE ev.work_item_id=$1 AND ev.kind IN ('execution_attached','resumed')
+ ) ordered WHERE previous>=attempt)
  FROM work_item_executions WHERE work_item_id=$1`, item).Scan(&valid)
 	if err != nil || !valid {
 		return ErrSourceUnknown
@@ -225,11 +235,32 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
 	return nil
 }
 
-func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
+// The same provenance must authorize both routing decisions. A missing
+// execution cannot turn a private workflow into a public one.
+func checkRouteHistory(ctx context.Context, q sourceQuery, item, execution, workflow string) error {
+	var items []string
+	var drift bool
+	err := q.QueryRow(ctx, sourceRouteLinks+`SELECT
+ ARRAY(SELECT substr(node,3) FROM route WHERE starts_with(node,'i:')),
+ EXISTS(SELECT 1 FROM execution_provenance p LEFT JOIN work_item_executions e ON e.id=p.execution_id
+ WHERE 'e:'||p.execution_id IN (SELECT node FROM route)
+ AND (e.id IS NULL OR e.engine<>p.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)))`, item, execution, workflow).Scan(&items, &drift)
+	if err != nil || drift {
+		return ErrSourceUnknown
+	}
+	for _, id := range items {
+		if err := checkSourceAttempts(ctx, q, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkPrivateRoute(ctx context.Context, q sourceQuery, spec SourceSpec) error {
 	if _, err := sourceSchema(ctx, q, true); err != nil {
 		return err
 	}
-	if err := checkSourceAttempts(ctx, q, spec.Item); err != nil {
+	if err := checkRouteHistory(ctx, q, spec.Item, "", spec.workflow()); err != nil {
 		return err
 	}
 	var occupied, drift bool
@@ -243,9 +274,6 @@ func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
  WHERE 'e:'||p.execution_id IN (SELECT node FROM route)
  AND (b.item_id<>$1 OR b.issue_url<>$4 OR b.record->>'work_item_id' IS DISTINCT FROM $1
  OR b.record->>'issue_url' IS DISTINCT FROM $4))
- OR EXISTS (SELECT 1 FROM execution_provenance p LEFT JOIN work_item_executions e ON e.id=p.execution_id
- WHERE p.engine='temporal' AND 'e:'||p.execution_id IN (SELECT node FROM route)
- AND (e.id IS NULL OR e.engine<>p.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)))
  OR EXISTS(SELECT 1 FROM route WHERE starts_with(node,'i:') AND node<>'i:'||$1
  AND NOT EXISTS (SELECT 1 FROM work_item_executions WHERE engine='temporal' AND 'i:'||work_item_id=node
  AND lower(split_part(engine_ref,'#',1))=lower($3)))`, spec.Item, "", spec.workflow(), spec.IssueURL).Scan(&occupied, &drift)
@@ -294,6 +322,9 @@ func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, wo
 	}
 	if private {
 		return ErrSourceForbidden
+	}
+	if err := checkRouteHistory(ctx, q, item, execution, workflow); err != nil {
+		return err
 	}
 	return verifyRouteGrants(ctx, q, item, execution, workflow, nil)
 }

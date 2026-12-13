@@ -997,4 +997,39 @@ func TestSourceMovedExecution(t *testing.T) {
 	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
 		t.Error("bound moved workflow")
 	}
+	if err := f.s.DispatchPublicApproval(ctx, spec.workflow(), true, func() error { t.Error("signalled moved workflow"); return nil }); err == nil {
+		t.Error("ignored provenance on dispatch")
+	}
+}
+
+func TestSourceAttemptOrder(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: f.spec.Item, Engine: EngineTemporal, EngineRef: f.wf + "#request", Phase: PhaseSucceeded}
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.EngineRef = f.wf + "#next"
+	in.Phase = PhaseRunning
+	e, _, err := f.s.AttachExecution(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []struct {
+		id      string
+		attempt int
+	}{{e.ID, 3}, {f.run.Execution, 2}, {e.ID, 1}} {
+		if _, err := f.s.pool.Exec(ctx, "UPDATE work_item_executions SET attempt=$2 WHERE id=$1", v.id, v.attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := checkSourceAttempts(ctx, f.s.pool, f.spec.Item); err == nil {
+		t.Error("ignored event ordering")
+	}
+	if _, err := f.s.pool.Exec(ctx, "UPDATE work_item_executions SET resumed_from_execution_id=$2 WHERE id=$1", e.ID, f.run.Execution); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkSourceAttempts(ctx, f.s.pool, f.spec.Item); err == nil {
+		t.Error("ignored future parent")
+	}
 }
