@@ -19,7 +19,8 @@ import (
 )
 
 // metaSpanContext returns the remote span context carried by a tools/call
-// request's _meta (traceparent / tracestate), or false when absent or invalid.
+// request's _meta traceparent, or false when absent or invalid. _meta
+// tracestate is ignored: it is free caller text that would be exported.
 func metaSpanContext(req mcplib.CallToolRequest) (trace.SpanContext, bool) {
 	if req.Params.Meta == nil {
 		return trace.SpanContext{}, false
@@ -29,9 +30,6 @@ func metaSpanContext(req mcplib.CallToolRequest) (trace.SpanContext, bool) {
 		return trace.SpanContext{}, false
 	}
 	carrier := propagation.MapCarrier{"traceparent": tp}
-	if ts, ok := req.Params.Meta.AdditionalFields["tracestate"].(string); ok {
-		carrier["tracestate"] = ts
-	}
 	ctx := propagation.TraceContext{}.Extract(context.Background(), carrier)
 	sc := trace.SpanContextFromContext(ctx)
 	return sc, sc.IsValid()

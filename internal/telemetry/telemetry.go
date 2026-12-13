@@ -1,6 +1,6 @@
 // Package telemetry wires vendor-neutral OpenTelemetry tracing: W3C trace
-// context propagation is always on (baggage is not propagated), and spans are exported over OTLP/HTTP only
-// when an OTEL_EXPORTER_OTLP_* endpoint is configured. With no endpoint (or
+// context propagation is always on (baggage and incoming tracestate are not
+// propagated), and spans are exported over OTLP/HTTP only when an OTEL_EXPORTER_OTLP_* endpoint is configured. With no endpoint (or
 // OTEL_SDK_DISABLED=true) no exporter exists and no network I/O happens, but
 // trace ids are still generated and propagated so they can be stored and
 // returned.
@@ -64,10 +64,10 @@ func Setup(ctx context.Context, cfg Config) (*Result, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	// Trace context only. Baggage is deliberately not propagated: nothing here
-	// reads it, and a global Baggage propagator would copy whatever a caller
-	// sent onto outbound requests.
-	otel.SetTextMapPropagator(propagation.TraceContext{})
+	// Trace context only, without tracestate. Baggage and tracestate are free
+	// caller text that nothing here reads: propagating them would copy it onto
+	// outbound requests, and tracestate is also exported with every span.
+	otel.SetTextMapPropagator(statelessTraceContext{})
 
 	name := cfg.ServiceName
 	if name == "" {
@@ -107,6 +107,18 @@ func Setup(ctx context.Context, cfg Config) (*Result, error) {
 	otel.SetTracerProvider(tp)
 	otel.SetErrorHandler(newRateLimitedErrorHandler(time.Minute))
 	return &Result{Exporting: exporting, Provider: tp, Shutdown: tp.Shutdown}, nil
+}
+
+// statelessTraceContext is W3C trace context that drops an incoming
+// tracestate: the caller is untrusted.
+type statelessTraceContext struct{ propagation.TraceContext }
+
+func (p statelessTraceContext) Extract(ctx context.Context, carrier propagation.TextMapCarrier) context.Context {
+	ctx = p.TraceContext.Extract(ctx, carrier)
+	if sc := trace.SpanContextFromContext(ctx); sc.IsRemote() && sc.TraceState().Len() > 0 {
+		ctx = trace.ContextWithRemoteSpanContext(ctx, sc.WithTraceState(trace.TraceState{}))
+	}
+	return ctx
 }
 
 type rateLimitedErrorHandler struct {

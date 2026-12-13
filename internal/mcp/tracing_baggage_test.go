@@ -6,15 +6,16 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mctlhq/mctl-api/internal/telemetry"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 )
 
-// Baggage sent by a caller must not be re-sent on outbound calls (loopback
-// REST, mctl-support): it is arbitrary caller-controlled data. Runs with the
+// Baggage and tracestate sent by a caller must not be re-sent on outbound calls
+// (loopback REST, mctl-support): it is arbitrary caller-controlled data. Runs with the
 // propagator telemetry.Setup installs, behind otelhttp as in the router.
-func TestCallerBaggageIsNotForwarded(t *testing.T) {
+func TestCallerBaggageAndTracestateAreNotForwarded(t *testing.T) {
 	oldTP, oldProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	defer func() { otel.SetTracerProvider(oldTP); otel.SetTextMapPropagator(oldProp) }()
 	res, err := telemetry.Setup(context.Background(), telemetry.Config{Getenv: func(string) string { return "" }})
@@ -41,12 +42,32 @@ func TestCallerBaggageIsNotForwarded(t *testing.T) {
 	in := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 	in.Header.Set("traceparent", "00-"+httpTID+"-00f067aa0ba902b7-01")
 	in.Header.Set("baggage", "injected=SENTINEL")
+	in.Header.Set("tracestate", "vendor=SENTINEL")
 	h.ServeHTTP(httptest.NewRecorder(), in)
 
 	if got := out.Get("baggage"); got != "" {
 		t.Fatalf("caller baggage forwarded: %q", got)
 	}
+	if got := out.Get("tracestate"); got != "" {
+		t.Fatalf("caller tracestate forwarded: %q", got)
+	}
 	if got := out.Get("traceparent"); len(got) < 35 || got[3:35] != httpTID {
 		t.Fatalf("trace context not propagated: %q", got)
+	}
+}
+
+// The _meta carrier is caller input too: its tracestate must not reach spans.
+func TestMetaTracestateIsIgnored(t *testing.T) {
+	var req mcplib.CallToolRequest
+	req.Params.Meta = &mcplib.Meta{AdditionalFields: map[string]any{
+		"traceparent": "00-" + httpTID + "-00f067aa0ba902b7-01",
+		"tracestate":  "vendor=SENTINEL",
+	}}
+	sc, ok := metaSpanContext(req)
+	if !ok || sc.TraceID().String() != httpTID {
+		t.Fatalf("_meta traceparent not used: %v %s", ok, sc.TraceID())
+	}
+	if got := sc.TraceState().String(); got != "" {
+		t.Fatalf("_meta tracestate kept: %q", got)
 	}
 }

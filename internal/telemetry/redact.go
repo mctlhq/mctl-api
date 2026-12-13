@@ -7,19 +7,29 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-// droppedKeys are attributes that instrumentation libraries (otelhttp) add on
-// their own and that must not leave the process: they identify the caller
-// (address, user agent) or repeat ids and arbitrary caller text (raw path).
-// The route pattern stays available as http.route and the span name.
-var droppedKeys = map[attribute.Key]bool{
-	"client.address":       true,
-	"network.peer.address": true,
-	"network.peer.port":    true,
-	"user_agent.original":  true,
-	"url.path":             true,
-}
+// exportedKeys are the only span attribute keys that leave the process. It is
+// an allowlist because instrumentation libraries (otelhttp) add attributes on
+// their own that carry caller data (address, user agent, raw path, Host
+// header, unknown method), and an upgrade can add more. An attribute added to
+// a span in this module must be listed here (or in AllowedKeys) to be exported.
+var exportedKeys = func() map[attribute.Key]bool {
+	keys := map[attribute.Key]bool{
+		"http.request.method":       true,
+		"http.route":                true,
+		"http.response.status_code": true,
+		"http.request.body.size":    true,
+		"http.response.body.size":   true,
+		"url.scheme":                true,
+		"network.protocol.version":  true,
+		"bridge.claimed":            true,
+	}
+	for _, k := range AllowedKeys() {
+		keys[attribute.Key(k)] = true
+	}
+	return keys
+}()
 
-// redactingExporter removes droppedKeys from every span before export.
+// redactingExporter removes all other attributes from every span before export.
 type redactingExporter struct{ sdktrace.SpanExporter }
 
 func (e redactingExporter) ExportSpans(ctx context.Context, spans []sdktrace.ReadOnlySpan) error {
@@ -36,7 +46,7 @@ func (s redactedSpan) Attributes() []attribute.KeyValue {
 	in := s.ReadOnlySpan.Attributes()
 	out := make([]attribute.KeyValue, 0, len(in))
 	for _, a := range in {
-		if !droppedKeys[a.Key] {
+		if exportedKeys[a.Key] {
 			out = append(out, a)
 		}
 	}

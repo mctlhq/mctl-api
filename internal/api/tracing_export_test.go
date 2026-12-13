@@ -12,10 +12,12 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/mctlhq/mctl-api/internal/telemetry"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Checks the bytes that actually leave the process: no client address, user
-// agent, raw path, query, header or panic value in an exported span.
+// agent, raw path, query, header, Host, method, tracestate, unlisted attribute
+// or panic value in an exported span.
 func TestExportedSpansCarryNoCallerData(t *testing.T) {
 	var (
 		mu   sync.Mutex
@@ -50,7 +52,17 @@ func TestExportedSpansCarryNoCallerData(t *testing.T) {
 	req.Header.Set("User-Agent", "SENTINEL-agent")
 	req.Header.Set("Authorization", "Bearer SENTINEL-token")
 	req.Header.Set("baggage", "k=SENTINEL-baggage")
+	req.Header.Set("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	req.Header.Set("tracestate", "vendor=SENTINEL-tracestate")
+	req.Host = "SENTINEL-host"
 	r.ServeHTTP(httptest.NewRecorder(), req)
+
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("SENTINELMETHOD", "/things/1", nil))
+
+	_, listed := telemetry.Tracer().Start(context.Background(), "listed")
+	listed.SetAttributes(attribute.Int("bridge.claimed", 1), telemetry.ToolName("a-tool"),
+		attribute.String("unlisted.attribute", "SENTINEL-unlisted"))
+	listed.End()
 
 	func() {
 		defer func() { _ = recover() }()
@@ -65,13 +77,15 @@ func TestExportedSpansCarryNoCallerData(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	body := sent.String()
-	for _, want := range []string{"GET /things/{id}", "http.route", "http.response.status_code", "panicking"} {
+	for _, want := range []string{"GET /things/{id}", "HTTP request", "http.route", "http.response.status_code",
+		"bridge.claimed", "mctl.tool.name", "panicking"} {
 		if !bytes.Contains([]byte(body), []byte(want)) {
 			t.Errorf("export is missing %q", want)
 		}
 	}
 	for _, bad := range []string{"SENTINEL", "198.51.100.77", "203.0.113.99",
-		"client.address", "network.peer.address", "network.peer.port", "user_agent.original", "url.path"} {
+		"client.address", "network.peer.address", "network.peer.port", "user_agent.original", "url.path",
+		"server.address", "server.port", "http.request.method_original", "unlisted.attribute"} {
 		if bytes.Contains([]byte(body), []byte(bad)) {
 			t.Errorf("export contains %q", bad)
 		}
