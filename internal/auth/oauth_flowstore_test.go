@@ -14,12 +14,15 @@ import (
 )
 
 // The writer omits Resource for the default API resource and writes it as a
-// non-empty string otherwise; both decode as written.
+// non-empty string otherwise; both decode as written. Only top-level members
+// count towards a duplicate.
 func TestDecodeCodeEntryStoredResource(t *testing.T) {
 	const valid = `{"ClientID":"c","RedirectURI":"https://client.example/cb","CodeChallenge":"ch"`
 	for payload, want := range map[string]string{
 		valid + `}`: "",
 		valid + `,"Resource":"https://bridge.fixture.invalid/mcp"}`: "https://bridge.fixture.invalid/mcp",
+		valid + `,"resource":"https://bridge.fixture.invalid/mcp"}`: "https://bridge.fixture.invalid/mcp",
+		valid + `,"Other":{"Resource":"a","resource":"b"}}`:         "",
 	} {
 		e, err := decodeCodeEntry([]byte(payload))
 		if err != nil || e.Resource != want {
@@ -433,6 +436,18 @@ func TestTakeCodeMalformedEntryIsAFailedRead(t *testing.T) {
 		valid + `"Resource":{}}`,
 		valid + `"resource":null}`,
 		valid + `"Resource":"https://bridge.fixture.invalid/mcp","Resource":null}`,
+		// Two Resource members, whatever their values, order or spelling.
+		valid + `"Resource":"https://a.fixture.invalid/mcp","Resource":"https://a.fixture.invalid/mcp"}`,
+		valid + `"Resource":"https://a.fixture.invalid/mcp","Resource":"https://b.fixture.invalid/mcp"}`,
+		valid + `"Resource":null,"Resource":"https://a.fixture.invalid/mcp"}`,
+		valid + `"Resource":"","Resource":"https://a.fixture.invalid/mcp"}`,
+		valid + `"resource":"https://a.fixture.invalid/mcp","Resource":"https://b.fixture.invalid/mcp"}`,
+		valid + `"Resource":"https://a.fixture.invalid/mcp","RESOURCE":"https://b.fixture.invalid/mcp"}`,
+		valid + `"Resource":"https://a.fixture.invalid/mcp","rEsOuRcE":null}`,
+		// The second name spelled with a JSON escape (\x5c is a backslash).
+		valid + `"Resource":"https://a.fixture.invalid/mcp",` + "\"\x5cu0052esource\":\"https://b.fixture.invalid/mcp\"}",
+		valid + `"Resource":"https://a.fixture.invalid/mcp","Re` + "ſ" + `ource":"https://b.fixture.invalid/mcp"}`,
+		`{"Resource":"https://a.fixture.invalid/mcp",` + valid[1:] + `"resource":"https://b.fixture.invalid/mcp"}`,
 	} {
 		for _, path := range []string{"take", "take-if"} {
 			t.Run(path+" "+strings.ReplaceAll(payload, "/", "_"), func(t *testing.T) {

@@ -1728,25 +1728,55 @@ func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(aut
 // has (JSON null, {}, or a null client, redirect URI or PKCE challenge), is
 // a failed read, not a code: the token endpoint requires a redirect_uri and
 // a code_verifier, so a code without them was never one it could redeem.
-// The writer omits Resource for the default API resource, so a Resource that
-// is present must be a non-empty string: a null would otherwise decode as
-// the default.
+// The writer omits Resource for the default API resource and writes it once
+// otherwise, so a Resource that is present must be a single non-empty string:
+// a null would otherwise decode as the default, and of two the last would
+// silently win.
 func decodeCodeEntry(p []byte) (authCodeEntry, error) {
 	var e authCodeEntry
 	if err := decodeFlow(flowstore.KindCode, p, &e); err != nil {
 		return authCodeEntry{}, err
 	}
-	var stored struct{ Resource json.RawMessage }
-	if err := decodeFlow(flowstore.KindCode, p, &stored); err != nil {
-		return authCodeEntry{}, err
+	resource, err := storedResource(p)
+	if err != nil {
+		return authCodeEntry{}, fmt.Errorf("decode %s: %w", flowstore.KindCode, err)
 	}
-	if stored.Resource != nil && (e.Resource == "" || string(stored.Resource) == "null") {
+	if resource != nil && (e.Resource == "" || string(resource) == "null") {
 		return authCodeEntry{}, fmt.Errorf("decode %s: malformed resource", flowstore.KindCode)
 	}
 	if e.ClientID == "" || e.RedirectURI == "" || e.CodeChallenge == "" {
 		return authCodeEntry{}, fmt.Errorf("decode %s: entry lacks a client, redirect URI or PKCE challenge", flowstore.KindCode)
 	}
 	return e, nil
+}
+
+// storedResource returns the raw value of the Resource member of the JSON
+// object p, nil if it has none, and an error if it has more than one. Names
+// are matched as encoding/json matches them to a field, ignoring case. p must
+// already have decoded into a struct.
+func storedResource(p []byte) (json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(p))
+	if _, err := dec.Token(); err != nil { // the opening brace
+		return nil, err
+	}
+	var resource json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		if name, ok := key.(string); ok && strings.EqualFold(name, "Resource") {
+			if resource != nil {
+				return nil, errors.New("duplicate resource")
+			}
+			resource = value
+		}
+	}
+	return resource, nil
 }
 
 // flowStoreTimeout bounds one shared-store round trip on the sign-in path.
