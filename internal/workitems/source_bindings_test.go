@@ -492,6 +492,15 @@ func TestSourceOrphanGrant(t *testing.T) {
 	in.WorkItemID = spec.Item
 	in.Target = "fixture/restore"
 	a := createApproval(t, f.s, in)
+	if _, found, err := f.s.SourceIndex(ctx, spec); err != nil || found {
+		t.Fatalf("unrelated valid grant: %v", err)
+	}
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET target='other' WHERE id=$1", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceUnknown {
+		t.Errorf("drifted target: %v", err)
+	}
 	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET target=$2,state='approved',decided_at=now() WHERE id=$1", a.ID, SourceTarget("sb_0000000000000000", 1)); err != nil {
 		t.Fatal(err)
 	}

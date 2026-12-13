@@ -74,23 +74,9 @@ func (b SourceBinding) sealed() ([]byte, string) {
 	return data, fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 }
 
-// A surviving private grant is evidence of prior occupation even if a
-// restore lost the binding and its tombstone. Never treat it as a free slot.
-func sourceOccupation(ctx context.Context, q querier, spec SourceSpec) error {
-	var orphan bool
-	err := q.QueryRow(ctx, `SELECT EXISTS(
- SELECT 1 FROM action_approval_requests a
- LEFT JOIN work_item_executions e ON e.id=a.execution_id
- WHERE starts_with(a.target,'source:')
- AND (a.work_item_id=$1 OR e.work_item_id=$1 OR
- (e.engine='temporal' AND (e.engine_ref=$2 OR starts_with(e.engine_ref,$2||'#'))))
- AND NOT EXISTS (SELECT 1 FROM source_bindings b WHERE b.id=split_part(a.target,':',2)
- AND b.item_id=a.work_item_id AND b.item_id=$1 AND lower(b.issue_url)=lower($3))
- )`, spec.Item, spec.workflow(), spec.IssueURL).Scan(&orphan)
-	if err != nil || orphan {
-		return ErrSourceUnknown
-	}
-	return nil
+type sourceQuery interface {
+	querier
+	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
 // BindSource receives the live repository identities and resolved branch SHA
@@ -194,12 +180,15 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 // A surviving grant may identify the source through any one of these links.
 const linkedApprovals = ` FROM action_approval_requests
  WHERE (work_item_id=$2 OR starts_with(target,'source:'||$1||':')
- OR execution_id IN (SELECT id FROM work_item_executions WHERE work_item_id=$2))`
+ OR execution_id IN (SELECT id FROM work_item_executions WHERE work_item_id=$2
+ OR (engine='temporal' AND (lower(engine_ref)=lower($3) OR starts_with(lower(engine_ref),lower($3)||'#')))))`
 
 const relatedSourceGrants = linkedApprovals + " AND starts_with(target,'source:')"
 
-func verifySourceGrants(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
-	rows, err := tx.Query(ctx, "SELECT "+actionApprovalColumns+linkedApprovals, b.ID, b.Item)
+// With no binding ID, any private grant or damaged linked intent
+// contradicts a free slot. Use the same evidence for lookup and admission.
+func verifySourceGrants(ctx context.Context, tx sourceQuery, b SourceBinding) error {
+	rows, err := tx.Query(ctx, "SELECT "+actionApprovalColumns+linkedApprovals, b.ID, b.Item, b.workflow())
 	if err != nil {
 		return ErrSourceUnknown
 	}
@@ -219,7 +208,7 @@ func verifySourceGrants(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
 		if !IsSourceTarget(a.Target) {
 			continue
 		}
-		if a.ActionKind != "mctl-agents-approve" || a.WorkItemID != b.Item || !strings.HasPrefix(a.Target, "source:"+b.ID+":") || !a.ExpiresAt.After(a.CreatedAt) {
+		if b.ID == "" || a.ActionKind != "mctl-agents-approve" || a.WorkItemID != b.Item || !strings.HasPrefix(a.Target, "source:"+b.ID+":") || !a.ExpiresAt.After(a.CreatedAt) {
 			return ErrSourceUnknown
 		}
 		if a.State == ApprovalPending {
@@ -682,7 +671,7 @@ func (s *Store) SourceIndex(ctx context.Context, spec SourceSpec) (string, bool,
 
 // Consult both the indexes and the sealed identity. Neither a drifted
 // index nor an ambiguous match can establish a free slot or a valid ID.
-func sourceIndex(ctx context.Context, q querier, spec SourceSpec, number int64) (string, bool, error) {
+func sourceIndex(ctx context.Context, q sourceQuery, spec SourceSpec, number int64) (string, bool, error) {
 	var id string
 	var count int
 	err := q.QueryRow(ctx, `SELECT id,count(*) OVER() FROM source_bindings
@@ -691,7 +680,7 @@ func sourceIndex(ctx context.Context, q querier, spec SourceSpec, number int64) 
  OR (record->>'issue_repo_id'=$3::bigint::text AND split_part(record->>'issue_url','/',7)=$4::bigint::text)
  LIMIT 1`, spec.IssueURL, spec.Item, spec.IssueRepoID, number).Scan(&id, &count)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, sourceOccupation(ctx, q, spec)
+		return "", false, verifySourceGrants(ctx, q, SourceBinding{SourceSpec: spec})
 	}
 	if err != nil || count != 1 {
 		return "", false, ErrSourceUnknown
