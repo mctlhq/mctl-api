@@ -173,7 +173,7 @@ func TestSourceDecisionPage(t *testing.T) {
 			if rec := request(user, "GET", "/source-binding", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), id) {
 				t.Fatalf("binding read %d %s", rec.Code, rec.Body)
 			}
-			files := map[string][]byte{"requirements.md": []byte("\n---\r\n<script>canary</script>"), "design.md": {}, "tasks.md": []byte("do work")}
+			files := map[string][]byte{"requirements.md": []byte("\n---\r\n<script>canary</script>file.\u202etxt.exe\u202c"), "design.md": {}, "tasks.md": []byte("do work")}
 			digest := proposalcontent.Digest(files)
 			payload := map[string]any{"files": files, "base_version": 0, "content_digest": digest}
 			if rec := request(user, "POST", proposal, payload); rec.Code != 201 {
@@ -211,6 +211,9 @@ func TestSourceDecisionPage(t *testing.T) {
 			}
 			if page.Code != 200 || !strings.Contains(page.Body.String(), "&lt;script&gt;canary") || strings.Contains(page.Body.String(), "<script>canary") {
 				t.Fatalf("private page %d %s", page.Code, page.Body)
+			}
+			if strings.ContainsAny(page.Body.String(), "\u202e\u202c") || !strings.Contains(page.Body.String(), `file.\u202etxt.exe\u202c`) {
+				t.Fatal("unsafe direction controls in preview")
 			}
 			if !strings.Contains(page.Body.String(), "<pre><code>\n---") || !strings.Contains(page.Body.String(), `\n---\r\n`) {
 				t.Fatal("file boundaries or CRLF hidden")

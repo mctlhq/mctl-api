@@ -342,6 +342,22 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 {{if .Findings}}<ul>{{range .Findings}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
 {{end}}`)
 
+// Escape untrusted formatting characters (including bidi overrides) in
+// the primary preview. Preserve printable Unicode and real line boundaries.
+// Literal backslashes are quoted so typed escape sequences stay distinct.
+func sourcePreview(data []byte) string {
+	var preview strings.Builder
+	for line := range strings.SplitAfterSeq(string(data), "\n") {
+		text, lf := strings.CutSuffix(line, "\n")
+		quoted := strconv.Quote(text)
+		preview.WriteString(quoted[1 : len(quoted)-1])
+		if lf {
+			preview.WriteByte('\n')
+		}
+	}
+	return preview.String()
+}
+
 type sourceDocument struct{ Name, Text, Escaped string }
 type decidePageData struct {
 	Private []sourceDocument
@@ -660,7 +676,7 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		}
 		for _, name := range proposalcontent.Names() {
 			if data, ok := version.Files[name]; ok {
-				documents = append(documents, sourceDocument{name, string(data), strconv.QuoteToASCII(string(data))})
+				documents = append(documents, sourceDocument{name, sourcePreview(data), strconv.QuoteToASCII(string(data))})
 			}
 		}
 		message = "This records a decision on the private version shown below. No implementation is dispatched."

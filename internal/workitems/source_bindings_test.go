@@ -280,3 +280,55 @@ func TestSourceReviewExpiresWhileWaiting(t *testing.T) {
 		t.Fatal("expired while waiting but content was returned")
 	}
 }
+
+func TestSourceRunIsolation(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	p := f.write(t, 0)
+	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: f.spec.Item, Engine: EngineTemporal, EngineRef: f.wf + "#request", Phase: PhaseSucceeded}
+	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	in.EngineRef = f.wf + "#next"
+	in.Phase = PhaseRunning
+	next, _, err := f.s.AttachExecution(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, err := f.s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: next.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := f.run
+	r.Token = token.ID
+	r.Execution = next.ID
+	if _, err := f.s.ResolveSource(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []int64{0, 1} {
+		if got, err := f.s.ReadProposal(ctx, r, f.id, v); err != ErrSourceForbidden || got.Files != nil {
+			t.Error("other execution read content")
+		}
+	}
+	if _, err := f.s.WriteProposal(ctx, r, f.id, 1, p.Files, p.Digest); err != ErrSourceForbidden {
+		t.Error("other execution superseded content")
+	}
+}
+
+func TestSourceRunExpiresAtLock(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	p := f.write(t, 0)
+	// The database sees a live token. The store clock at the point of
+	// authorization after locking sees that the deadline has passed.
+	f.s.now = func() time.Time { return time.Now().Add(7 * 24 * time.Hour) }
+	if got, err := f.s.ResolveSource(ctx, f.run); err != ErrSourceForbidden || got.ID != "" {
+		t.Error("released binding")
+	}
+	if got, err := f.s.ReadProposal(ctx, f.run, f.id, 1); err != ErrSourceForbidden || got.Files != nil {
+		t.Error("released content")
+	}
+	if _, err := f.s.WriteProposal(ctx, f.run, f.id, 1, p.Files, p.Digest); err != ErrSourceForbidden {
+		t.Error("published with expired token")
+	}
+}

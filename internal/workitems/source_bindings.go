@@ -203,7 +203,7 @@ type ProposalRun struct {
 	Spec                          SourceSpec
 }
 
-func authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r ProposalRun, write bool) error {
+func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r ProposalRun, write bool) error {
 	if b.SourceSpec != r.Spec || b.Item != r.Item || r.Execution == "" || r.Token == "" {
 		return ErrSourceForbidden
 	}
@@ -219,11 +219,26 @@ func authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r ProposalRun
 	var ok bool
 	err := tx.QueryRow(ctx, `SELECT true FROM agent_run_tokens t JOIN work_item_executions e ON t.execution_id=e.id
  JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$1 AND t.execution_id=$2 AND t.work_item_id=$3
- AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL AND t.expires_at>clock_timestamp()
+ AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL
  AND w.tenant=$6 AND w.state IN ('active','waiting') AND e.engine='temporal'
  AND (e.engine_ref=$7 OR left(e.engine_ref,length($7)+1)=$7||'#') AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, b.Tenant, b.workflow()).Scan(&ok)
 	if err != nil {
 		return sourceAccessError(err)
+	}
+	return s.checkSourceDeadline(ctx, tx, r.Token)
+}
+
+// PostgreSQL may evaluate WHERE before waiting for a row lock. Sample
+// both clocks in a separate statement after all locks have been acquired,
+// and once more before releasing content or committing a publication.
+// The token is still locked FOR SHARE, so its identity cannot change.
+func (s *Store) checkSourceDeadline(ctx context.Context, tx pgx.Tx, token string) error {
+	var expires, dbNow time.Time
+	if err := tx.QueryRow(ctx, "SELECT expires_at,clock_timestamp() FROM agent_run_tokens WHERE id=$1 AND revoked_at IS NULL", token).Scan(&expires, &dbNow); err != nil {
+		return sourceAccessError(err)
+	}
+	if !dbNow.Before(expires) || !s.now().Before(expires) {
+		return ErrSourceForbidden
 	}
 	return nil
 }
@@ -259,7 +274,7 @@ func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, bas
 		if err != nil {
 			return err
 		}
-		if err := authorizeRun(ctx, tx, b, r, true); err != nil {
+		if err := s.authorizeRun(ctx, tx, b, r, true); err != nil {
 			return err
 		}
 		var head int64
@@ -274,6 +289,9 @@ func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, bas
 			if err != nil {
 				return err
 			}
+			if p.Execution != r.Execution {
+				return ErrSourceForbidden
+			}
 			if p.Status == "accepted" {
 				return ErrSourceConflict
 			}
@@ -283,7 +301,10 @@ func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, bas
 			return err
 		}
 		out, err = readVersion(ctx, tx, id, head+1)
-		return err
+		if err != nil {
+			return err
+		}
+		return s.checkSourceDeadline(ctx, tx, r.Token)
 	})
 	if err != nil {
 		return ProposalVersion{}, sourceError(err)
@@ -301,14 +322,17 @@ func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v in
 		if err != nil {
 			return err
 		}
-		if err := authorizeRun(ctx, tx, b, r, false); err != nil {
+		if err := s.authorizeRun(ctx, tx, b, r, false); err != nil {
 			return err
 		}
 		out, err = readVersion(ctx, tx, id, v)
+		if deadlineErr := s.checkSourceDeadline(ctx, tx, r.Token); deadlineErr != nil {
+			return deadlineErr
+		}
 		if err != nil {
 			return err
 		}
-		if r.Scope != "investigate" && out.Status != "accepted" {
+		if out.Execution != r.Execution || (r.Scope != "investigate" && out.Status != "accepted") {
 			return ErrSourceForbidden
 		}
 		return nil
@@ -424,7 +448,7 @@ func (s *Store) ResolveSource(ctx context.Context, r ProposalRun) (SourceBinding
 		if err != nil {
 			return err
 		}
-		if err := authorizeRun(ctx, tx, b, r, false); err != nil {
+		if err := s.authorizeRun(ctx, tx, b, r, false); err != nil {
 			return err
 		}
 		out = b
