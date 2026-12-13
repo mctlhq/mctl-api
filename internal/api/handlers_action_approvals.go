@@ -518,6 +518,7 @@ func (h *Handlers) CreateActionApproval(w http.ResponseWriter, r *http.Request) 
 		in.SubjectPrincipalID = subject.PrincipalID
 		in.SubjectKind = subject.Kind
 	}
+	in.RequireSourceSchema = h.opts.SourcePolicyFile != ""
 	if workitems.IsSourceTarget(in.Target) {
 		in.AllowSource = func(spec workitems.SourceSpec) bool {
 			policy, err := loadSourcePolicy(h.opts.SourcePolicyFile)

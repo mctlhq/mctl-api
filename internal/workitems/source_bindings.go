@@ -79,6 +79,47 @@ type sourceQuery interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
+// Public grant creation and binding admission serialize with each other.
+// Existing installations may have no source schema. A private grant is
+// still a veto even if that schema is unavailable after a restore.
+func checkPublicApproval(ctx context.Context, q querier, item, execution, workflow string, requireSchema bool) error {
+	var installed, private bool
+	err := q.QueryRow(ctx, `SELECT to_regclass('source_bindings') IS NOT NULL, EXISTS(
+ SELECT 1 FROM action_approval_requests a WHERE starts_with(a.target,'source:') AND (
+ ($1<>'' AND a.work_item_id=$1) OR ($2<>'' AND a.execution_id=$2)
+ OR a.execution_id IN (SELECT id FROM work_item_executions WHERE
+ ($3<>'' AND engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($3))
+ OR work_item_id IN (SELECT work_item_id FROM work_item_executions WHERE id=$2))))`, item, execution, workflow).Scan(&installed, &private)
+	if err != nil || (!installed && requireSchema) {
+		return ErrSourceUnknown
+	}
+	if private {
+		return ErrSourceForbidden
+	}
+	if !installed {
+		return nil
+	}
+	err = q.QueryRow(ctx, `WITH run AS (SELECT work_item_id, split_part(engine_ref,'#',1) AS wf FROM work_item_executions WHERE id=$2)
+ SELECT EXISTS(SELECT 1 FROM source_bindings b
+ WHERE b.item_id=$1 OR b.record->>'work_item_id'=$1
+ OR b.item_id IN (SELECT work_item_id FROM run) OR b.record->>'work_item_id' IN (SELECT work_item_id FROM run)
+ OR EXISTS (SELECT 1 FROM (VALUES(b.issue_url),(b.record->>'issue_url')) AS urls(url)
+ WHERE lower('dev-loop-mctlhq-'||split_part(url,'/',5)||'-'||split_part(url,'/',7))
+ IN (SELECT lower(wf) FROM run UNION ALL SELECT lower($3))))`, item, execution, workflow).Scan(&private)
+	if err != nil {
+		return ErrSourceUnknown
+	}
+	if private {
+		return ErrSourceForbidden
+	}
+	return nil
+}
+
+// CheckPublicApproval also guards legacy dispatch when no grant exists.
+func (s *Store) CheckPublicApproval(ctx context.Context, item, execution, workflow string, requireSchema bool) error {
+	return checkPublicApproval(ctx, s.pool, item, execution, workflow, requireSchema)
+}
+
 // BindSource receives the live repository identities and resolved branch SHA
 // from the trusted resolver. A revoked issue remains permanently occupied.
 func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha string, issueID, repoID int64) (string, error) {
@@ -91,7 +132,7 @@ func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha st
 	}
 	b := SourceBinding{SourceSpec: spec, ID: "sb_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16], SHA: sha, Creator: creator}
 	data, seal := b.sealed()
-	err = s.withTx(ctx, "bind:"+strings.ToLower(spec.IssueURL), func(tx pgx.Tx) error {
+	err = s.withTx(ctx, "source-admission", func(tx pgx.Tx) error {
 		var active bool
 		if err := tx.QueryRow(ctx, `SELECT true FROM work_items WHERE id=$1 AND tenant=$2 AND state IN ('active','waiting') FOR SHARE`, spec.Item, spec.Tenant).Scan(&active); err != nil {
 			return sourceAccessError(err)
@@ -206,6 +247,9 @@ func verifySourceGrants(ctx context.Context, tx sourceQuery, b SourceBinding) er
 			return ErrSourceUnknown
 		}
 		if !IsSourceTarget(a.Target) {
+			if a.ActionKind == "mctl-agents-approve" {
+				return ErrSourceForbidden
+			}
 			continue
 		}
 		if b.ID == "" || a.ActionKind != "mctl-agents-approve" || a.WorkItemID != b.Item || !strings.HasPrefix(a.Target, "source:"+b.ID+":") || !a.ExpiresAt.After(a.CreatedAt) {

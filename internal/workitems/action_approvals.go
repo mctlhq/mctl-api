@@ -364,7 +364,8 @@ func IntentHash(in ActionIntent) string {
 type ActionApprovalInput struct {
 	ActionIntent
 	// Operator policy is supplied only by the server. Check it under the binding lock.
-	AllowSource func(SourceSpec) bool `json:"-"`
+	AllowSource         func(SourceSpec) bool `json:"-"`
+	RequireSourceSchema bool                  `json:"-"`
 	// RequestedBy is the authenticated principal; never from a body.
 	RequestedBy string
 	// RequestedByPrincipalID and ViaPrincipalID are recorded only
@@ -586,6 +587,14 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 	// One lock per (requester, key): the lookup and the insert are one
 	// decision; the UNIQUE constraint is the backstop.
 	err := s.withTx(ctx, fmt.Sprintf("action-approval-create:%d:%s:%s", len(in.RequestedBy), in.RequestedBy, in.IdempotencyKey), func(tx pgx.Tx) error {
+		if in.ActionKind == "mctl-agents-approve" && !IsSourceTarget(in.Target) {
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('source-admission'))"); err != nil {
+				return ErrSourceUnknown
+			}
+			if err := checkPublicApproval(ctx, tx, in.WorkItemID, in.ExecutionID, "", in.RequireSourceSchema); err != nil {
+				return err
+			}
+		}
 		now := s.now()
 		reasons := in.PolicyReasons
 		if reasons == nil {
@@ -880,6 +889,11 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 			return fmt.Errorf("%w: %s expired at %s", ErrApprovalExpired, cur.ID, cur.ExpiresAt.Format(time.RFC3339))
 		default:
 			return fmt.Errorf("%w: %s is %s", ErrApprovalAlreadyDecided, cur.ID, cur.State)
+		}
+		if cur.ActionKind == "mctl-agents-approve" && !IsSourceTarget(cur.Target) {
+			if err := checkPublicApproval(ctx, tx, cur.WorkItemID, cur.ExecutionID, "", false); err != nil {
+				return err
+			}
 		}
 		if in.source != nil || (cur.ActionKind == "mctl-agents-approve" && IsSourceTarget(cur.Target)) {
 			if err := s.recordDisposition(ctx, tx, cur, in); err != nil {

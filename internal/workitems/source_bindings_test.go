@@ -497,7 +497,6 @@ func TestSourceOrphanGrant(t *testing.T) {
 	spec.Item = open(t, f.s, CreateInput{}).ID
 	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
 	in := approvalInput(f.s, spec.Item)
-	in.ActionKind = "mctl-agents-approve"
 	in.WorkItemID = spec.Item
 	in.Target = "fixture/restore"
 	a := createApproval(t, f.s, in)
@@ -542,5 +541,36 @@ func TestSourceIndexDrift(t *testing.T) {
 	}
 	if _, err := f.s.BindSource(ctx, spec, "operator", b.SHA, 1, 2); err != ErrSourceUnknown {
 		t.Errorf("rebind: %v", err)
+	}
+}
+
+func TestSourcePublicExclusion(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	for _, revoked := range []bool{false, true} {
+		if revoked {
+			if err := f.s.RevokeSource(ctx, f.id, "operator"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.s.CheckPublicApproval(ctx, "", "", f.wf, false); err != ErrSourceForbidden {
+			t.Fatalf("legacy dispatch: %v", err)
+		}
+		in := approvalInput(f.s, f.id)
+		in.ActionKind = "mctl-agents-approve"
+		in.ExecutionID = f.run.Execution
+		if _, _, err := f.s.CreateActionApproval(ctx, in); err != ErrSourceForbidden {
+			t.Fatalf("public creation: %v", err)
+		}
+	}
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	in := approvalInput(f.s, spec.Item)
+	in.ActionKind = "mctl-agents-approve"
+	in.WorkItemID = spec.Item
+	createApproval(t, f.s, in)
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != ErrSourceForbidden {
+		t.Fatalf("bound public approval: %v", err)
 	}
 }

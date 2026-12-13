@@ -1012,6 +1012,18 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 	}
 	ctx := r.Context()
 	execs, err := h.opts.WorkItems.OpenExecutionsOfEngineRun(ctx, workitems.EngineTemporal, workflowID)
+	if err == nil && len(execs) <= 1 {
+		var item, execution string
+		if len(execs) == 1 {
+			item, execution = execs[0].WorkItemID, execs[0].ID
+		}
+		if guardErr := h.opts.WorkItems.CheckPublicApproval(ctx, item, execution, workflowID, h.opts.SourcePolicyFile != ""); guardErr != nil {
+			if errors.Is(guardErr, workitems.ErrSourceForbidden) {
+				return refuse(http.StatusForbidden, "private_decision_required", "private approval requires the decide page")
+			}
+			return unavailable(guardErr)
+		}
+	}
 	switch {
 	case err != nil:
 		return unavailable(err)

@@ -200,6 +200,12 @@ func TestSourceDecisionPage(t *testing.T) {
 			if res.code != 201 {
 				t.Fatalf("grant: %d %s", res.code, res.raw)
 			}
+			if tc == "approve" {
+				public := d.devLoopGrantBody(execution, id+"-public")
+				if got := d.workItemsEnv.do(svc, "POST", "/api/v1/action-approvals", public); got.code != 403 {
+					t.Errorf("public grant on private execution: %d", got.code)
+				}
+			}
 			ref := res.body["approval"].(map[string]any)["id"].(string)
 			read := d.readDevLoopApproval(rootAdmin, wf)
 			link, _ := read.body["decide_url"].(string)
@@ -239,6 +245,9 @@ func TestSourceDecisionPage(t *testing.T) {
 			case "policy removed":
 				if err := os.Remove(path); err != nil {
 					t.Fatal(err)
+				}
+				if got := d.workItemsEnv.do(svc, "POST", "/api/v1/action-approvals", grant); got.code != 403 {
+					t.Errorf("replay after removal: %d", got.code)
 				}
 				want = 409
 				status = "proposed"
