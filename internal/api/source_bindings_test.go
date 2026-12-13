@@ -161,7 +161,7 @@ func TestSourceDecisionPage(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			job := workitems.SourceJob{Execution: execution, Scope: "investigate", WorkflowUID: uuid.NewString(), PodUID: uuid.NewString()}
+			job := workitems.SourceJob{Workflow: reservePrivateWorkflow(t, store, spec, id, execution), Execution: execution, Scope: "investigate", WorkflowUID: uuid.NewString(), PodUID: uuid.NewString()}
 			token, _, err := store.MintSourceRunToken(ctx, workitems.MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: execution}, spec, job)
 			if err != nil {
 				t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 type SourceJob struct {
 	Execution   string `yaml:"execution_id"`
 	Scope       string `yaml:"scope"`
+	Workflow    string `yaml:"workflow_name"`
 	WorkflowUID string `yaml:"workflow_uid"`
 	PodUID      string `yaml:"pod_uid"`
 }
@@ -23,7 +24,8 @@ func (j SourceJob) Valid() bool {
 			return false
 		}
 	}
-	return j.WorkflowUID != j.PodUID && j.Execution != "" && (j.Scope == "investigate" || j.Scope == "implement")
+	match := privateWorkflowName.FindStringSubmatch(j.Workflow)
+	return len(match) == 2 && match[1] == j.Scope && j.WorkflowUID != j.PodUID && j.Execution != "" && (j.Scope == "investigate" || j.Scope == "implement")
 }
 
 // MintSourceRunToken reserves a private execution role and issues its token
@@ -40,6 +42,12 @@ func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInpu
 		return s.checkSourceDeadline(ctx, tx, run.Token)
 	}, func(tx pgx.Tx) error {
 		var err error
+		var reserved bool
+		err = tx.QueryRow(ctx, `SELECT true FROM source_submissions r JOIN source_bindings b ON b.id=r.binding_id
+ WHERE r.execution_id=$1 AND r.scope=$2 AND r.workflow=$3 AND b.item_id=$4`, job.Execution, job.Scope, job.Workflow, spec.Item).Scan(&reserved)
+		if err != nil {
+			return sourceAccessError(err)
+		}
 		row, secret, err = s.mintAgentRunToken(ctx, tx, in)
 		if err != nil || row.WorkItemID != spec.Item {
 			return ErrSourceForbidden
@@ -83,7 +91,7 @@ func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInpu
 // nothing. The source transaction separately locks and checks the live token.
 func (s *Store) SourceJobForToken(ctx context.Context, token string) (SourceJob, error) {
 	var job SourceJob
-	err := s.pool.QueryRow(ctx, `SELECT execution_id, scope, workflow_uid::text, pod_uid::text FROM source_job_tokens WHERE token_id=$1`, token).Scan(&job.Execution, &job.Scope, &job.WorkflowUID, &job.PodUID)
+	err := s.pool.QueryRow(ctx, `SELECT execution_id, scope, workflow_uid::text, pod_uid::text, workflow FROM source_job_tokens JOIN source_submissions USING(execution_id,scope) WHERE token_id=$1`, token).Scan(&job.Execution, &job.Scope, &job.WorkflowUID, &job.PodUID, &job.Workflow)
 	if err != nil {
 		return SourceJob{}, sourceAccessError(err)
 	}

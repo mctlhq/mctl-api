@@ -15,7 +15,7 @@ const (
 )
 
 func privateExchangeJob(b *k8s.AgentRunBinding) (workitems.SourceJob, bool) {
-	job := workitems.SourceJob{Execution: b.ExecutionID, Scope: b.Scope, WorkflowUID: b.WorkflowUID, PodUID: b.PodUID}
+	job := workitems.SourceJob{Execution: b.ExecutionID, Scope: b.Scope, Workflow: b.Workflow, WorkflowUID: b.WorkflowUID, PodUID: b.PodUID}
 	allowed := b.Template == PrivateInvestigateTemplate && b.Agent == "issue-investigator" && b.Scope == "investigate" ||
 		b.Template == PrivateImplementTemplate && b.Agent == "implementer" && b.Scope == "implement"
 	return job, allowed && job.Valid() && b.ServiceAccount == PrivateRunAccount && b.GrantTarget == ""

@@ -62,7 +62,7 @@ type sourceFixture struct {
 func newSource(t *testing.T) sourceFixture {
 	t.Helper()
 	f := unadmittedSource(t)
-	row, _, err := f.s.MintSourceRunToken(t.Context(), MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: f.run.Execution}, f.spec, fixtureJob(f.run.Execution, "investigate"))
+	row, _, err := f.s.MintSourceRunToken(t.Context(), MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: f.run.Execution}, f.spec, fixtureJob(f.run.Execution, "investigate", f.reserve(t, "investigate")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +297,15 @@ func TestSourceGrant(t *testing.T) {
 				want, grant = "rejected", ApprovalDenied
 			}
 			if success {
-				token, _, err := f.s.MintSourceRunToken(ctx, MintAgentRunTokenInput{Agent: "implementer", Scope: "implement", ExecutionID: f.run.Execution}, f.spec, fixtureJob(f.run.Execution, "implement"))
+				workflow := "mctl-agents-private-implement-01234567"
+				if tc == "deny" {
+					if _, denyErr := f.s.ReserveSourceSubmission(WithSourceRecheck(ctx, func() bool { return true }), f.launch("implement")); denyErr != ErrSourceForbidden {
+						t.Fatalf("reserve after denial: %v", denyErr)
+					}
+				} else {
+					workflow = f.reserve(t, "implement")
+				}
+				token, _, err := f.s.MintSourceRunToken(ctx, MintAgentRunTokenInput{Agent: "implementer", Scope: "implement", ExecutionID: f.run.Execution}, f.spec, fixtureJob(f.run.Execution, "implement", workflow))
 				if tc == "deny" {
 					if err != ErrSourceForbidden || token != nil {
 						t.Fatal("implementer admitted after denial")
@@ -670,7 +678,13 @@ func TestSourceDispatchGuard(t *testing.T) {
 	if _, err := f.s.insertExecution(ctx, tx, as("service:mctl-agent"), f.spec.Item, EngineTemporal, "other#retry", PhaseRunning, "", 2, AttachPathAttach, time.Now()); err != ErrSourceUnknown {
 		t.Fatalf("missing required schema: %v", err)
 	}
-	if _, err := tx.Exec(ctx, "CREATE TEMP TABLE source_bindings(id text)"); err != nil {
+	if _, err := tx.Exec(ctx, "CREATE TEMP TABLE source_submissions(execution_id text)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPublicApproval(ctx, tx, "", "", f.wf, false); err != ErrSourceUnknown {
+		t.Fatalf("surviving private reservation ignored: %v", err)
+	}
+	if _, err := tx.Exec(ctx, "DROP TABLE pg_temp.source_submissions; CREATE TEMP TABLE source_bindings(id text)"); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := sourceIndex(ctx, tx, spec, 1); err != ErrSourceUnknown {

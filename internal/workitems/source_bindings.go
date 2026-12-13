@@ -97,11 +97,12 @@ type sourceQuery interface {
 
 // Only a never-enabled deployment may have none of the source tables.
 func sourceSchema(ctx context.Context, q querier, required bool) (bool, error) {
-	var installed int
+	var installed, private int
 	err := q.QueryRow(ctx, `SELECT num_nonnulls(to_regclass('source_bindings'),to_regclass('source_revocations'),
  to_regclass('source_proposals'),to_regclass('source_archives'),to_regclass('source_dispositions'),
- to_regclass('source_public_routes'))`).Scan(&installed)
-	if err != nil || (installed != 6 && (required || installed != 0)) {
+ to_regclass('source_public_routes')), num_nonnulls(to_regclass('source_submissions'),
+ to_regclass('source_jobs'),to_regclass('source_job_tokens'))`).Scan(&installed, &private)
+	if err != nil || (installed != 6 && (required || installed != 0)) || (private != 0 && (private != 3 || installed != 6)) {
 		return false, ErrSourceUnknown
 	}
 	if installed == 0 {
@@ -769,15 +770,11 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, writ
 	err := tx.QueryRow(ctx, `SELECT true FROM agent_run_tokens t JOIN work_item_executions e ON t.execution_id=e.id
  JOIN source_job_tokens j ON j.token_id=t.id AND j.execution_id=t.execution_id AND j.scope=t.scope AND j.item_id=t.work_item_id
  JOIN source_jobs a ON a.execution_id=j.execution_id AND a.scope=j.scope AND a.item_id=j.item_id AND a.workflow_uid=j.workflow_uid AND a.pod_uid=j.pod_uid
- JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$1 AND t.execution_id=$2 AND t.work_item_id=$3
- AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL
- AND w.tenant=$6 AND w.state IN ('active','waiting') AND e.engine='temporal'
- AND (e.engine_ref=$7 OR left(e.engine_ref,length($7)+1)=$7||'#')
- AND e.attempt=(SELECT count(*) FROM work_item_executions prior WHERE prior.work_item_id=e.work_item_id AND prior.attempt<=e.attempt)
- AND NOT EXISTS (SELECT 1 FROM work_item_executions earlier
-   WHERE earlier.work_item_id=e.work_item_id AND earlier.engine=e.engine AND earlier.attempt<e.attempt
-   AND (earlier.engine_ref=$7 OR left(earlier.engine_ref,length($7)+1)=$7||'#'))
- AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, r.Spec.Tenant, r.Spec.workflow()).Scan(&ok)
+ JOIN source_submissions sub ON sub.execution_id=a.execution_id AND sub.scope=a.scope
+ JOIN source_bindings bind ON bind.id=sub.binding_id AND bind.item_id=a.item_id
+ JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$5 AND t.execution_id=$1 AND t.work_item_id=$2
+ AND e.work_item_id=$2 AND t.scope=$6 AND t.agent=$7 AND t.revoked_at IS NULL
+ `+sourceLiveExecutionSQL+` FOR SHARE OF t,e,w`, r.Execution, r.Item, r.Spec.Tenant, r.Spec.workflow(), r.Token, r.Scope, agent).Scan(&ok)
 	if err != nil {
 		return sourceAccessError(err)
 	}

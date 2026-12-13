@@ -40,10 +40,12 @@ func TestSourcePrivateExchange(t *testing.T) {
 	n := time.Now().UnixNano()
 	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", n)
 	execution := e.attachExecution(svc, spec.Item, fmt.Sprintf("dev-loop-mctlhq-example-%d", n), "Running")
-	if _, err = e.h.opts.WorkItems.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != nil {
+	id, err := e.h.opts.WorkItems.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2)
+	if err != nil {
 		t.Fatal(err)
 	}
-	b := &k8s.AgentRunBinding{Agent: "issue-investigator", Scope: "investigate", ExecutionID: execution, ServiceAccount: PrivateRunAccount, Namespace: "argo-workflows", Template: PrivateInvestigateTemplate, PodUID: uuid.NewString(), WorkflowUID: uuid.NewString()}
+	workflow := reservePrivateWorkflow(t, e.h.opts.WorkItems, spec, id, execution)
+	b := &k8s.AgentRunBinding{Workflow: workflow, Agent: "issue-investigator", Scope: "investigate", ExecutionID: execution, ServiceAccount: PrivateRunAccount, Namespace: "argo-workflows", Template: PrivateInvestigateTemplate, PodUID: uuid.NewString(), WorkflowUID: uuid.NewString()}
 	e.h.opts.AgentRunBinder = &fakeBinder{binding: b}
 	e.router.Post("/api/v1/agent-run-tokens/exchange", e.h.ExchangeAgentRunToken)
 	check := func(want int) string {
@@ -91,6 +93,14 @@ func TestSourcePrivateExchange(t *testing.T) {
 	b.Template = "mctl-agents-investigate"
 	check(http.StatusForbidden)
 	b.Template = PrivateInvestigateTemplate
+	b.Workflow = "mctl-agents-private-investigate-00000000"
+	if b.Workflow == workflow {
+		b.Workflow = "mctl-agents-private-investigate-11111111"
+	}
+	write()
+	check(http.StatusForbidden)
+	b.Workflow = workflow
+	write()
 	first := check(http.StatusCreated)
 	if first == check(http.StatusCreated) {
 		t.Fatal("rotation reused row")
@@ -99,4 +109,14 @@ func TestSourcePrivateExchange(t *testing.T) {
 	check(http.StatusForbidden)
 	write()
 	check(http.StatusForbidden)
+}
+
+func reservePrivateWorkflow(t *testing.T, s *workitems.Store, spec workitems.SourceSpec, id, execution string) string {
+	t.Helper()
+	sub, err := s.ReserveSourceSubmission(workitems.WithSourceRecheck(t.Context(), func() bool { return true }), workitems.SourceLaunch{
+		Spec: spec, Binding: id, Execution: execution, Scope: "investigate", Namespace: "default", FirstRun: uuid.NewString()})
+	if err != nil || !sub.Create {
+		t.Fatalf("reserve: %v", err)
+	}
+	return sub.Workflow
 }

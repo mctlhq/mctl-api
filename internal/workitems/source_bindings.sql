@@ -19,6 +19,18 @@ CREATE TABLE IF NOT EXISTS source_bindings (
  UNIQUE(issue_repo_id,issue_number)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS source_issue_key ON source_bindings(lower(issue_url));
+-- A claim survives an ambiguous create, process restart and Workflow GC.
+CREATE TABLE IF NOT EXISTS source_submissions (
+ execution_id text NOT NULL,
+ scope text NOT NULL CHECK(scope IN ('investigate','implement')),
+ binding_id text NOT NULL REFERENCES source_bindings(id),
+ temporal_namespace text NOT NULL CHECK (temporal_namespace<>''),
+ first_run uuid NOT NULL,
+ workflow text UNIQUE NOT NULL CHECK (workflow ~ ('^mctl-agents-private-'||scope||'-[a-f0-9]{8}$')),
+ claimed_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(execution_id,scope),
+ UNIQUE(binding_id,scope)
+);
 -- The admission survives token expiry and pod deletion. No bearer material.
 CREATE TABLE IF NOT EXISTS source_jobs (
  execution_id text NOT NULL,
@@ -28,7 +40,8 @@ CREATE TABLE IF NOT EXISTS source_jobs (
  pod_uid uuid UNIQUE NOT NULL,
  admitted_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(execution_id,scope),
- UNIQUE(execution_id,scope,item_id,workflow_uid,pod_uid)
+ UNIQUE(execution_id,scope,item_id,workflow_uid,pod_uid),
+ FOREIGN KEY(execution_id,scope) REFERENCES source_submissions(execution_id,scope)
 );
 CREATE TABLE IF NOT EXISTS source_job_tokens (
  token_id text PRIMARY KEY,
@@ -76,7 +89,7 @@ END $$;
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['source_jobs','source_job_tokens','source_public_routes','source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
+ FOREACH t IN ARRAY ARRAY['source_submissions','source_jobs','source_job_tokens','source_public_routes','source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
   EXECUTE format('REVOKE ALL ON TABLE %I FROM PUBLIC',t);
   EXECUTE format('CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION source_append_only()',t);
  END LOOP;

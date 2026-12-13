@@ -4,7 +4,7 @@ Implementation for [mctl-agents #1174](https://github.com/mctlhq/mctl-agents/iss
 
 ## Private job admission
 
-S3 requires the additional source_jobs and source_job_tokens tables in the
+S3 requires source_submissions, source_jobs and source_job_tokens in the
 optional migration. Reapply the additive SQL before any private exchange.
 The public route checks still recognize a six-table S2 deployment.
 Disable private routes during upgrades. Never enable a mixed set of API
@@ -18,16 +18,45 @@ jobs. Only mctl-agents-private-investigate and mctl-agents-private-implement
 are paired with the private account. Both require an execution. No template,
 service account, policy or cluster role is deployed by this change.
 
+### Claim the submission before creating a Workflow
+
+The unregistered DispatchSourceSubmission helper is for a trusted launcher.
+Supply the reviewed spec, binding ID, execution ID, role, Temporal namespace
+and pinned first run UUID. WithSourceRecheck must reauthorize this exact
+launch against current independent policy, including the Temporal grant.
+Never source these fields from an issue or an agent request. The helper
+checks the live execution and sealed source and commits a claim for this
+execution and role before calling create. Implementation requires an accepted
+head and the same namespace and first run as investigation.
+
+The create callback must perform one create with the exact reserved name,
+with transport retries disabled. Use the existing operation naming convention
+and pass the reserved eight-hex suffix as the workflow request ID. Verify
+the resulting name before sending. Do not use the generic operations route
+for private work. No private operation, network callback or endpoint is
+registered by this draft.
+
+A lost response, empty result, cancellation, failed create or process death
+does not free the claim. On replay ErrSourceExists and the name permit a
+read-only lookup. A missing or mismatched Workflow requires operator
+recovery. Never recreate it, even after garbage collection. Restore the
+claim, job and token records together. The six S2 tables may stand alone,
+but partial S3 schemas fail closed. A legacy draft with job records and no
+claims must remain offline pending a reviewed recovery.
+
+### Authorize the exact job
+
 A trusted launcher must obtain the immutable Argo Workflow and Pod UIDs
 before running any private code. An operator authorizes the tuple in the
 source entry's jobs list. Each job has execution_id, scope (investigate or
-implement), workflow_uid and pod_uid. Use canonical lowercase UUIDs from the
+implement), workflow_name, workflow_uid and pod_uid. Require the reserved
+Workflow name from the verified Kubernetes owner. Use canonical lowercase UUIDs from the
 cluster. Omit jobs to deny exchange. Never infer these values from a caller's
 request body. The API checks the verified pod and controller owner reference,
 the policy and the existing sealed source. Implement requires an accepted
 head belonging to the same execution.
 
-The first successful exchange reserves the execution and scope in PostgreSQL
+The first successful exchange pins the Workflow and Pod UIDs in PostgreSQL
 and records token provenance in the same transaction. Rotation must use the
 same pod and workflow. The new token row ID must independently appear in
 run_ids before content access. Both lists are checked on private requests.
@@ -39,9 +68,10 @@ source history. Backups must cover them even after expired bearer rows are
 purged. Stop on incomplete restoration. The tables cannot detect a full
 rollback of all evidence.
 
-The exchange is one part of admission. The launcher must separately guard
-against duplicate submissions, authenticate the Temporal run and successor
-runs, and withhold private data and credentials until admission succeeds.
+The launcher must use the reservation path, authenticate the Temporal run
+and successor runs, and withhold private data and credentials until admission
+succeeds. The helper alone cannot prevent direct Kubernetes creates or stop
+a policy change after the final check. Recheck before releasing credentials.
 No production use until the launcher, private templates, provider policy,
 worker isolation and recovery procedure have independent approval.
 
@@ -49,7 +79,7 @@ worker isolation and recovery procedure have independent approval.
 
 Do not admit a bound workflow with this change alone. Agents must select the store from durable binding state, park on unknown, and stop using public checkout, approval and artifact paths before any such run. A binding or its tombstone always wins over a missing or unreadable lookup. Only a separate positive determination of never-bound permits public routing. S2 provides no public fallback. Provider authorization, private evidence, consumer parity and synthetic admission require separate work.
 
-In a separately approved migration, apply [the additive SQL](../internal/workitems/source_bindings.sql) as a migration owner in the work-items database with the intended schema first on a trusted search path. Grant the existing runtime role SELECT and INSERT only on source_public_routes, source_jobs, source_job_tokens, source_bindings, source_revocations, source_proposals, source_dispositions and source_archives. Use a different owner from the runtime. Deny public schema creation, DDL, trigger management, TRUNCATE, DELETE and UPDATE to the runtime. Validate backup protection, access logs, database error detail and retention privately before enabling. File bytes use JSON base64 encoding, which provides no encryption. The append-only triggers guard ordinary writes. The seal detects record drift. A privileged database administrator can replace both data and seals.
+In a separately approved migration, apply [the additive SQL](../internal/workitems/source_bindings.sql) as a migration owner in the work-items database with the intended schema first on a trusted search path. Grant the existing runtime role SELECT and INSERT only on source_public_routes, source_submissions, source_jobs, source_job_tokens, source_bindings, source_revocations, source_proposals, source_dispositions and source_archives. Use a different owner from the runtime. Deny public schema creation, DDL, trigger management, TRUNCATE, DELETE and UPDATE to the runtime. Validate backup protection, access logs, database error detail and retention privately before enabling. File bytes use JSON base64 encoding, which provides no encryption. The append-only triggers guard ordinary writes. The seal detects record drift. A privileged database administrator can replace both data and seals.
 
 After migration, set MCTL_SOURCE_SCHEMA_REQUIRED=true on every replica before enabling MCTL_SOURCE_POLICY_FILE. Keep the schema requirement in independent deployment configuration permanently, including rollback and recovery. Missing tables must block public approval even after disabling private routes. It names a trusted, read-only YAML file by absolute path. Symlinks must stay inside its parent directory. Replace it atomically and consistently on every replica. The file is read on each request and at both review steps. Do not store it in this repository. A missing or malformed file denies access. Use dedicated read-only credentials through MCTL_SOURCE_GITHUB_TOKEN_FILE and, for Forgejo, MCTL_SOURCE_FORGEJO_TOKEN_FILE. There is no fallback to GitOps credentials or an ambient proxy. Validate provider connectivity and API response shapes in an authorized environment before use. The test suite uses a fake transport.
 
