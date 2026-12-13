@@ -581,18 +581,24 @@ func TestSourceDispatchGuard(t *testing.T) {
 	if err := f.s.DispatchPublicApproval(ctx, f.wf, false, func() error { t.Error("bound signal"); return nil }); err != ErrSourceForbidden {
 		t.Fatal(err)
 	}
-	spec:=f.spec
- spec.Item=open(t,f.s,CreateInput{}).ID
- spec.IssueURL=fmt.Sprintf("https://github.com/mctlhq/example/issues/%d",time.Now().UnixNano())
- called:=false
- err:=f.s.DispatchPublicApproval(ctx,spec.workflow(),true,func()error{
- called=true
- if _,_,err:=f.s.SourceIndex(ctx,spec);err!=ErrSourceForbidden {t.Errorf("signal without durable reservation: %v",err)}
- return ErrSourceUnknown
- })
- if err!=ErrSourceUnknown || !called {t.Fatalf("unbound signal: %v",err)}
- if _,err:=f.s.BindSource(ctx,spec,"operator",strings.Repeat("a",40),1,2);err!=ErrSourceForbidden {t.Errorf("rebound after signal: %v",err)}
- tx, err := f.s.pool.Begin(ctx)
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	called := false
+	err := f.s.DispatchPublicApproval(ctx, spec.workflow(), true, func() error {
+		called = true
+		if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceForbidden {
+			t.Errorf("signal without durable reservation: %v", err)
+		}
+		return ErrSourceUnknown
+	})
+	if err != ErrSourceUnknown || !called {
+		t.Fatalf("unbound signal: %v", err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceForbidden {
+		t.Errorf("rebound after signal: %v", err)
+	}
+	tx, err := f.s.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -604,8 +610,41 @@ func TestSourceDispatchGuard(t *testing.T) {
 		t.Errorf("lost schema: %v", err)
 	}
 	if err := checkPublicApproval(ctx, tx, "", "", f.wf, false); err != nil {
-		t.Errorf("pre-migration: %v",err)
- }
- if _,err:=tx.Exec(ctx,"CREATE TEMP TABLE source_bindings(id text)");err!=nil{t.Fatal(err)}
- if _,_,err:=sourceIndex(ctx,tx,spec,1);err!=ErrSourceUnknown{t.Errorf("partial schema: %v",err)}
+		t.Errorf("pre-migration: %v", err)
+	}
+	if _, err := tx.Exec(ctx, "CREATE TEMP TABLE source_bindings(id text)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := sourceIndex(ctx, tx, spec, 1); err != ErrSourceUnknown {
+		t.Errorf("partial schema: %v", err)
+	}
+}
+
+func TestSourceRouteLinks(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	n := time.Now().UnixNano()
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", n)
+	wf := fmt.Sprintf("dev-loop-mctlhq-earlier-%d", n)
+	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: spec.Item, Engine: EngineTemporal, EngineRef: wf + "#retry", Phase: PhaseSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceForbidden {
+		t.Errorf("late attachment: %v", err)
+	}
+	in := approvalInput(f.s, spec.Item)
+	in.WorkItemID = spec.Item
+	in.ExecutionID = "lost-" + spec.Item
+	a := createApproval(t, f.s, in)
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET action_kind='mctl-agents-approve',target='source:missing:1' WHERE id=$1", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { t.Error("signalled despite surviving grant"); return nil }); err == nil {
+		t.Error("lost grant link")
+	}
 }

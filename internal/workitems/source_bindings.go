@@ -102,12 +102,27 @@ func sourceSchema(ctx context.Context, q querier, required bool) (bool, error) {
 	return true, nil
 }
 
+// Follow both directions, including closed attempts and reservations
+// made before an attachment existed. UNION visits each typed node once.
+const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
+ SELECT 'i:'||work_item_id,'e:'||id FROM work_item_executions
+ UNION ALL SELECT 'i:'||work_item_id,'w:'||lower(split_part(engine_ref,'#',1))
+ FROM work_item_executions WHERE engine='temporal'
+ UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
+ UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
+ WHERE work_item_id<>'' AND execution_id<>'' AND (action_kind='mctl-agents-approve' OR starts_with(target,'source:'))
+ ), route(node) AS (
+ SELECT n FROM (VALUES('i:'||nullif($1::text,'')),('e:'||nullif($2::text,'')),('w:'||lower(nullif($3::text,'')))) seeds(n) WHERE n IS NOT NULL
+ UNION SELECT CASE WHEN x=node THEN y ELSE x END FROM route JOIN edges ON node=x OR node=y
+ ) `
+
 func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
 	if _, err := sourceSchema(ctx, q, true); err != nil {
 		return err
 	}
 	var occupied bool
-	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_public_routes WHERE workflow=lower($1) OR item_id=$2)`, spec.workflow(), spec.Item).Scan(&occupied)
+	err := q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS(SELECT 1 FROM source_public_routes
+ WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))`, spec.Item, "", spec.workflow()).Scan(&occupied)
 	if err != nil {
 		return ErrSourceUnknown
 	}
@@ -120,7 +135,7 @@ func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
 // Public grant creation and binding admission serialize with each other.
 // Existing installations may have no source schema. A private grant is
 // still a veto even if that schema is unavailable after a restore.
-func checkPublicApproval(ctx context.Context, q querier, item, execution, workflow string, requireSchema bool) error {
+func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, workflow string, requireSchema bool) error {
 	installed, err := sourceSchema(ctx, q, requireSchema)
 	if err != nil {
 		return err
@@ -141,20 +156,20 @@ func checkPublicApproval(ctx context.Context, q querier, item, execution, workfl
 	if !installed {
 		return nil
 	}
-	err = q.QueryRow(ctx, `WITH run AS (SELECT work_item_id, split_part(engine_ref,'#',1) AS wf FROM work_item_executions WHERE id=$2 OR ($3<>'' AND engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($3)))
- SELECT EXISTS(SELECT 1 FROM source_bindings b
- WHERE b.item_id=$1 OR b.record->>'work_item_id'=$1
- OR b.item_id IN (SELECT work_item_id FROM run) OR b.record->>'work_item_id' IN (SELECT work_item_id FROM run)
+	err = q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS(
+ SELECT 1 FROM source_bindings b WHERE 'i:'||b.item_id IN (SELECT node FROM route)
+ OR 'i:'||(b.record->>'work_item_id') IN (SELECT node FROM route)
  OR EXISTS (SELECT 1 FROM (VALUES(b.issue_url),(b.record->>'issue_url')) AS urls(url)
- WHERE lower('dev-loop-mctlhq-'||split_part(url,'/',5)||'-'||split_part(url,'/',7))
- IN (SELECT lower(wf) FROM run UNION ALL SELECT lower($3))))`, item, execution, workflow).Scan(&private)
+ WHERE lower('w:dev-loop-mctlhq-'||split_part(url,'/',5)||'-'||split_part(url,'/',7)) IN (SELECT node FROM route))
+ ) OR EXISTS (SELECT 1 FROM action_approval_requests WHERE starts_with(target,'source:')
+ AND ('e:'||execution_id IN (SELECT node FROM route) OR 'i:'||work_item_id IN (SELECT node FROM route)))`, item, execution, workflow).Scan(&private)
 	if err != nil {
 		return ErrSourceUnknown
 	}
 	if private {
 		return ErrSourceForbidden
 	}
-	return nil
+	return verifyRouteGrants(ctx, q, item, execution, workflow, nil)
 }
 
 // CheckPublicApproval also guards legacy dispatch when no grant exists.
@@ -312,7 +327,19 @@ const relatedSourceGrants = linkedApprovals + " AND starts_with(target,'source:'
 // With no binding ID, any private grant or damaged linked intent
 // contradicts a free slot. Use the same evidence for lookup and admission.
 func verifySourceGrants(ctx context.Context, tx sourceQuery, b SourceBinding) error {
-	rows, err := tx.Query(ctx, "SELECT "+actionApprovalColumns+linkedApprovals, b.ID, b.Item, b.workflow())
+	return verifyRouteGrants(ctx, tx, b.Item, "", b.workflow(), &b)
+}
+
+// A nil binding denotes a public route. Verify linked intents on both
+// paths so changing the target alone cannot switch the route.
+func verifyRouteGrants(ctx context.Context, tx sourceQuery, item, execution, workflow string, b *SourceBinding) error {
+	id := ""
+	if b != nil {
+		id = b.ID
+	}
+	rows, err := tx.Query(ctx, sourceRouteLinks+"SELECT "+actionApprovalColumns+` FROM action_approval_requests
+ WHERE 'i:'||work_item_id IN (SELECT node FROM route) OR 'e:'||execution_id IN (SELECT node FROM route)
+ OR ($4::text<>'' AND starts_with(target,'source:'||$4::text||':'))`, item, execution, workflow, id)
 	if err != nil {
 		return ErrSourceUnknown
 	}
@@ -328,6 +355,12 @@ func verifySourceGrants(ctx context.Context, tx sourceQuery, b SourceBinding) er
 		// Check the intent before classifying the target or action kind.
 		if a.IntentHash != IntentHash(intent) {
 			return ErrSourceUnknown
+		}
+		if b == nil {
+			if IsSourceTarget(a.Target) {
+				return ErrSourceForbidden
+			}
+			continue
 		}
 		if !IsSourceTarget(a.Target) {
 			if a.ActionKind == "mctl-agents-approve" {
