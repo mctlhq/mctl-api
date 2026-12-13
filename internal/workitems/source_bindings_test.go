@@ -1123,6 +1123,11 @@ func TestSourceRestoreBrokenForeignKeys(t *testing.T) {
 	if err := check(); err != nil {
 		t.Fatal(err)
 	}
+	exec("UPDATE execution_provenance SET root_execution_id='missing' WHERE execution_id=$1", f.run.Execution)
+	if check() == nil {
+		t.Error("missing provenance root")
+	}
+	exec("UPDATE execution_provenance SET root_execution_id=execution_id WHERE execution_id=$1", f.run.Execution)
 	exec("DELETE FROM work_items WHERE id=$1", f.spec.Item)
 	if check() == nil {
 		t.Error("missing execution owner")
@@ -1135,5 +1140,18 @@ func TestSourceRestoreBrokenForeignKeys(t *testing.T) {
  VALUES('lost-child','temporal','different',$1)`, f.run.Execution)
 	if check() == nil {
 		t.Error("missing resumed execution")
+	}
+}
+
+func TestSourcePreMigrationGrant(t *testing.T) {
+	s := newStoreForTest(t)
+	ctx := t.Context()
+	item := open(t, s, CreateInput{}).ID
+	in := approvalInput(s, item)
+	in.WorkItemID = item
+	in.ExecutionID = "missing-" + item
+	in.ActionKind = "mctl-agents-approve"
+	if _, created, err := s.CreateActionApproval(ctx, in); err != ErrSourceUnknown || created {
+		t.Fatalf("accepted grant for missing execution: %v", err)
 	}
 }

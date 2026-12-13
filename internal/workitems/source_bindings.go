@@ -244,7 +244,12 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
  WHERE e.work_item_id=$1 AND t.work_item_id<>$1)
  AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN execution_provenance p ON p.execution_id=e.id
  WHERE e.work_item_id=$1 AND (p.engine<>e.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)
- OR p.parent_execution_id<>e.resumed_from_execution_id))
+ OR p.parent_execution_id<>e.resumed_from_execution_id
+ OR NOT EXISTS (SELECT 1 FROM work_item_executions root WHERE root.id=p.root_execution_id
+ AND root.work_item_id=e.work_item_id AND root.resumed_from_execution_id='' AND root.attempt<=e.attempt)
+ OR (p.parent_execution_id='' AND p.root_execution_id<>p.execution_id)
+ OR EXISTS (SELECT 1 FROM execution_provenance parent WHERE parent.execution_id=p.parent_execution_id
+ AND parent.root_execution_id<>p.root_execution_id)))
  AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN work_item_executions parent ON parent.id=e.resumed_from_execution_id
  WHERE e.work_item_id=$1 AND (parent.work_item_id<>e.work_item_id OR parent.attempt>=e.attempt))
  AND NOT EXISTS (SELECT 1 FROM (
@@ -331,6 +336,15 @@ func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, wo
 	if private {
 		return ErrSourceForbidden
 	}
+	// Before migration, legacy callers can also use standalone external IDs without an item.
+	// A new public grant is not visible in the stored-grant scan yet.
+	// Hold its execution through insertion so the grant cannot poison the route.
+	if execution != "" && (installed || item != "") {
+		var owner string
+		if err := q.QueryRow(ctx, "SELECT work_item_id FROM work_item_executions WHERE id=$1 AND engine='temporal' FOR SHARE", execution).Scan(&owner); err != nil || (item != "" && item != owner) {
+			return ErrSourceUnknown
+		}
+	}
 	if !installed {
 		return nil
 	}
@@ -346,14 +360,6 @@ func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, wo
 	}
 	if private {
 		return ErrSourceForbidden
-	}
-	// A new public grant is not visible in the stored-grant scan yet.
-	// Hold its execution through insertion so the grant cannot poison the route.
-	if execution != "" {
-		var owner string
-		if err := q.QueryRow(ctx, "SELECT work_item_id FROM work_item_executions WHERE id=$1 AND engine='temporal' FOR SHARE", execution).Scan(&owner); err != nil || (item != "" && item != owner) {
-			return ErrSourceUnknown
-		}
 	}
 	if err := checkRouteHistory(ctx, q, item, execution, workflow); err != nil {
 		return err
