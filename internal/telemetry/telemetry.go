@@ -1,5 +1,5 @@
 // Package telemetry wires vendor-neutral OpenTelemetry tracing: W3C trace
-// context propagation is always on, and spans are exported over OTLP/HTTP only
+// context propagation is always on (baggage is not propagated), and spans are exported over OTLP/HTTP only
 // when an OTEL_EXPORTER_OTLP_* endpoint is configured. With no endpoint (or
 // OTEL_SDK_DISABLED=true) no exporter exists and no network I/O happens, but
 // trace ids are still generated and propagated so they can be stored and
@@ -64,8 +64,10 @@ func Setup(ctx context.Context, cfg Config) (*Result, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(
-		propagation.TraceContext{}, propagation.Baggage{}))
+	// Trace context only. Baggage is deliberately not propagated: nothing here
+	// reads it, and a global Baggage propagator would copy whatever a caller
+	// sent onto outbound requests.
+	otel.SetTextMapPropagator(propagation.TraceContext{})
 
 	name := cfg.ServiceName
 	if name == "" {
@@ -76,7 +78,16 @@ func Setup(ctx context.Context, cfg Config) (*Result, error) {
 
 	opts := []sdktrace.TracerProviderOption{
 		sdktrace.WithResource(res),
-		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())),
+		// A panic value can carry request data; panics are logged elsewhere.
+		sdktrace.WithoutPanicRecording(),
+	}
+	// An explicit WithSampler would override OTEL_TRACES_SAMPLER, so the
+	// default is applied only when the operator set none. It samples even
+	// under a remote parent marked "not sampled": the caller is untrusted and
+	// must not be able to suppress this service's spans.
+	if strings.TrimSpace(getenv("OTEL_TRACES_SAMPLER")) == "" {
+		opts = append(opts, sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample(),
+			sdktrace.WithRemoteParentNotSampled(sdktrace.AlwaysSample()))))
 	}
 	exporting := ExporterEnabled(getenv)
 	if exporting {
@@ -86,7 +97,7 @@ func Setup(ctx context.Context, cfg Config) (*Result, error) {
 		}
 		// Bounded queue; the batch processor drops (never blocks) when full,
 		// so an unreachable Collector cannot slow a request.
-		opts = append(opts, sdktrace.WithBatcher(exp,
+		opts = append(opts, sdktrace.WithBatcher(redactingExporter{exp},
 			sdktrace.WithMaxQueueSize(2048),
 			sdktrace.WithBatchTimeout(5*time.Second),
 			sdktrace.WithExportTimeout(5*time.Second),
