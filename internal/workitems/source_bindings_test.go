@@ -382,7 +382,7 @@ func TestSourceRunExpiresAtLock(t *testing.T) {
 }
 
 func TestSourceIncompleteRestore(t *testing.T) {
-	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant"} {
+	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newSource(t)
 			ctx := t.Context()
@@ -394,7 +394,9 @@ func TestSourceIncompleteRestore(t *testing.T) {
 			case "gap":
 				base = 2
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,2,$2,$3,$4)`, f.id, f.run.Execution, digest, files)
-			case "lost-disposition":
+			case "lost-execution":
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,'missing',$2,$3)`, f.id, digest, files)
+			case "lost-disposition", "pending":
 				f.write(t, 0)
 				in := approvalInput(f.s, f.id)
 				in.ActionKind = "mctl-agents-approve"
@@ -402,6 +404,11 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				in.ExecutionID = f.run.Execution
 				in.Target = SourceTarget(f.id, 1)
 				in.ArtifactHash = digest
+				if scenario == "pending" {
+					in.Target = SourceTarget(f.id, 2)
+					createApproval(t, f.s, in)
+					break
+				}
 				a := createApproval(t, f.s, in)
 				_, err = f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET state='approved',decided_at=now() WHERE id=$1", a.ID)
 			case "lost-grant":
@@ -420,5 +427,27 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				t.Errorf("write: %v", err)
 			}
 		})
+	}
+}
+
+func TestSourceOrphanGrant(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	in := approvalInput(f.s, spec.Item)
+	in.ActionKind = "mctl-agents-approve"
+	in.WorkItemID = spec.Item
+	in.Target = SourceTarget("sb_0000000000000000", 1)
+	a := createApproval(t, f.s, in)
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET state='approved',decided_at=now() WHERE id=$1", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceUnknown {
+		t.Errorf("lookup: %v", err)
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != ErrSourceUnknown {
+		t.Errorf("bind: %v", err)
 	}
 }

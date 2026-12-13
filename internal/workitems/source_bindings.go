@@ -74,6 +74,25 @@ func (b SourceBinding) sealed() ([]byte, string) {
 	return data, fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 }
 
+// A surviving private grant is evidence of prior occupation even if a
+// restore lost the binding and its tombstone. Never treat it as a free slot.
+func sourceOccupation(ctx context.Context, q querier, spec SourceSpec) error {
+	var orphan bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM action_approval_requests a
+ LEFT JOIN work_item_executions e ON e.id=a.execution_id
+ WHERE a.action_kind='mctl-agents-approve' AND starts_with(a.target,'source:')
+ AND (a.work_item_id=$1 OR e.work_item_id=$1 OR
+ (e.engine='temporal' AND (e.engine_ref=$2 OR starts_with(e.engine_ref,$2||'#'))))
+ AND NOT EXISTS (SELECT 1 FROM source_bindings b WHERE b.id=split_part(a.target,':',2)
+ AND b.item_id=a.work_item_id AND b.item_id=$1 AND lower(b.issue_url)=lower($3))
+ )`, spec.Item, spec.workflow(), spec.IssueURL).Scan(&orphan)
+	if err != nil || orphan {
+		return ErrSourceUnknown
+	}
+	return nil
+}
+
 // BindSource receives the live repository identities and resolved branch SHA
 // from the trusted resolver. A revoked issue remains permanently occupied.
 func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha string, issueID, repoID int64) (string, error) {
@@ -90,6 +109,9 @@ func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha st
 		var active bool
 		if err := tx.QueryRow(ctx, `SELECT true FROM work_items WHERE id=$1 AND tenant=$2 AND state IN ('active','waiting') FOR SHARE`, spec.Item, spec.Tenant).Scan(&active); err != nil {
 			return sourceAccessError(err)
+		}
+		if err := sourceOccupation(ctx, tx, spec); err != nil {
+			return err
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO source_bindings(id,issue_url,issue_repo_id,issue_number,item_id,record,seal) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, b.ID, spec.IssueURL, issueID, number, spec.Item, data, seal)
 		if err != nil {
@@ -169,25 +191,34 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
 	var valid bool
 	err := tx.QueryRow(ctx, `WITH history AS (
- SELECT count(*) AS n, coalesce(max(version),0) AS head, count(DISTINCT execution_id) AS runs
+ SELECT count(*) AS n, coalesce(max(version),0) AS head, count(DISTINCT execution_id) AS runs,min(execution_id) AS owner
  FROM source_proposals WHERE binding_id=$1
  ), decisions AS (
  SELECT d.version,d.approval_id,d.status,p.digest,p.execution_id
  FROM source_dispositions d LEFT JOIN source_proposals p USING(binding_id,version)
  WHERE d.binding_id=$1
- ), grants AS (
+ ), related AS (
  SELECT id,state,target,execution_id,work_item_id,artifact_hash FROM action_approval_requests
- WHERE action_kind='mctl-agents-approve' AND starts_with(target,'source:'||$1||':')
- AND state IN ('approved','denied','consumed','in_flight','executed')
+ WHERE action_kind='mctl-agents-approve' AND starts_with(target,'source:')
+ AND (work_item_id=$2 OR starts_with(target,'source:'||$1||':'))
+ ), grants AS (
+ SELECT * FROM related WHERE state<>'pending'
  )
- SELECT n=head AND runs<=1 AND NOT EXISTS (
+ SELECT n=head AND runs<=1
+ AND (n=0 OR coalesce(owner=(SELECT id FROM work_item_executions WHERE work_item_id=$2
+ AND engine='temporal' AND (engine_ref=$3 OR starts_with(engine_ref,$3||'#')) ORDER BY attempt LIMIT 1),false))
+ AND NOT EXISTS (
+ SELECT 1 FROM related g WHERE g.work_item_id<>$2 OR NOT EXISTS (
+ SELECT 1 FROM source_proposals p WHERE p.binding_id=$1 AND g.target='source:'||$1||':'||p.version::text
+ AND p.execution_id=g.execution_id AND p.digest=g.artifact_hash))
+ AND NOT EXISTS (
  SELECT 1 FROM decisions d FULL JOIN grants g ON g.id=d.approval_id
  WHERE g.id IS NULL OR d.approval_id IS NULL OR d.digest IS NULL
  OR g.target <> 'source:'||$1||':'||d.version::text OR g.work_item_id<>$2
  OR g.execution_id<>d.execution_id OR g.artifact_hash<>d.digest
  OR (g.state='denied')<>(d.status='rejected')
  OR (d.status='accepted' AND d.version<>head)
- ) FROM history`, b.ID, b.Item).Scan(&valid)
+ ) FROM history`, b.ID, b.Item, b.workflow()).Scan(&valid)
 	if err != nil || !valid {
 		return ErrSourceUnknown
 	}
@@ -269,6 +300,7 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, writ
  AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL
  AND w.tenant=$6 AND w.state IN ('active','waiting') AND e.engine='temporal'
  AND (e.engine_ref=$7 OR left(e.engine_ref,length($7)+1)=$7||'#')
+ AND e.attempt=(SELECT count(*) FROM work_item_executions prior WHERE prior.work_item_id=e.work_item_id AND prior.attempt<=e.attempt)
  AND NOT EXISTS (SELECT 1 FROM work_item_executions earlier
    WHERE earlier.work_item_id=e.work_item_id AND earlier.engine=e.engine AND earlier.attempt<e.attempt
    AND (earlier.engine_ref=$7 OR left(earlier.engine_ref,length($7)+1)=$7||'#'))
@@ -544,7 +576,7 @@ func (s *Store) SourceIndex(ctx context.Context, spec SourceSpec) (string, bool,
  WHERE lower(issue_url)=lower($1) OR item_id=$2 OR (issue_repo_id=$3 AND issue_number=$4::bigint) LIMIT 1`,
 		spec.IssueURL, spec.Item, spec.IssueRepoID, number).Scan(&id, &same)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
+		return "", false, sourceOccupation(ctx, s.pool, spec)
 	}
 	if err != nil {
 		return "", false, ErrSourceUnknown
