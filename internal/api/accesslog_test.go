@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -364,6 +365,46 @@ func TestClientMetaBoundsTheRequestID(t *testing.T) {
 		if got.RequestID != want {
 			t.Errorf("request id for %q = %q, want %q", in, got.RequestID, want)
 		}
+	}
+}
+
+// The user agent and the request id are the caller's own text: a token
+// repeated in either must not reach the access log or an audit record.
+func TestClientMetaNeverRepeatsTheCredential(t *testing.T) {
+	bearer := accessTestBearer
+	for name, value := range map[string]string{
+		"alone":               bearer,
+		"inside":              "client/1.0 " + bearer,
+		"past the truncation": strings.Repeat("a", maxUserAgentLen-4) + bearer,
+	} {
+		t.Run(name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/x", nil)
+			req.Header.Set("Authorization", "Bearer "+bearer)
+			req.Header.Set("User-Agent", value)
+			req.Header.Set("X-Request-Id", value)
+			var got ClientMeta
+			middleware.RequestID(clientMetaMiddleware(ProxyTrust{})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				got, _ = ClientMetaFromContext(r.Context())
+			}))).ServeHTTP(httptest.NewRecorder(), req)
+			if got.UserAgent != "redacted" || got.RequestID != "redacted" {
+				t.Errorf("user agent = %q, request id = %q, want both redacted", got.UserAgent, got.RequestID)
+			}
+		})
+	}
+}
+
+// A name looked up through the search list can answer "not found" when the
+// real candidate only failed, so every lookup is rooted.
+func TestProxyHostsLooksUpRootedNames(t *testing.T) {
+	seen := map[string]bool{}
+	newProxyHosts(context.Background(), "ingress.ns, ingress.example.test.",
+		func(_ context.Context, _, host string) ([]net.IP, error) {
+			seen[host] = true
+			return nil, nil
+		}, time.Now)
+	want := map[string]bool{"ingress.ns.": true, "ingress.example.test.": true}
+	if !reflect.DeepEqual(seen, want) {
+		t.Errorf("looked up %v, want %v", seen, want)
 	}
 }
 

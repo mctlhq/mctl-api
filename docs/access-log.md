@@ -24,6 +24,8 @@ tool. A record has
 
 Never recorded: tokens, other headers, path values, query values, request or
 response bodies, tool arguments and results.
+The user agent and the request id are the caller's own text: one that repeats
+the request's bearer token is recorded as `redacted`.
 
 Not covered: `/healthz`, `/readyz`, `/metrics`, and the routes that do not use
 the bearer middleware (OAuth endpoints, webhooks, browser approval pages, the
@@ -38,6 +40,6 @@ record of its `POST /mcp`.
 
 | Variable | Meaning |
 |---|---|
-| `TRUSTED_PROXY_HOSTS` | DNS names (a headless Service of the ingress) whose addresses may set `X-Forwarded-For`; resolved every 10s, a failed lookup keeps the last answer for 5m |
+| `TRUSTED_PROXY_HOSTS` | DNS names (a headless Service of the ingress) whose addresses may set `X-Forwarded-For`; resolved every 10s, a failed lookup keeps the last answer for 5m. Names must be fully qualified: they are looked up rooted, without the resolver's search list |
 | `TRUSTED_PROXY_CIDRS` | the same, as fixed ranges |
 | `TRUSTED_EDGE_CIDRS` | CDN ranges; `Cf-Connecting-Ip` is read only when the address the ingress saw is inside one |

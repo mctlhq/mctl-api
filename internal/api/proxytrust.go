@@ -77,8 +77,12 @@ type proxyHostEntry struct {
 	failed bool
 }
 
-// NewProxyHosts parses a comma-separated list of DNS names and resolves them
-// once. An empty list yields nil, which trusts nothing.
+// NewProxyHosts parses a comma-separated list of fully qualified DNS names
+// and resolves them once. An empty list yields nil, which trusts nothing.
+//
+// Every name is looked up rooted (with a trailing dot). With the resolver's
+// search list, a failure on the candidate that does exist can be reported as
+// "not found" from a later one, which would read as "those pods are gone".
 func NewProxyHosts(ctx context.Context, raw string) *ProxyHosts {
 	return newProxyHosts(ctx, raw, net.DefaultResolver.LookupIP, time.Now)
 }
@@ -86,8 +90,8 @@ func NewProxyHosts(ctx context.Context, raw string) *ProxyHosts {
 func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func() time.Time) *ProxyHosts {
 	var names []string
 	for _, n := range strings.Split(raw, ",") {
-		if n = strings.TrimSpace(n); n != "" {
-			names = append(names, n)
+		if n = strings.TrimSuffix(strings.TrimSpace(n), "."); n != "" {
+			names = append(names, n+".")
 		}
 	}
 	if len(names) == 0 {
@@ -95,6 +99,11 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	}
 	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
 	p.refresh(ctx)
+	for _, name := range p.names {
+		if !p.resolved(name) {
+			slog.Warn("trusted proxy name has no address; is it fully qualified?", "host", name)
+		}
+	}
 	return p
 }
 
@@ -151,6 +160,18 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 		e = proxyHostEntry{ips: ips, seenAt: p.now()}
 	}
 	p.entries[key] = e
+}
+
+// resolved reports whether the last answers for name held any address.
+func (p *ProxyHosts) resolved(name string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, network := range proxyFamilies {
+		if len(p.entries[proxyHostKey{name, network}].ips) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains reports whether ip is a current address of one of the names.

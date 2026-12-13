@@ -74,8 +74,8 @@ func clientMetaMiddleware(trust ProxyTrust) func(http.Handler) http.Handler {
 			} else {
 				meta = ClientMeta{
 					IP:        clientIP(r, trust),
-					UserAgent: truncateUA(r.UserAgent()),
-					RequestID: accesslog.SafeRequestID(middleware.GetReqID(r.Context())),
+					UserAgent: truncateUA(withoutCredential(r, r.UserAgent())),
+					RequestID: accesslog.SafeRequestID(withoutCredential(r, middleware.GetReqID(r.Context()))),
 				}
 			}
 			next.ServeHTTP(w, r.WithContext(accesslog.WithClientMeta(r.Context(), meta)))
@@ -176,6 +176,22 @@ func ipIn(nets []*net.IPNet, ip net.IP) bool {
 		}
 	}
 	return false
+}
+
+// minCredentialLen keeps a trivially short Authorization value from matching
+// ordinary text; no credential AuthMiddleware accepts is that short.
+const minCredentialLen = 8
+
+// withoutCredential replaces a value that repeats the request's bearer token:
+// the user agent and the request id are the caller's own text, and both are
+// written to the access log and to audit records. It looks at the whole value,
+// before any truncation could leave a part of the token behind.
+func withoutCredential(r *http.Request, v string) string {
+	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if len(token) >= minCredentialLen && strings.Contains(v, token) {
+		return "redacted"
+	}
+	return v
 }
 
 func truncateUA(ua string) string {
