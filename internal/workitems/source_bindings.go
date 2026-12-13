@@ -165,11 +165,26 @@ func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref 
 	if err := checkPublicApproval(ctx, tx, item, "", workflow, s.requireSourceSchema); err != nil || !installed {
 		return err
 	}
-	// Preserve the association even if a restore later loses this execution.
-	_, err = tx.Exec(ctx, sourceRouteLinks+`INSERT INTO source_public_routes(workflow,item_id)
- SELECT lower($3::text),$1::text WHERE EXISTS (SELECT 1 FROM source_public_routes
+	return reservePublicRoute(ctx, tx, item, "", workflow, false)
+}
+
+// A late attachment can join two existing components. Persist each
+// observed workflow/item edge and each endpoint before releasing the
+// admission lock. Avoid a Cartesian product of unrelated pairs.
+func reservePublicRoute(ctx context.Context, tx pgx.Tx, item, execution, workflow string, dispatch bool) error {
+	_, err := tx.Exec(ctx, sourceRouteLinks+`, public_route AS (
+ SELECT $4::boolean OR EXISTS (SELECT 1 FROM source_public_routes
  WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))
- ON CONFLICT DO NOTHING`, item, "", workflow)
+ OR EXISTS (SELECT 1 FROM action_approval_requests WHERE action_kind='mctl-agents-approve'
+ AND NOT starts_with(target,'source:') AND ('i:'||work_item_id IN (SELECT node FROM route) OR 'e:'||execution_id IN (SELECT node FROM route))) AS active
+ ), reservations(wf,item) AS (
+ SELECT substr(y,3),substr(x,3) FROM edges WHERE starts_with(y,'w:') AND x IN (SELECT node FROM route)
+ UNION SELECT substr(node,3),'' FROM route WHERE starts_with(node,'w:')
+ UNION SELECT lower($3::text),substr(node,3) FROM route WHERE starts_with(node,'i:')
+ )
+ INSERT INTO source_public_routes(workflow,item_id)
+ SELECT wf,item FROM reservations WHERE (SELECT active FROM public_route)
+ ON CONFLICT DO NOTHING`, item, execution, workflow, dispatch)
 	if err != nil {
 		return ErrSourceUnknown
 	}
@@ -269,14 +284,7 @@ func (s *Store) DispatchPublicApproval(ctx context.Context, workflow string, req
 			// Rollout requires draining legacy dispatches before migration.
 			return nil
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO source_public_routes(workflow,item_id)
- SELECT lower($1::text),'' UNION ALL SELECT lower($1::text),work_item_id FROM work_item_executions
- WHERE engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($1::text)
- ON CONFLICT DO NOTHING`, workflow)
-		if err != nil {
-			return ErrSourceUnknown
-		}
-		return nil
+		return reservePublicRoute(ctx, tx, "", "", workflow, true)
 	})
 	if err != nil {
 		return err

@@ -912,3 +912,28 @@ func TestSourceReadDeadlineAfterTransaction(t *testing.T) {
 		}
 	}
 }
+
+func TestSourcePublicRouteMerge(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	a, b := open(t, f.s, CreateInput{}).ID, open(t, f.s, CreateInput{}).ID
+	w1, w2, w3 := f.wf+"-one", f.wf+"-two", f.wf+"-three"
+	attach := func(item, wf string) {
+		if _, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: item, Engine: EngineTemporal, EngineRef: wf + "#" + item, Phase: PhaseSucceeded}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	attach(a, w1)
+	attach(b, w2)
+	attach(b, w3)
+	if err := f.s.DispatchPublicApproval(ctx, w1, true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	attach(a, w2)
+	for _, pair := range [][2]string{{a, w1}, {a, w2}, {b, w2}, {b, w3}} {
+		var found bool
+		if err := f.s.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM source_public_routes WHERE item_id=$1 AND workflow=$2)", pair[0], pair[1]).Scan(&found); err != nil || !found {
+			t.Errorf("missing durable pair: %v", err)
+		}
+	}
+}
