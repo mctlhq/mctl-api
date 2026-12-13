@@ -124,6 +124,10 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  SELECT 'i:'||work_item_id,'e:'||id FROM work_item_executions
  UNION ALL SELECT 'i:'||work_item_id,'w:'||lower(split_part(engine_ref,'#',1))
  FROM work_item_executions WHERE engine='temporal'
+ UNION ALL SELECT 'i:'||b.item_id,'e:'||p.execution_id
+ FROM source_proposals p JOIN source_bindings b ON b.id=p.binding_id
+ UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM agent_run_tokens
+ WHERE work_item_id<>'' AND execution_id<>''
  UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
  WHERE work_item_id<>'' AND execution_id<>'' AND (action_kind='mctl-agents-approve' OR starts_with(target,'source:'))
@@ -200,13 +204,17 @@ func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
  FROM work_item_executions WHERE work_item_id=$1`, spec.Item).Scan(&contiguous); err != nil || !contiguous {
 		return ErrSourceUnknown
 	}
-	var occupied bool
+	var occupied, drift bool
 	err := q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS(SELECT 1 FROM source_public_routes
  WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))
  OR EXISTS(SELECT 1 FROM work_item_executions WHERE engine='temporal'
  AND (work_item_id=$1 OR lower(split_part(engine_ref,'#',1))=lower($3))
- AND (work_item_id<>$1 OR split_part(engine_ref,'#',1)<>$3))`, spec.Item, "", spec.workflow()).Scan(&occupied)
-	if err != nil {
+ AND (work_item_id<>$1 OR split_part(engine_ref,'#',1)<>$3)),
+ EXISTS(SELECT 1 FROM source_proposals p JOIN source_bindings b ON b.id=p.binding_id
+ WHERE 'e:'||p.execution_id IN (SELECT node FROM route)
+ AND (b.item_id<>$1 OR b.issue_url<>$4 OR b.record->>'work_item_id' IS DISTINCT FROM $1
+ OR b.record->>'issue_url' IS DISTINCT FROM $4))`, spec.Item, "", spec.workflow(), spec.IssueURL).Scan(&occupied, &drift)
+	if err != nil || drift {
 		return ErrSourceUnknown
 	}
 	if occupied {

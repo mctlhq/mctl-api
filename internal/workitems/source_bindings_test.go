@@ -937,3 +937,26 @@ func TestSourcePublicRouteMerge(t *testing.T) {
 		}
 	}
 }
+
+func TestSourceProposalRouteEvidence(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	spec := f.spec
+	spec.Item = open(t, f.s, CreateInput{}).ID
+	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", time.Now().UnixNano())
+	wf := spec.workflow()
+	e, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: spec.Item, Engine: EngineTemporal, EngineRef: wf + "#first", Phase: PhaseRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := sourceFiles()
+	if _, err := f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,$2,$3,$4)`, f.id, e.ID, proposalcontent.Digest(files), files); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { t.Error("public signal despite private proposal"); return nil }); err == nil {
+		t.Error("public route")
+	}
+	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
+		t.Error("bound a second time")
+	}
+}
