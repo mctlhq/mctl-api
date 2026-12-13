@@ -400,6 +400,11 @@ func verifyRouteGrants(ctx context.Context, tx sourceQuery, item, execution, wor
 		if err != nil {
 			return ErrSourceUnknown
 		}
+		// Dedicated approval kinds use their own intent encodings. They
+		// cannot own private targets or establish a DevLoop route.
+		if isDedicatedKind(a.ActionKind) && !IsSourceTarget(a.Target) {
+			continue
+		}
 		intent := ActionIntent{ExecutionID: a.ExecutionID, ActionKind: a.ActionKind, Target: a.Target,
 			ArgsDigest: a.ArgsDigest, PolicyRuleID: a.PolicyRuleID, PolicyVersion: a.PolicyVersion, ArtifactHash: a.ArtifactHash, WorkItemID: a.WorkItemID}
 		// Check the intent before classifying the target or action kind.
@@ -549,7 +554,7 @@ func validFiles(files map[string][]byte, digest string) bool {
 		if !ok && i == 3 {
 			continue
 		}
-		if data == nil || !utf8.Valid(data) || strings.IndexByte(string(data), 0) >= 0 {
+		if data == nil || !utf8.Valid(data) {
 			return false
 		}
 		total += len(data)

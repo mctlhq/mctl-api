@@ -173,7 +173,7 @@ func TestSourceDecisionPage(t *testing.T) {
 			if rec := request(user, "GET", "/source-binding", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), id) {
 				t.Fatalf("binding read %d %s", rec.Code, rec.Body)
 			}
-			files := map[string][]byte{"requirements.md": []byte("\n---\r\n<script>canary</script>file.\u202etxt.exe\u202c"), "design.md": {}, "tasks.md": []byte("do work")}
+			files := map[string][]byte{"requirements.md": []byte("\n---\r\n<script>canary</script>file.\u202etxt.exe\u202c"), "design.md": {}, "tasks.md": []byte("do\x00work")}
 			digest := proposalcontent.Digest(files)
 			payload := map[string]any{"files": files, "base_version": 0, "content_digest": digest}
 			if rec := request(user, "POST", proposal, payload); rec.Code != 201 {
@@ -181,6 +181,10 @@ func TestSourceDecisionPage(t *testing.T) {
 			}
 			if rec := request(user, "GET", proposal+"/1", nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), digest) || rec.Header().Get("Cache-Control") != "no-store" {
 				t.Fatal("proposal read")
+			}
+			var roundTrip workitems.ProposalVersion
+			if err := json.Unmarshal(request(user, "GET", proposal+"/1", nil).Body.Bytes(), &roundTrip); err != nil || !bytes.Equal(roundTrip.Files["tasks.md"], files["tasks.md"]) {
+				t.Fatal("NUL round trip")
 			}
 			if rec := request(user, "GET", proposal+"/2", nil); rec.Code != 404 || !strings.Contains(rec.Body.String(), "access_confirmed") {
 				t.Fatal("typed absence")
@@ -224,6 +228,9 @@ func TestSourceDecisionPage(t *testing.T) {
 			}
 			if page.Code != 200 || !strings.Contains(page.Body.String(), "&lt;script&gt;canary") || strings.Contains(page.Body.String(), "<script>canary") {
 				t.Fatalf("private page %d %s", page.Code, page.Body)
+			}
+			if strings.Contains(page.Body.String(), "\x00") || !strings.Contains(page.Body.String(), `do\x00work`) {
+				t.Fatal("NUL preview")
 			}
 			if strings.ContainsAny(page.Body.String(), "\u202e\u202c") || !strings.Contains(page.Body.String(), `file.\u202etxt.exe\u202c`) {
 				t.Fatal("unsafe direction controls in preview")

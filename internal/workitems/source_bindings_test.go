@@ -19,6 +19,15 @@ func TestSourceDigest(t *testing.T) {
 	if !validFiles(f, want) {
 		t.Fatal("shared digest")
 	}
+	f["tasks.md"] = []byte("a\x00b")
+	if !validFiles(f, proposalcontent.Digest(f)) {
+		t.Error("NUL is valid UTF-8")
+	}
+	f["tasks.md"] = []byte{0xff}
+	if validFiles(f, proposalcontent.Digest(f)) {
+		t.Fatal("invalid UTF-8 accepted")
+	}
+	f = sourceFiles()
 	f["proposed-content.md"] = []byte{}
 	if validFiles(f, want) {
 		t.Fatal("absent and empty conflated")
