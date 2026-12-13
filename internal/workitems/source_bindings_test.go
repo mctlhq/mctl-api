@@ -1033,3 +1033,27 @@ func TestSourceAttemptOrder(t *testing.T) {
 		t.Error("ignored future parent")
 	}
 }
+
+func TestSourceRestoredEventAndGrant(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	if _, err := f.s.pool.Exec(ctx, "UPDATE work_item_events SET detail='{}' WHERE work_item_id=$1 AND kind='execution_attached'", f.spec.Item); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.ResolveSource(ctx, f.run); err == nil {
+		t.Error("missing event identity")
+	}
+	item := open(t, f.s, CreateInput{}).ID
+	wf := f.wf + "-restored"
+	in := approvalInput(f.s, item)
+	in.WorkItemID = item
+	in.ActionKind = "mctl-agents-approve"
+	in.ExecutionID = "missing-" + item
+	createApproval(t, f.s, in)
+	if _, err := f.s.pool.Exec(ctx, "INSERT INTO source_public_routes(workflow,item_id) VALUES($1,$2)", wf, item); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { t.Error("signalled missing execution"); return nil }); err == nil {
+		t.Error("ignored orphan grant")
+	}
+}

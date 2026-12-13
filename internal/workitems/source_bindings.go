@@ -129,7 +129,7 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM agent_run_tokens
  WHERE work_item_id<>'' AND execution_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||(detail->>'execution_id') FROM work_item_events
- WHERE kind IN ('execution_attached','resumed') AND detail->>'execution_id'<>''
+ WHERE kind IN ('execution_attached','resumed','execution_request_fulfilled','execution_orphan_closed') AND detail->>'execution_id'<>''
  UNION ALL SELECT 'e:'||execution_id,'w:'||lower(engine_run) FROM execution_provenance WHERE engine='temporal'
  UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
@@ -214,6 +214,15 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
  UNION ALL SELECT resumed_from_execution_id FROM work_item_executions WHERE work_item_id=$1
  )
  SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
+ AND NOT EXISTS (SELECT 1 FROM work_item_events ev LEFT JOIN work_item_executions e
+ ON e.id=ev.detail->>'execution_id' AND e.work_item_id=ev.work_item_id
+ WHERE ev.work_item_id=$1 AND ev.kind IN ('execution_attached','resumed','execution_request_fulfilled','execution_orphan_closed')
+ AND (e.id IS NULL OR jsonb_typeof(ev.detail->'execution_id') IS DISTINCT FROM 'string'
+ OR (ev.kind='execution_attached' AND (ev.detail->>'engine' IS DISTINCT FROM e.engine
+ OR ev.detail->>'engine_ref' IS DISTINCT FROM e.engine_ref))
+ OR (ev.kind='resumed' AND coalesce(ev.detail->>'resumed_from_execution_id','')<>e.resumed_from_execution_id)))
+ AND NOT EXISTS (SELECT 1 FROM work_item_execution_requests WHERE work_item_id=$1 AND state='fulfilled' AND execution_id='')
+ AND NOT EXISTS (SELECT 1 FROM agent_run_tokens WHERE work_item_id=$1 AND execution_id='')
  AND NOT EXISTS (SELECT 1 FROM refs r WHERE r.id<>'' AND NOT EXISTS
  (SELECT 1 FROM work_item_executions e WHERE e.id=r.id AND e.work_item_id=$1))
  AND NOT EXISTS (SELECT 1 FROM agent_run_tokens t JOIN work_item_executions e ON e.id=t.execution_id
@@ -325,6 +334,17 @@ func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, wo
 	}
 	if err := checkRouteHistory(ctx, q, item, execution, workflow); err != nil {
 		return err
+	}
+	// A reservation cannot substitute for an execution that a surviving
+	// public grant names. Never downgrade a damaged approval to a legacy signal.
+	var broken bool
+	err = q.QueryRow(ctx, sourceRouteLinks+`SELECT EXISTS (
+ SELECT 1 FROM action_approval_requests a LEFT JOIN work_item_executions e ON e.id=a.execution_id
+ WHERE a.action_kind='mctl-agents-approve'
+ AND ('i:'||a.work_item_id IN (SELECT node FROM route) OR 'e:'||a.execution_id IN (SELECT node FROM route))
+ AND (e.id IS NULL OR e.engine<>'temporal' OR (a.work_item_id<>'' AND a.work_item_id<>e.work_item_id)))`, item, execution, workflow).Scan(&broken)
+	if err != nil || broken {
+		return ErrSourceUnknown
 	}
 	return verifyRouteGrants(ctx, q, item, execution, workflow, nil)
 }
