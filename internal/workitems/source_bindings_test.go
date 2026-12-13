@@ -837,6 +837,18 @@ func TestSourceGrantCreationClock(t *testing.T) {
 	if !second.CreatedAt.Equal(now) {
 		t.Errorf("grant was timestamped before validation")
 	}
+	// A newer grant for another workflow must not supersede this execution.
+	other := open(t, f.s, CreateInput{}).ID
+	e, _, err := f.s.AttachExecution(t.Context(), ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: other, Engine: EngineTemporal, EngineRef: f.wf + "-other#run", Phase: PhaseRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = second.CreatedAt.Add(time.Second)
+	unrelated := approvalInput(f.s, other)
+	unrelated.WorkItemID, unrelated.ExecutionID, unrelated.ActionKind = other, e.ID, "mctl-agents-approve"
+	if !createApproval(t, f.s, unrelated).CreatedAt.After(second.CreatedAt) {
+		t.Fatal("expected a newer unrelated grant")
+	}
 	if _, err := f.s.ProposalForDecision(t.Context(), second.ID, f.wf, second.Target, f.spec.Reviewer, f.spec); err != nil {
 		t.Errorf("newest grant: %v", err)
 	}

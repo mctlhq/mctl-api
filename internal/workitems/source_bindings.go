@@ -1035,7 +1035,7 @@ func (s *Store) reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalR
 	}
 	var newest string
 	err = tx.QueryRow(ctx, `SELECT a.id FROM action_approval_requests a JOIN work_item_executions e ON e.id=a.execution_id
- JOIN work_items w ON w.id=e.work_item_id WHERE e.id=$1 AND e.work_item_id=$2 AND e.engine='temporal'
+ JOIN work_items w ON w.id=e.work_item_id WHERE a.execution_id=$1 AND e.work_item_id=$2 AND e.engine='temporal'
  AND (e.engine_ref=$3 OR left(e.engine_ref,length($3)+1)=$3||'#') AND w.tenant=$4 AND e.phase IN `+openPhasesSQL+`
  AND w.state IN ('active','waiting') AND a.action_kind=$5 ORDER BY a.created_at DESC,a.id LIMIT 1 FOR SHARE OF e,w`, p.Execution, b.Item, d.Workflow, b.Tenant, a.ActionKind).Scan(&newest)
 	if err != nil {
