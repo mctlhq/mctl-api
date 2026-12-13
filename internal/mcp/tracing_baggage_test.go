@@ -18,7 +18,11 @@ import (
 func TestCallerBaggageAndTracestateAreNotForwarded(t *testing.T) {
 	oldTP, oldProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
 	defer func() { otel.SetTracerProvider(oldTP); otel.SetTextMapPropagator(oldProp) }()
-	res, err := telemetry.Setup(context.Background(), telemetry.Config{Getenv: func(string) string { return "" }})
+	for _, k := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+		"OTEL_SDK_DISABLED", "OTEL_TRACES_SAMPLER"} {
+		t.Setenv(k, "")
+	}
+	res, err := telemetry.Setup(context.Background(), telemetry.Config{})
 	if err != nil {
 		t.Fatal(err)
 	}

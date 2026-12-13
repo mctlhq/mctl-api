@@ -27,12 +27,13 @@ import (
 // TracerName is the instrumentation scope used for spans created here.
 const TracerName = "github.com/mctlhq/mctl-api"
 
-// Config configures Setup.
+// Config configures Setup. Everything else comes from the process environment
+// and there is deliberately no override for it: the SDK and the OTLP exporter
+// read the OTEL_* variables themselves, so a substitute lookup here would apply
+// to only part of the configuration.
 type Config struct {
 	ServiceName string
 	Version     string
-	// Getenv overrides os.Getenv (tests).
-	Getenv func(string) string
 }
 
 // Result describes what Setup installed.
@@ -60,10 +61,6 @@ func ExporterEnabled(getenv func(string) string) bool {
 
 // Setup installs the global propagator and tracer provider.
 func Setup(ctx context.Context, cfg Config) (*Result, error) {
-	getenv := cfg.Getenv
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	// Trace context only, without tracestate. Baggage and tracestate are free
 	// caller text that nothing here reads: propagating them would copy it onto
 	// outbound requests, and tracestate is also exported with every span.
@@ -85,11 +82,11 @@ func Setup(ctx context.Context, cfg Config) (*Result, error) {
 	// default is applied only when the operator set none. It samples even
 	// under a remote parent marked "not sampled": the caller is untrusted and
 	// must not be able to suppress this service's spans.
-	if strings.TrimSpace(getenv("OTEL_TRACES_SAMPLER")) == "" {
+	if strings.TrimSpace(os.Getenv("OTEL_TRACES_SAMPLER")) == "" {
 		opts = append(opts, sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample(),
 			sdktrace.WithRemoteParentNotSampled(sdktrace.AlwaysSample()))))
 	}
-	exporting := ExporterEnabled(getenv)
+	exporting := ExporterEnabled(os.Getenv)
 	if exporting {
 		exp, err := otlptracehttp.New(ctx)
 		if err != nil {

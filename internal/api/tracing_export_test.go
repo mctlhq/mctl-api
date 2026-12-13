@@ -3,17 +3,47 @@ package api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/iotest"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/mctlhq/mctl-api/internal/telemetry"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 )
+
+// captureSink is an OTLP endpoint that appends every request body to sent. A
+// body it cannot read completely is reported: the absence checks below prove
+// nothing about a partial capture.
+func captureSink(report func(format string, args ...any), mu *sync.Mutex, sent *bytes.Buffer) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if _, err := io.Copy(sent, r.Body); err != nil {
+			report("OTLP sink: incomplete export body: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}
+}
+
+func TestCaptureSinkReportsUnreadableBody(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		sent     bytes.Buffer
+		reported bool
+	)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", iotest.ErrReader(errors.New("cut off")))
+	captureSink(func(string, ...any) { reported = true }, &mu, &sent).ServeHTTP(w, req)
+	if !reported || w.Code != http.StatusInternalServerError {
+		t.Fatalf("read failure accepted: reported=%v status=%d", reported, w.Code)
+	}
+}
 
 // Checks the bytes that actually leave the process: no client address, user
 // agent, raw path, query, header, Host, method, tracestate, unlisted attribute
@@ -23,11 +53,7 @@ func TestExportedSpansCarryNoCallerData(t *testing.T) {
 		mu   sync.Mutex
 		sent bytes.Buffer
 	)
-	sink := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		defer mu.Unlock()
-		_, _ = io.Copy(&sent, r.Body)
-	}))
+	sink := httptest.NewServer(captureSink(t.Errorf, &mu, &sent))
 	defer sink.Close()
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", sink.URL)
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
