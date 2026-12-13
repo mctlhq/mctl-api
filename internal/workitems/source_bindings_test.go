@@ -840,6 +840,14 @@ func TestSourceGrantCreationClock(t *testing.T) {
 	if _, err := f.s.ProposalForDecision(t.Context(), second.ID, f.wf, second.Target, f.spec.Reviewer, f.spec); err != nil {
 		t.Errorf("newest grant: %v", err)
 	}
+	for _, stamp := range []time.Time{second.CreatedAt, second.CreatedAt.Add(time.Second)} {
+		if _, err := f.s.pool.Exec(t.Context(), "UPDATE action_approval_requests SET created_at=$2 WHERE id=$1", first.ID, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := f.s.ReadProposal(t.Context(), f.run, f.id, 2); err != ErrSourceUnknown || got.Files != nil {
+			t.Errorf("accepted reordered grant history: %v", err)
+		}
+	}
 }
 
 func TestSourceGrantPolicyAtCommit(t *testing.T) {

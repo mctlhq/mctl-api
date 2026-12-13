@@ -632,6 +632,11 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  WHERE d.binding_id=$1
  ), related AS (
  SELECT id,state,target,execution_id,work_item_id,artifact_hash,created_at`+relatedSourceGrants+`
+ ), ordered AS (
+ SELECT p.version, r.created_at, lag(p.version) OVER sequence AS previous_version,
+ lag(r.created_at) OVER sequence AS previous_time
+ FROM related r JOIN source_proposals p ON p.binding_id=$1 AND r.target='source:'||$1||':'||p.version::text
+ WINDOW sequence AS (ORDER BY r.created_at,r.id)
  ), grants AS (
  SELECT * FROM related WHERE state<>'pending'
  )
@@ -651,6 +656,8 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  SELECT 1 FROM related g WHERE g.work_item_id<>$2 OR NOT EXISTS (
  SELECT 1 FROM source_proposals p WHERE p.binding_id=$1 AND g.target='source:'||$1||':'||p.version::text
  AND p.execution_id=g.execution_id AND p.digest=g.artifact_hash))
+ AND NOT EXISTS (
+ SELECT 1 FROM ordered WHERE previous_version>version OR previous_time>=created_at)
  AND NOT EXISTS (
  SELECT 1 FROM grants g JOIN related r ON r.target=g.target AND r.id<>g.id
  WHERE r.created_at>=g.created_at)
