@@ -216,7 +216,11 @@ func reservePublicRoute(ctx context.Context, tx pgx.Tx, item, execution, workflo
 // Cross-check independent execution references before treating it as intact.
 func checkSourceAttempts(ctx context.Context, q querier, item string) error {
 	var valid bool
-	err := q.QueryRow(ctx, `WITH refs(id) AS (
+	err := q.QueryRow(ctx, `WITH RECURSIVE roots(id,root_id) AS (
+ SELECT id,id FROM work_item_executions WHERE work_item_id=$1 AND resumed_from_execution_id=''
+ UNION SELECT child.id,roots.root_id FROM roots JOIN work_item_executions child
+ ON child.resumed_from_execution_id=roots.id WHERE child.work_item_id=$1
+ ), refs(id) AS (
  SELECT execution_id FROM agent_run_tokens WHERE work_item_id=$1
  UNION ALL SELECT result_id FROM work_item_requests WHERE work_item_id=$1 AND operation IN ('execution','resume')
  UNION ALL SELECT detail->>'execution_id' FROM work_item_events WHERE work_item_id=$1 AND kind IN ('execution_attached','resumed')
@@ -245,11 +249,7 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
  AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN execution_provenance p ON p.execution_id=e.id
  WHERE e.work_item_id=$1 AND (p.engine<>e.engine OR p.engine_run<>split_part(e.engine_ref,'#',1)
  OR p.parent_execution_id<>e.resumed_from_execution_id
- OR NOT EXISTS (SELECT 1 FROM work_item_executions root WHERE root.id=p.root_execution_id
- AND root.work_item_id=e.work_item_id AND root.resumed_from_execution_id='' AND root.attempt<=e.attempt)
- OR (p.parent_execution_id='' AND p.root_execution_id<>p.execution_id)
- OR EXISTS (SELECT 1 FROM execution_provenance parent WHERE parent.execution_id=p.parent_execution_id
- AND parent.root_execution_id<>p.root_execution_id)))
+ OR NOT EXISTS (SELECT 1 FROM roots WHERE roots.id=e.id AND roots.root_id=p.root_execution_id)))
  AND NOT EXISTS (SELECT 1 FROM work_item_executions e JOIN work_item_executions parent ON parent.id=e.resumed_from_execution_id
  WHERE e.work_item_id=$1 AND (parent.work_item_id<>e.work_item_id OR parent.attempt>=e.attempt))
  AND NOT EXISTS (SELECT 1 FROM (
@@ -353,7 +353,9 @@ func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, wo
  OR 'i:'||(b.record->>'work_item_id') IN (SELECT node FROM route)
  OR EXISTS (SELECT 1 FROM (VALUES(b.issue_url),(b.record->>'issue_url')) AS urls(url)
  WHERE lower('w:dev-loop-mctlhq-'||split_part(url,'/',5)||'-'||split_part(url,'/',7)) IN (SELECT node FROM route))
- ) OR EXISTS (SELECT 1 FROM action_approval_requests WHERE starts_with(target,'source:')
+ ) OR EXISTS (SELECT 1 FROM action_approval_requests a JOIN source_dispositions d ON d.approval_id=a.id
+ WHERE 'e:'||a.execution_id IN (SELECT node FROM route) OR 'i:'||a.work_item_id IN (SELECT node FROM route))
+ OR EXISTS (SELECT 1 FROM action_approval_requests WHERE starts_with(target,'source:')
  AND ('e:'||execution_id IN (SELECT node FROM route) OR 'i:'||work_item_id IN (SELECT node FROM route)))`, item, execution, workflow).Scan(&private)
 	if err != nil {
 		return ErrSourceUnknown

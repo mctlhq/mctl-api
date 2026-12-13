@@ -596,6 +596,9 @@ func TestSourcePublicExclusion(t *testing.T) {
 	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != ErrSourceForbidden {
 		t.Fatalf("bound public approval: %v", err)
 	}
+	if err := f.s.CheckPublicApproval(ctx, spec.Item, e.ID, spec.workflow(), true); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSourceDispatchGuard(t *testing.T) {
@@ -1128,6 +1131,18 @@ func TestSourceRestoreBrokenForeignKeys(t *testing.T) {
 		t.Error("missing provenance root")
 	}
 	exec("UPDATE execution_provenance SET root_execution_id=execution_id WHERE execution_id=$1", f.run.Execution)
+	exec("CREATE TEMP TABLE work_item_executions ON COMMIT DROP AS SELECT * FROM work_item_executions")
+	exec(`INSERT INTO work_item_executions(id,work_item_id,attempt,resumed_from_execution_id,engine,engine_ref)
+ VALUES('separate',$1,2,'','temporal','separate'),('child',$1,3,'separate','temporal','child')`, f.spec.Item)
+	exec(`INSERT INTO execution_provenance(execution_id,engine,engine_run,parent_execution_id,root_execution_id)
+ VALUES('child','temporal','child','separate',$1)`, f.run.Execution)
+	if check() == nil {
+		t.Error("accepted unrelated root across a provenance gap")
+	}
+	exec("UPDATE execution_provenance SET root_execution_id='separate' WHERE execution_id='child'")
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
 	exec("DELETE FROM work_items WHERE id=$1", f.spec.Item)
 	if check() == nil {
 		t.Error("missing execution owner")
@@ -1153,5 +1168,29 @@ func TestSourcePreMigrationGrant(t *testing.T) {
 	in.ActionKind = "mctl-agents-approve"
 	if _, created, err := s.CreateActionApproval(ctx, in); err != ErrSourceUnknown || created {
 		t.Fatalf("accepted grant for missing execution: %v", err)
+	}
+}
+
+func TestSourcePublicGrantLinkedToDisposition(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	f.write(t, 0)
+	item := open(t, f.s, CreateInput{}).ID
+	wf := f.wf + "-separate"
+	e, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: item, Engine: EngineTemporal, EngineRef: wf + "#public", Phase: PhaseSucceeded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := approvalInput(f.s, item)
+	in.WorkItemID, in.ExecutionID, in.ActionKind = item, e.ID, "mctl-agents-approve"
+	a := createApproval(t, f.s, in)
+	if err := f.s.CheckPublicApproval(ctx, item, e.ID, wf, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.pool.Exec(ctx, "INSERT INTO source_dispositions(binding_id,version,approval_id,status) VALUES($1,1,$2,'accepted')", f.id, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.DispatchPublicApproval(ctx, wf, true, func() error { t.Error("public signal with private disposition"); return nil }); err == nil {
+		t.Error("overlooked cross-linked disposition")
 	}
 }
