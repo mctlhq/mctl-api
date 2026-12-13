@@ -1,5 +1,61 @@
 # Changelog
 
+## [4.188.0](https://github.com/mctlhq/mctl-api/compare/4.187.0...4.188.0) (2026-12-13)
+
+
+### Features
+
+* seal issue source bindings and decide private proposal versions atomically ([2dc1ab7](https://github.com/mctlhq/mctl-api/commit/2dc1ab7652719e275324d1cf71b27ae9f6b7369e))
+* seal source bindings and store private proposal versions (D2, S2) ([c0f3a85](https://github.com/mctlhq/mctl-api/commit/c0f3a85a90a9b6d3ba5d24f9a62ced3b626c2a31))
+
+
+### Bug Fixes
+
+* account for surviving proposal and run-token links when admitting routes ([9b23195](https://github.com/mctlhq/mctl-api/commit/9b23195b76b7c64cf33affaabe6526a18feda0c1))
+* authorize execution before proposal lookup and version checks ([c7d01f1](https://github.com/mctlhq/mctl-api/commit/c7d01f185b6a8fca0aad1d8ae263530235f24ea5))
+* check deadlines after policy reload and preserve tombstoned execution history ([f4a2cbf](https://github.com/mctlhq/mctl-api/commit/f4a2cbfc6ff1ee7743ba02e8ab2c9e4cc11c69ef))
+* check execution owners and follow restored lineage before routing ([de75ebb](https://github.com/mctlhq/mctl-api/commit/de75ebb817b5b55cb76d01ea17a94df769f470fb))
+* check route evidence and attempt continuity before binding or attaching ([9350f64](https://github.com/mctlhq/mctl-api/commit/9350f6452a047df4479550d09a2fcce239e3807b))
+* derive roots from execution history and block cross-linked dispositions ([27b9df6](https://github.com/mctlhq/mctl-api/commit/27b9df669becc5eadda0db578f330a26362709b3))
+* enforce exclusive workflow attachments and signal outside database transactions ([a9de5fb](https://github.com/mctlhq/mctl-api/commit/a9de5fbb7b070bb5970b9251669a6bc6999eebea))
+* enforce schema requirements on execution creation and lock first attempt at bind ([f4cac9d](https://github.com/mctlhq/mctl-api/commit/f4cac9d89c3539a55662ff9d4cbb7d1b489b108d))
+* enforce strictly ordered grants across proposal versions ([eae9e18](https://github.com/mctlhq/mctl-api/commit/eae9e188a2ae9679771c903bb19b1cc2088e7b88))
+* exclude public approvals from bound and tombstoned workflows ([7bfd0f8](https://github.com/mctlhq/mctl-api/commit/7bfd0f876b80de6d47bf195b4e715ca4b49b10df))
+* gate private approval creation and retries on policy and verify archive continuity ([c1e81b3](https://github.com/mctlhq/mctl-api/commit/c1e81b37a4b20232c2c976b8d844b1e8b2a53a54))
+* guard result delivery and serialize late attachments against clock and route races ([e989415](https://github.com/mctlhq/mctl-api/commit/e9894154b20bba049e0f3630e5f916cea99fa85a))
+* isolate proposal executions and recheck token deadlines after locks ([4befbdf](https://github.com/mctlhq/mctl-api/commit/4befbdf8ab6c4eaead21bbf37e39865595b4b271))
+* persist late public attachments and verify dedicated grant hashes ([9110d09](https://github.com/mctlhq/mctl-api/commit/9110d09c4ca85924150635ef49339b477ce4e3b0))
+* persist public reservations across merged workflow histories ([1d49ae3](https://github.com/mctlhq/mctl-api/commit/1d49ae3424a45efaf463a0611790ca65a58c91b6))
+* persist public workflow reservations before signal and require complete binding schema ([ac33c9b](https://github.com/mctlhq/mctl-api/commit/ac33c9b6bbe8978aa1c738d8b68892278a2ea0e4))
+* preserve every valid UTF-8 byte and respect dedicated intent encodings ([9650166](https://github.com/mctlhq/mctl-api/commit/96501661acdcb8dd2ff173fdd84e43c1b4896e47))
+* recheck sealed policy at private grant commit and idempotent replay ([0872035](https://github.com/mctlhq/mctl-api/commit/0872035e3ce0e29cb51d258b255941ef99ed90ae))
+* recheck source grant expiry and preserve exact proposal bytes ([5fed145](https://github.com/mctlhq/mctl-api/commit/5fed14541e09b5f0b47a50293adb85138db81139))
+* reconcile execution references before admitting private work ([bd3f45f](https://github.com/mctlhq/mctl-api/commit/bd3f45f90df81473cbddf284ddc06f0ad5dd7efe))
+* reconcile pending grants and execution ownership after partial restores ([ef23f32](https://github.com/mctlhq/mctl-api/commit/ef23f32cb6abad3f94220d74da8a7ee7b0d30727))
+* reconcile public and private route evidence across closed and late attachments ([20ea3c0](https://github.com/mctlhq/mctl-api/commit/20ea3c04bad4be84ccebc6d033321e15f95cb6a8))
+* reconcile workflow event and request evidence before dispatch ([9d03087](https://github.com/mctlhq/mctl-api/commit/9d03087ee2560c2648649910526e1c6b83790d71))
+* reject incomplete version and approval history before serving proposals ([d4199bf](https://github.com/mctlhq/mctl-api/commit/d4199bf430e54b4c541d927791ebae33666d3545))
+* reject inconsistent provenance across the entire private workflow route ([14bf0fb](https://github.com/mctlhq/mctl-api/commit/14bf0fb9f3fd8f8f70374962df055e6d9e130ced))
+* reject missing event identities and orphan public approval executions ([ff8d0d4](https://github.com/mctlhq/mctl-api/commit/ff8d0d4ec4e11443312ebf0da03c5c4c3136e2cb))
+* reject superseded decisions and preserve issue repository paths ([edcfca6](https://github.com/mctlhq/mctl-api/commit/edcfca6839ec7ddd3ab9783eb384cb8668af41bb))
+* revalidate source policy after uploads and before transaction commit ([89222d0](https://github.com/mctlhq/mctl-api/commit/89222d0b6d1324785038661ff4f7135d074fb571))
+* serialize approval signalling with binding and retain schema guards through rollback ([2f1d495](https://github.com/mctlhq/mctl-api/commit/2f1d4954e6c87f8ab5941af4520781d94e56bc8c))
+* **telemetry:** close caller-controlled paths before trace export ([0990e5c](https://github.com/mctlhq/mctl-api/commit/0990e5ced02b80c59c3cb509d45c3db3e6b854bf))
+* **telemetry:** drop tracestate and unlisted span attributes ([55b2868](https://github.com/mctlhq/mctl-api/commit/55b2868b21bfe099b82464ecc999632babe3797a))
+* **telemetry:** filter every span route and drop the Getenv override ([5058c98](https://github.com/mctlhq/mctl-api/commit/5058c9824e3cb2f3916f4450458ca59f6e15a42e))
+* **telemetry:** limit caller input before trace export is enabled ([af9731c](https://github.com/mctlhq/mctl-api/commit/af9731cbbd280cd50cd59c5aeb7f5651cfde5126))
+* timestamp private approval requests after validation under both locks ([4ec9f0f](https://github.com/mctlhq/mctl-api/commit/4ec9f0f55584116f1cf92f1c7bbd802d966ec1b1))
+* use the same linked intent checks for binding discovery and history ([0ef0ee0](https://github.com/mctlhq/mctl-api/commit/0ef0ee0e03a98c6c6235ee5201dd659a98f21326))
+* validate execution lineage and event order for both approval routes ([3de5cab](https://github.com/mctlhq/mctl-api/commit/3de5cab855b486529bc8e76cfc9ee2286954610a))
+* validate linked intent before classifying private grants and pin decision time ([fd61ab7](https://github.com/mctlhq/mctl-api/commit/fd61ab7135be35731af775ad0005711f108bb053))
+* validate private grants at creation and reject an archived live head ([ba103d1](https://github.com/mctlhq/mctl-api/commit/ba103d103e2962c645c2ca4b1eee39c0a51c2ec8))
+* validate public grant execution before inserting an approval ([5edc26f](https://github.com/mctlhq/mctl-api/commit/5edc26fefedbe2a651334c530db8a8cabc0f3600))
+* verify complete history and attempt continuity before approval ([c5767a7](https://github.com/mctlhq/mctl-api/commit/c5767a7e1a8a05712dc6e34f08b6e0f3bd061f3c))
+* verify linked grant intent and decision authority and allow revoke retries ([c3b56dc](https://github.com/mctlhq/mctl-api/commit/c3b56dcc3049bb8f4f400efca5cd7bd8000915ff))
+* verify live head bytes and sealed identity before declaring absence ([3fe715b](https://github.com/mctlhq/mctl-api/commit/3fe715b900bb06f00ae96048f49b6ab979fadd49))
+* verify pre-migration item grants and execution roots ([2501d5a](https://github.com/mctlhq/mctl-api/commit/2501d5a5c5b4db913cb00ee60cc403f28c509aee))
+* verify runs before binding discovery and validate retention targets ([3da694f](https://github.com/mctlhq/mctl-api/commit/3da694fdc536c207c1f95c2d383b254cab69286a))
+
 ## [4.187.0](https://github.com/mctlhq/mctl-api/compare/4.186.3...4.187.0) (2026-12-12)
 
 
