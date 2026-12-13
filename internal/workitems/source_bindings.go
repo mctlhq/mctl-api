@@ -1,0 +1,461 @@
+package workitems
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/mctlhq/mctl-api/internal/proposalcontent"
+)
+
+var (
+	ErrSourceUnknown   = errors.New("source_unknown")
+	ErrSourceExists    = errors.New("source_binding_exists")
+	ErrSourceForbidden = errors.New("source_binding_forbidden")
+	ErrSourceConflict  = errors.New("proposal_conflict")
+	ErrVersionAbsent   = errors.New("proposal_version_absent")
+	ErrSourceInvalid   = errors.New("invalid_proposal")
+	issueKey           = regexp.MustCompile(`^https://github\.com/mctlhq/([A-Za-z0-9_][A-Za-z0-9_.-]{0,99})/issues/([1-9][0-9]*)$`)
+	repoPart           = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$`)
+	baseBranch         = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+	commitID           = regexp.MustCompile(`^[a-f0-9]{40}$`)
+	bindingKey         = regexp.MustCompile(`^sb_[a-f0-9]{16}$`)
+)
+
+// SourceSpec comes from the private operator policy, never the issue or a request body.
+type SourceSpec struct {
+	IssueURL    string `json:"issue_url" yaml:"issue_url"`
+	IssueRepoID int64  `json:"issue_repo_id" yaml:"issue_repo_id"`
+	Item        string `json:"work_item_id" yaml:"work_item_id"`
+	Tenant      string `json:"tenant" yaml:"tenant"`
+	Provider    string `json:"provider" yaml:"provider"`
+	Host        string `json:"host" yaml:"host"`
+	Owner       string `json:"owner" yaml:"owner"`
+	Repo        string `json:"repo" yaml:"repo"`
+	RepoID      int64  `json:"repo_id" yaml:"repo_id"`
+	Branch      string `json:"base_ref" yaml:"base_ref"`
+	Reviewer    string `json:"reviewer" yaml:"reviewer"`
+}
+
+func (s SourceSpec) Valid() bool {
+	return issueKey.MatchString(s.IssueURL) && s.Item != "" && s.Tenant != "" && s.Reviewer != "" &&
+		s.IssueRepoID > 0 && s.RepoID > 0 && repoPart.MatchString(s.Owner) && repoPart.MatchString(s.Repo) &&
+		baseBranch.MatchString(s.Branch) && !strings.Contains(s.Branch, "..") && !strings.HasSuffix(s.Branch, ".") &&
+		s.KnownHost()
+}
+
+func (s SourceSpec) KnownHost() bool {
+	return (s.Provider == "github" && s.Host == "github.com") || (s.Provider == "forgejo" && s.Host == "git.mctl.ai")
+}
+
+type SourceBinding struct {
+	SourceSpec
+	ID      string `json:"binding_id" yaml:"binding_id"`
+	SHA     string `json:"source_sha" yaml:"source_sha"`
+	Creator string `json:"created_by" yaml:"created_by"`
+}
+
+func (b SourceBinding) workflow() string {
+	m := issueKey.FindStringSubmatch(b.IssueURL)
+	return "dev-loop-mctlhq-" + m[1] + "-" + m[2]
+}
+
+func (b SourceBinding) sealed() ([]byte, string) {
+	data, _ := json.Marshal(b)
+	return data, fmt.Sprintf("sha256:%x", sha256.Sum256(data))
+}
+
+// BindSource receives the live repository identities and resolved branch SHA
+// from the trusted resolver. A revoked issue remains permanently occupied.
+func (s *Store) BindSource(ctx context.Context, spec SourceSpec, creator, sha string, issueID, repoID int64) (string, error) {
+	if !spec.Valid() || creator == "" || !commitID.MatchString(sha) || sha == strings.Repeat("0", 40) || spec.IssueRepoID != issueID || spec.RepoID != repoID {
+		return "", ErrSourceForbidden
+	}
+	number, err := strconv.ParseInt(issueKey.FindStringSubmatch(spec.IssueURL)[2], 10, 64)
+	if err != nil {
+		return "", ErrSourceForbidden
+	}
+	b := SourceBinding{SourceSpec: spec, ID: "sb_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16], SHA: sha, Creator: creator}
+	data, seal := b.sealed()
+	err = s.withTx(ctx, "bind:"+strings.ToLower(spec.IssueURL), func(tx pgx.Tx) error {
+		var active bool
+		if err := tx.QueryRow(ctx, `SELECT true FROM work_items WHERE id=$1 AND tenant=$2 AND state IN ('active','waiting') FOR SHARE`, spec.Item, spec.Tenant).Scan(&active); err != nil {
+			return sourceAccessError(err)
+		}
+		tag, err := tx.Exec(ctx, `INSERT INTO source_bindings(id,issue_url,issue_repo_id,issue_number,item_id,record,seal) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`, b.ID, spec.IssueURL, issueID, number, spec.Item, data, seal)
+		if err != nil {
+			return ErrSourceUnknown
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrSourceExists
+		}
+		return nil
+	})
+	if err != nil {
+		return "", sourceError(err)
+	}
+	return b.ID, nil
+}
+
+func sourceAccessError(err error) error {
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSourceForbidden
+	}
+	return ErrSourceUnknown
+}
+
+// Never return database details, source names or file bytes to a transport.
+func sourceError(err error) error {
+	switch err {
+	case nil, ErrSourceExists, ErrSourceConflict, ErrSourceForbidden, ErrVersionAbsent, ErrSourceInvalid:
+		return err
+	}
+	return ErrSourceUnknown
+}
+
+// All changes for a binding serialize on the same advisory lock, including
+// the grant decision, revocation and retention. A missing row is unknown.
+func lockedSource(ctx context.Context, tx pgx.Tx, id string) (SourceBinding, error) {
+	var b SourceBinding
+	if !bindingKey.MatchString(id) {
+		return b, ErrSourceUnknown
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "source:"+id); err != nil {
+		return b, ErrSourceUnknown
+	}
+	var raw []byte
+	var seal string
+	err := tx.QueryRow(ctx, `SELECT record,seal FROM source_bindings b WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=b.id)`, id).Scan(&raw, &seal)
+	if err != nil || json.Unmarshal(raw, &b) != nil || b.ID != id || !b.Valid() {
+		return SourceBinding{}, ErrSourceUnknown
+	}
+	if _, expected := b.sealed(); expected != seal {
+		return SourceBinding{}, ErrSourceUnknown
+	}
+	return b, nil
+}
+
+func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
+	if actor == "" {
+		return ErrSourceForbidden
+	}
+	return sourceError(s.withTx(ctx, "revoke:"+id, func(tx pgx.Tx) error {
+		if _, err := lockedSource(ctx, tx, id); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO source_revocations(binding_id,revoked_by) VALUES($1,$2)`, id, actor)
+		return err
+	}))
+}
+
+// ArchiveSourceVersions removes superseded or revoked content from normal
+// reads without deleting audit history. Never resurrect an earlier version.
+func (s *Store) ArchiveSourceVersions(ctx context.Context, id string, before time.Time) error {
+	if !bindingKey.MatchString(id) || before.IsZero() || before.After(s.now()) {
+		return ErrSourceInvalid
+	}
+	return sourceError(s.withTx(ctx, "source:"+id, func(tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, `INSERT INTO source_archives(binding_id,version)
+ SELECT binding_id,version FROM source_proposals WHERE binding_id=$1 AND created_at<$2
+ AND (version < (SELECT max(version) FROM source_proposals WHERE binding_id=$1)
+ OR EXISTS (SELECT 1 FROM source_revocations WHERE binding_id=$1))
+ ON CONFLICT DO NOTHING`, id, before)
+		return err
+	}))
+}
+
+type ProposalVersion struct {
+	BindingID string            `json:"binding_id" yaml:"binding_id"`
+	Version   int64             `json:"version" yaml:"version"`
+	Digest    string            `json:"content_digest" yaml:"content_digest"`
+	Files     map[string][]byte `json:"files,omitempty"`
+	Status    string            `json:"status" yaml:"status"`
+	Execution string            `json:"-"`
+}
+
+func validFiles(files map[string][]byte, digest string) bool {
+	n, total := 0, 0
+	for i, name := range proposalcontent.Names() {
+		data, ok := files[name]
+		if !ok && i == 3 {
+			continue
+		}
+		if data == nil || !utf8.Valid(data) || strings.IndexByte(string(data), 0) >= 0 {
+			return false
+		}
+		total += len(data)
+		n++
+	}
+	return n == len(files) && total <= 256<<10 && digest == proposalcontent.Digest(files)
+}
+
+type ProposalRun struct {
+	Token, Execution, Item, Scope string
+	Spec                          SourceSpec
+}
+
+func authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r ProposalRun, write bool) error {
+	if b.SourceSpec != r.Spec || b.Item != r.Item || r.Execution == "" || r.Token == "" {
+		return ErrSourceForbidden
+	}
+	agent := "issue-investigator"
+	if r.Scope == "implement" {
+		agent = "implementer"
+		if write {
+			return ErrSourceForbidden
+		}
+	} else if r.Scope != "investigate" {
+		return ErrSourceForbidden
+	}
+	var ok bool
+	err := tx.QueryRow(ctx, `SELECT true FROM agent_run_tokens t JOIN work_item_executions e ON t.execution_id=e.id
+ JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$1 AND t.execution_id=$2 AND t.work_item_id=$3
+ AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL AND t.expires_at>clock_timestamp()
+ AND w.tenant=$6 AND w.state IN ('active','waiting') AND e.engine='temporal'
+ AND (e.engine_ref=$7 OR left(e.engine_ref,length($7)+1)=$7||'#') AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, b.Tenant, b.workflow()).Scan(&ok)
+	if err != nil {
+		return sourceAccessError(err)
+	}
+	return nil
+}
+
+func readVersion(ctx context.Context, tx pgx.Tx, id string, v int64) (ProposalVersion, error) {
+	var p ProposalVersion
+	var raw []byte
+	var archived bool
+	err := tx.QueryRow(ctx, `SELECT p.binding_id,p.version,p.execution_id,p.digest,p.files,coalesce(d.status,'proposed'),a.binding_id IS NOT NULL
+ FROM source_proposals p LEFT JOIN source_dispositions d USING(binding_id,version)
+ LEFT JOIN source_archives a USING(binding_id,version)
+ WHERE p.binding_id=$1 AND ($2::bigint=0 OR p.version=$2) ORDER BY p.version DESC LIMIT 1`, id, v).Scan(&p.BindingID, &p.Version, &p.Execution, &p.Digest, &raw, &p.Status, &archived)
+	if errors.Is(err, pgx.ErrNoRows) && v > 0 {
+		return ProposalVersion{}, ErrVersionAbsent
+	}
+	if err != nil || archived || json.Unmarshal(raw, &p.Files) != nil || !validFiles(p.Files, p.Digest) {
+		return ProposalVersion{}, ErrSourceUnknown
+	}
+	return p, nil
+}
+
+func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, base int64, files map[string][]byte, digest string) (ProposalVersion, error) {
+	var out ProposalVersion
+	if base < 0 || !validFiles(files, digest) {
+		return out, ErrSourceInvalid
+	}
+	raw, err := json.Marshal(files)
+	if err != nil {
+		return out, ErrSourceInvalid
+	}
+	err = s.withTx(ctx, "publish:"+id, func(tx pgx.Tx) error {
+		b, err := lockedSource(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := authorizeRun(ctx, tx, b, r, true); err != nil {
+			return err
+		}
+		var head int64
+		if err := tx.QueryRow(ctx, `SELECT coalesce(max(version),0) FROM source_proposals WHERE binding_id=$1`, id).Scan(&head); err != nil {
+			return err
+		}
+		if head != base {
+			return ErrSourceConflict
+		}
+		if head > 0 {
+			p, err := readVersion(ctx, tx, id, head)
+			if err != nil {
+				return err
+			}
+			if p.Status == "accepted" {
+				return ErrSourceConflict
+			}
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,$2,$3,$4,$5)`, id, head+1, r.Execution, digest, raw)
+		if err != nil {
+			return err
+		}
+		out, err = readVersion(ctx, tx, id, head+1)
+		return err
+	})
+	if err != nil {
+		return ProposalVersion{}, sourceError(err)
+	}
+	return out, nil
+}
+
+func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v int64) (ProposalVersion, error) {
+	var out ProposalVersion
+	if v < 0 {
+		return out, ErrSourceInvalid
+	}
+	err := s.withTx(ctx, "read:"+id, func(tx pgx.Tx) error {
+		b, err := lockedSource(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := authorizeRun(ctx, tx, b, r, false); err != nil {
+			return err
+		}
+		out, err = readVersion(ctx, tx, id, v)
+		if err != nil {
+			return err
+		}
+		if r.Scope != "investigate" && out.Status != "accepted" {
+			return ErrSourceForbidden
+		}
+		return nil
+	})
+	if err != nil {
+		return ProposalVersion{}, sourceError(err)
+	}
+	return out, nil
+}
+
+// SourceTarget is deliberately not a valid public GitOps service/slug.
+func SourceTarget(id string, v int64) string { return "source:" + id + ":" + strconv.FormatInt(v, 10) }
+func IsSourceTarget(target string) bool      { return strings.HasPrefix(target, "source:") }
+
+type sourceDecision struct {
+	Workflow, Target, Reviewer string
+	Spec                       SourceSpec
+}
+
+// Check the current version, grant, execution and reviewer both when showing
+// the MFA page and under the grant lock when its form is submitted.
+func reviewVersion(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, d sourceDecision) (ProposalVersion, error) {
+	var zero ProposalVersion
+	parts := strings.Split(d.Target, ":")
+	if len(parts) != 3 || !IsSourceTarget(d.Target) || a.Target != d.Target || a.ActionKind != "mctl-agents-approve" || a.State != ApprovalPending {
+		return zero, ErrSourceConflict
+	}
+	b, err := lockedSource(ctx, tx, parts[1])
+	if err != nil {
+		return zero, err
+	}
+	if b.SourceSpec != d.Spec || b.Reviewer != d.Reviewer || b.workflow() != d.Workflow || b.Item != a.WorkItemID {
+		return zero, ErrSourceForbidden
+	}
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+a.ExecutionID); err != nil {
+		return zero, ErrSourceUnknown
+	}
+	p, err := readVersion(ctx, tx, b.ID, 0)
+	if err != nil {
+		return zero, err
+	}
+	if SourceTarget(b.ID, p.Version) != d.Target || p.Digest != a.ArtifactHash || p.Execution != a.ExecutionID || p.Status != "proposed" {
+		return zero, ErrSourceConflict
+	}
+	var newest string
+	err = tx.QueryRow(ctx, `SELECT a.id FROM action_approval_requests a JOIN work_item_executions e ON e.id=a.execution_id
+ JOIN work_items w ON w.id=e.work_item_id WHERE e.id=$1 AND e.work_item_id=$2 AND e.engine='temporal'
+ AND (e.engine_ref=$3 OR left(e.engine_ref,length($3)+1)=$3||'#') AND w.tenant=$4 AND e.phase IN `+openPhasesSQL+`
+ AND w.state IN ('active','waiting') AND a.action_kind=$5 ORDER BY a.created_at DESC,a.id LIMIT 1 FOR SHARE OF e,w`, p.Execution, b.Item, d.Workflow, b.Tenant, a.ActionKind).Scan(&newest)
+	if err != nil {
+		return zero, sourceAccessError(err)
+	}
+	if newest != a.ID {
+		return zero, ErrSourceConflict
+	}
+	return p, nil
+}
+
+func (s *Store) ProposalForDecision(ctx context.Context, grant, workflow, target, reviewer string, spec SourceSpec) (ProposalVersion, error) {
+	var out ProposalVersion
+	err := s.withTx(ctx, "action-approval:"+grant, func(tx pgx.Tx) error {
+		a, err := s.getActionApproval(ctx, tx, grant, " FOR SHARE")
+		if err != nil {
+			return err
+		}
+		out, err = reviewVersion(ctx, tx, a, sourceDecision{workflow, target, reviewer, spec})
+		return err
+	})
+	if err != nil {
+		return ProposalVersion{}, sourceError(err)
+	}
+	return out, nil
+}
+
+// DecideSourceProposal is called only from the fresh MFA confirmation path.
+func (s *Store) DecideSourceProposal(ctx context.Context, in ActionDecisionInput, workflow, target string, spec SourceSpec) (*ActionApprovalRequest, error) {
+	if !IsSourceTarget(target) || in.DecidedByPrincipalID == "" || in.DecidedViaPrincipalID != "" || (in.Decision == DecisionApprove && in.ContextDigest == "") {
+		return nil, ErrSourceForbidden
+	}
+	in.source = &sourceDecision{workflow, target, in.DecidedByPrincipalID, spec}
+	return s.DecideActionApproval(ctx, in)
+}
+
+func recordDisposition(ctx context.Context, tx pgx.Tx, a *ActionApprovalRequest, in ActionDecisionInput) error {
+	if in.source == nil {
+		return ErrSourceForbidden
+	}
+	p, err := reviewVersion(ctx, tx, a, *in.source)
+	if err != nil {
+		return err
+	}
+	status := "rejected"
+	if in.Decision == DecisionApprove {
+		status = "accepted"
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO source_dispositions(binding_id,version,approval_id,status) VALUES($1,$2,$3,$4)`, p.BindingID, p.Version, a.ID, status)
+	return sourceError(err)
+}
+
+// ResolveSource never infers "unbound" from a missing or inaccessible record.
+func (s *Store) ResolveSource(ctx context.Context, r ProposalRun) (SourceBinding, error) {
+	var out SourceBinding
+	err := s.withTx(ctx, "resolve:"+r.Item, func(tx pgx.Tx) error {
+		var id string
+		if err := tx.QueryRow(ctx, "SELECT id FROM source_bindings WHERE item_id=$1", r.Item).Scan(&id); err != nil {
+			return ErrSourceUnknown
+		}
+		b, err := lockedSource(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if err := authorizeRun(ctx, tx, b, r, false); err != nil {
+			return err
+		}
+		out = b
+		return nil
+	})
+	if err != nil {
+		return SourceBinding{}, sourceError(err)
+	}
+	return out, nil
+}
+
+// SourceIndex supports recovery of a lost create response and checking
+// occupation before contacting a provider. A miss here never grants permission
+// to route an issue to public GitOps. Only the binding operator may use it.
+func (s *Store) SourceIndex(ctx context.Context, spec SourceSpec) (string, bool, error) {
+	if !spec.Valid() {
+		return "", false, ErrSourceForbidden
+	}
+	var id string
+	var same bool
+	number, err := strconv.ParseInt(issueKey.FindStringSubmatch(spec.IssueURL)[2], 10, 64)
+	if err != nil {
+		return "", false, ErrSourceForbidden
+	}
+	err = s.pool.QueryRow(ctx, `SELECT id,issue_url=$1 AND item_id=$2 FROM source_bindings
+ WHERE lower(issue_url)=lower($1) OR item_id=$2 OR (issue_repo_id=$3 AND issue_number=$4::bigint) LIMIT 1`,
+		spec.IssueURL, spec.Item, spec.IssueRepoID, number).Scan(&id, &same)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, ErrSourceUnknown
+	}
+	if !same {
+		return "", true, ErrSourceExists
+	}
+	return id, true, nil
+}

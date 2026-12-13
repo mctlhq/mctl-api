@@ -252,6 +252,9 @@ func issuePath(workflow string) string {
 
 func (s *Service) evaluate(ctx context.Context, grant workitems.ActionApprovalRequest) (candidate, string) {
 	var c candidate
+	if workitems.IsSourceTarget(grant.Target) {
+		return c, "private_source"
+	}
 	workflow, run, reason := s.currentRun(ctx, grant)
 	if reason != "" {
 		return c, reason

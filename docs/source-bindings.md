@@ -1,0 +1,42 @@
+# Source binding and private proposal storage
+
+Implementation for [mctl-agents #1174](https://github.com/mctlhq/mctl-agents/issues/1174), D2 and S2. The source host registry is closed. The API stores content in PostgreSQL alongside work-item grants. The default configuration mounts no new routes. No new MCP tools, Argo jobs or automatic migrations are included.
+
+## Rollout boundary
+
+Do not admit a bound workflow with this change alone. Agents must select the store from durable binding state, park on unknown, and stop using public checkout, approval and artifact paths before any such run. A binding or its tombstone always wins over a missing or unreadable lookup. Only a separate positive determination of never-bound permits public routing. S2 provides no public fallback. Provider authorization, private evidence, consumer parity and synthetic admission require separate work.
+
+In a separately approved migration, apply [the additive SQL](../internal/workitems/source_bindings.sql) as a migration owner in the work-items database with the intended schema first on a trusted search path. Grant the existing runtime role SELECT and INSERT only on source_bindings, source_revocations, source_proposals, source_dispositions and source_archives. Use a different owner from the runtime. Deny public schema creation, DDL, trigger management, TRUNCATE, DELETE and UPDATE to the runtime. Validate backup protection, access logs, database error detail and retention privately before enabling. File bytes use JSON base64 encoding, which provides no encryption. The append-only triggers guard ordinary writes. The seal detects record drift. A privileged database administrator can replace both data and seals.
+
+Set MCTL_SOURCE_POLICY_FILE only after that review. It names a trusted, read-only YAML file. Replace it atomically and consistently on every replica. The file is read on each request and at both review steps. Do not store it in this repository. A missing or malformed file denies access. Use dedicated read-only credentials through MCTL_SOURCE_GITHUB_TOKEN_FILE and, for Forgejo, MCTL_SOURCE_FORGEJO_TOKEN_FILE. There is no fallback to GitOps credentials or an ambient proxy. Validate provider connectivity and API response shapes in an authorized environment before use. The test suite uses a fake transport.
+
+The top-level operator is a canonical principal ID of a direct human platform admin. Each element in entries has a source and run_ids. The latter is a separate explicit list of allowed run-token row IDs, never bearer secrets. An empty list grants no run access. The source contains issue_url, issue_repo_id, work_item_id, tenant, provider, host, owner, repo, repo_id, base_ref and reviewer. The reviewer is a canonical principal ID of a platform admin. Use one reviewed mapping per issue and work item. Run rotation changes only run_ids. An operator policy change cannot retarget a sealed binding. Later automated issuance must preserve these checks.
+
+## HTTP contract
+
+All paths below are relative to /api/v1. Use existing authentication. Responses have Cache-Control no-store. Keep request and response bodies out of logs, traces and third-party reporting.
+
+- POST /source-bindings/items/{item} takes no body or query. The operator selects an allowlisted work item. Its issue must be an existing GitHub issue under mctlhq. Resolve the branch through the fixed provider API, verify both repository identities before and after resolution and seal the full commit SHA. Only simple single-component branch names are supported. A second bind returns 409 source_binding_exists, including after revocation.
+- GET /source-bindings/items/{item} returns the operator's opaque ID for recovery. This also names a tombstone and never proves access. POST /source-bindings/{binding}/revoke takes no body and permanently tombstones the binding.
+- GET /work-items/{item}/executions/{execution}/source-binding returns the sealed source to the authorized run. Use the sealed SHA, never fetch a moving branch as a substitute. No provider credential is returned.
+- POST /work-items/{item}/executions/{execution}/proposals/{binding} is restricted to the allowlisted investigator. Send a JSON object containing base_version (zero for the first write), content_digest and files. Each file is a base64 string for exact UTF-8 bytes. Include requirements.md, design.md and tasks.md, with optional proposed-content.md. Empty and missing differ. The total decoded cap is 256 KiB and the request cap is 360 KiB. No arbitrary paths or extra fields. An accepted version cannot be superseded. A concurrent writer must re-read the head on conflict.
+- GET /work-items/{item}/executions/{execution}/proposals/{binding}/{version} takes a positive decimal or latest. The investigator can read history. An allowlisted implementer with implement scope can read accepted content only. A grant-pinned or generic service credential has no new route. The server checks the token row, expiry, revocation, scope, tenant, execution, workflow, work item and live binding. Treat only proposal_version_absent with access_confirmed true for an exact version as absence. A missing head, archived version, expired token, other 404, outage or malformed reply must park the caller.
+
+## Decision and recovery
+
+Use the existing control-worker grant path. Name the same work item, execution and artifact_hash, with action_kind mctl-agents-approve and target source:{binding_id}:{version}. The decision link carries an opaque private_grant. The reviewer must sign in with a second factor. The page renders the exact documents as escaped text. No public GitOps review is requested. On confirmation the API rechecks authority, grant, version, execution and digest. The decision and version disposition commit together. Neither a public approval workflow nor an implementation is dispatched by this path.
+
+ArchiveSourceVersions is a retention hook for a separately authorized maintenance process. It hides superseded versions or revoked histories without erasing evidence. The newest active version stays readable. Physical deletion, encryption policy and backup expiry are separate operational decisions.
+
+Stop admission first for rollback. Revoke affected bindings, remove run permissions, unset MCTL_SOURCE_POLICY_FILE and keep the tables and tombstones. Never roll back to a client that interprets missing storage as unbound. Restore the binding, content and grants together. Verify row seals and digests and reconcile decisions before readmission.
+
+## Verification
+
+With TEST_DATABASE_URL pointing at a disposable PostgreSQL 16 database, run the following from the repository root. The tests create tables and clean test data.
+
+```sh
+go test -p 1 -count=1 -run '^TestSource' ./internal/workitems ./internal/api
+go test -p 1 ./...
+```
+
+The byte vector is shared with mctl-agents #1215. PostgreSQL fixtures cover immutable history, concurrent writers, stale decisions, rollback, archive and revocation. The HTTP fixtures exercise the existing fake IdP and local handlers without starting a DevLoop.

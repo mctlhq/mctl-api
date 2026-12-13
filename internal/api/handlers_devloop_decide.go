@@ -38,6 +38,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/proposalcontent"
 	"github.com/mctlhq/mctl-api/internal/proposalreview"
 	"github.com/mctlhq/mctl-api/internal/workitems"
 )
@@ -165,11 +166,12 @@ type decideChallenge struct {
 	nonce    string
 	verifier string
 
-	identity    auth.Identity
-	amr         []string
-	csrfHash    [32]byte
-	reviewState string
-	reviewJobID string
+	identity     auth.Identity
+	amr          []string
+	csrfHash     [32]byte
+	reviewState  string
+	reviewJobID  string
+	sourceTarget string
 }
 
 type devLoopDecider struct {
@@ -285,6 +287,9 @@ func setDecideCookie(w http.ResponseWriter, value string, maxAge int) {
 // link or a form names: all of grant, cd and xd, or xd alone. False
 // otherwise, and when any value is malformed.
 func decideBindingFrom(workflowID string, v url.Values) (decisionBinding, bool) {
+	if grant := v.Get("private_grant"); grant != "" {
+		return decisionBinding{ApprovalRef: grant}, decideWorkflowRe.MatchString(workflowID) && decideGrantRe.MatchString(grant) && v.Get("cd") == "" && v.Get("xd") == "" && v.Get("grant") == ""
+	}
 	b := decisionBinding{ApprovalRef: v.Get("grant"), ContextDigest: v.Get("cd"), ContentDigest: v.Get("xd")}
 	if b.ApprovalRef == "" && b.ContextDigest == "" {
 		return b, decideWorkflowRe.MatchString(workflowID) && decideDigestRe.MatchString(b.ContentDigest)
@@ -312,10 +317,12 @@ func (h *Handlers) decideURL(workflowID string, b decisionBinding) (string, bool
 
 var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions" method="post" action="{{.SignIn.Action}}">
 <input type="hidden" name="workflow_id" value="{{.SignIn.WorkflowID}}">
+{{if and .SignIn.Grant (not .SignIn.CD)}}<input type="hidden" name="private_grant" value="{{.SignIn.Grant}}">{{else}}
 <input type="hidden" name="grant" value="{{.SignIn.Grant}}">
 <input type="hidden" name="cd" value="{{.SignIn.CD}}">
-<input type="hidden" name="xd" value="{{.SignIn.XD}}">
+<input type="hidden" name="xd" value="{{.SignIn.XD}}">{{end}}
 <button type="submit">Sign in to ZITADEL to decide</button></form>{{end}}
+{{range .Private}}<section><h2>{{.Name}}</h2><pre>{{.Text}}</pre></section>{{end}}
 {{with .Review}}<section aria-label="Advisory proposal review">
 <h2>{{.Title}}</h2>
 <p>{{.Reason}}</p>
@@ -333,11 +340,13 @@ var decidePage = shellPage("devloop-decide", `{{if .SignIn}}<form class="actions
 {{if .Findings}}<ul>{{range .Findings}}<li><bdi>{{.Heading}}: {{range .Segments}}{{if .Marker}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}</bdi></li>{{end}}</ul>{{end}}
 {{end}}`)
 
+type sourceDocument struct{ Name, Text string }
 type decidePageData struct {
-	Review *decideReviewPanel
-	Expiry time.Time
-	SignIn *struct{ Action, WorkflowID, Grant, CD, XD string }
-	Decide *struct{ Action, Challenge, CSRF string }
+	Private []sourceDocument
+	Review  *decideReviewPanel
+	Expiry  time.Time
+	SignIn  *struct{ Action, WorkflowID, Grant, CD, XD string }
+	Decide  *struct{ Action, Challenge, CSRF string }
 }
 
 func (d *devLoopDecider) renderPage(w http.ResponseWriter, status int, title string, lines []string, p decidePageData) {
@@ -604,6 +613,14 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 	// A content-only link takes the newest grant's own reference and context,
 	// and from here on is bound exactly like a notification's link.
 	bind := c.bind
+	private := workitems.IsSourceTarget(got.Context.Target)
+	if bind.ApprovalRef != "" && bind.ContextDigest == "" {
+		if !private {
+			d.failed(w, http.StatusConflict, "No matching private proposal.")
+			return
+		}
+		bind.ContextDigest, bind.ContentDigest = got.Context.Digest, got.Context.ArtifactHash
+	}
 	if bind.ApprovalRef == "" {
 		bind.ApprovalRef, bind.ContextDigest = got.Approval.ID, got.Context.Digest
 	}
@@ -625,11 +642,36 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		d.failed(w, http.StatusInternalServerError, "Internal error.")
 		return
 	}
-	panel := h.opts.ProposalReview.Panel(r.Context(), c.bind.ApprovalRef, got.Context.Target, c.bind.ContentDigest, c.workflowID)
+	var panel *proposalreview.Panel
+	var documents []sourceDocument
+	message := "Approving lets this DevLoop implement its proposal. Rejecting denies the approval; the DevLoop does not proceed."
+	if private {
+		a, spec, err := h.sourceReviewer(r.Context(), user, bind.ApprovalRef)
+		if err != nil || a.Target != got.Context.Target {
+			d.failed(w, http.StatusForbidden, "Private review unavailable.")
+			return
+		}
+		version, err := h.opts.WorkItems.ProposalForDecision(r.Context(), a.ID, c.workflowID, a.Target, user.PrincipalID(), spec)
+		if err != nil || version.Digest != bind.ContentDigest {
+			d.failed(w, http.StatusConflict, "Private proposal unavailable or changed.")
+			return
+		}
+		for _, name := range proposalcontent.Names() {
+			if data, ok := version.Files[name]; ok {
+				documents = append(documents, sourceDocument{name, string(data)})
+			}
+		}
+		message = "This records a decision on the private version shown below. No implementation is dispatched."
+	} else {
+		panel = h.opts.ProposalReview.Panel(r.Context(), c.bind.ApprovalRef, got.Context.Target, c.bind.ContentDigest, c.workflowID)
+	}
 	d.mu.Lock()
 	live := d.liveLocked(c, decideStarted, d.now())
 	if live {
 		c.bind = bind
+		if private {
+			c.sourceTarget = got.Context.Target
+		}
 		c.identity, c.amr, c.csrfHash, c.phase = id, amr, sha256.Sum256([]byte(csrf)), decideSignedIn
 		if panel != nil {
 			c.reviewState, c.reviewJobID = panel.State, panel.JobID
@@ -648,8 +690,8 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 		"Target: " + got.Context.Target,
 		"Risk: " + got.Context.RiskLevel + ", side effect: " + got.Context.SideEffect,
 		"Expires: " + expiryText(got.Context.ExpiresAt, d.now()),
-		"Approving lets this DevLoop implement its proposal. Rejecting denies the approval; the DevLoop does not proceed.",
-	}, decidePageData{Expiry: got.Context.ExpiresAt, Review: renderDecideReview(panel),
+		message,
+	}, decidePageData{Private: documents, Expiry: got.Context.ExpiresAt, Review: renderDecideReview(panel),
 		Decide: &struct{ Action, Challenge, CSRF string }{Action: decideConfirmPath, Challenge: c.id, CSRF: csrf}})
 }
 
@@ -693,6 +735,10 @@ func (h *Handlers) handleDevLoopDecideConfirm(w http.ResponseWriter, r *http.Req
 	if err != nil {
 		h.auditDecidePage(r, user, c.identity, c, "denied", err.Error())
 		d.failed(w, http.StatusForbidden, "You may no longer decide a DevLoop.")
+		return
+	}
+	if c.sourceTarget != "" {
+		h.confirmSource(w, r, user, c, decision)
 		return
 	}
 	var status int

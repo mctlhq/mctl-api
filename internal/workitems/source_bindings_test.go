@@ -1,0 +1,249 @@
+package workitems
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mctlhq/mctl-api/internal/proposalcontent"
+)
+
+func TestSourceDigest(t *testing.T) {
+	// Same bytes as mctlhq/mctl-agents tests/test_proposal_digest_remote.py,
+	// pinned by tests/fixtures/proposal-store-s1.json in #1215.
+	f := sourceFiles()
+	const want = "sha256:8aa09ba58c418ad07776b2486cc4c1dfadde3a7a74d5a282bcf5734a4fe46992"
+	if !validFiles(f, want) {
+		t.Fatal("shared digest")
+	}
+	f["proposed-content.md"] = []byte{}
+	if validFiles(f, want) {
+		t.Fatal("absent and empty conflated")
+	}
+	f["unexpected"] = []byte("x")
+	if validFiles(f, proposalcontent.Digest(f)) {
+		t.Fatal("unexpected file")
+	}
+	delete(f, "unexpected")
+	delete(f, "requirements.md")
+	if validFiles(f, proposalcontent.Digest(f)) {
+		t.Fatal("partial content")
+	}
+	f["requirements.md"] = make([]byte, 256<<10)
+	if validFiles(f, proposalcontent.Digest(f)) {
+		t.Fatal("oversized")
+	}
+}
+func sourceFiles() map[string][]byte {
+	return map[string][]byte{"requirements.md": []byte("# R\né \r\n"), "design.md": {}, "tasks.md": []byte("- [ ] one\n")}
+}
+
+type sourceFixture struct {
+	s    *Store
+	spec SourceSpec
+	id   string
+	run  ProposalRun
+	wf   string
+}
+
+func newSource(t *testing.T) sourceFixture {
+	t.Helper()
+	ctx := t.Context()
+	s := newStoreForTest(t)
+	ddl, err := os.ReadFile("source_bindings.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.pool.Exec(ctx, string(ddl)); err != nil {
+		t.Fatal(err)
+	}
+	item := open(t, s, CreateInput{})
+	n := time.Now().UnixNano()
+	wf := fmt.Sprintf("dev-loop-mctlhq-example-%d", n)
+	e, _, err := s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: item.ID, Engine: EngineTemporal, EngineRef: wf + "#request", Phase: PhaseRunning})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row, _, err := s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: e.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := SourceSpec{IssueURL: fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", n), IssueRepoID: 1, Item: item.ID, Tenant: item.Tenant, Provider: "forgejo", Host: "git.mctl.ai", Owner: "fixture", Repo: "private-canary", RepoID: 2, Branch: "main", Reviewer: "reviewer"}
+	id, err := s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sourceFixture{s, spec, id, ProposalRun{row.ID, e.ID, item.ID, "investigate", spec}, wf}
+}
+
+func (f sourceFixture) write(t *testing.T, v int64) ProposalVersion {
+	t.Helper()
+	files := sourceFiles()
+	p, err := f.s.WriteProposal(t.Context(), f.run, f.id, v, files, proposalcontent.Digest(files))
+	if err != nil || p.Version != v+1 || p.Status != "proposed" {
+		t.Fatalf("write: %v", err)
+	}
+	return p
+}
+func TestSourceLifecycle(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	bind := func(s SourceSpec) error {
+		_, err := f.s.BindSource(ctx, s, "operator", strings.Repeat("b", 40), 1, 2)
+		return err
+	}
+	if id, found, err := f.s.SourceIndex(ctx, f.spec); err != nil || !found || id != f.id {
+		t.Fatalf("lookup %v", err)
+	}
+	if bind(f.spec) != ErrSourceExists {
+		t.Fatal("second binding")
+	}
+	bad := f.spec
+	bad.Host = "unknown.invalid"
+	if bind(bad) != ErrSourceForbidden {
+		t.Fatal("unknown host")
+	}
+	bad = f.spec
+	bad.RepoID++
+	if bind(bad) != ErrSourceForbidden {
+		t.Fatal("repo id")
+	}
+	bad = f.spec
+	bad.Tenant = "other"
+	if bind(bad) != ErrSourceForbidden {
+		t.Fatal("tenant mismatch")
+	}
+	p := f.write(t, 0)
+	if _, err := f.s.ReadProposal(ctx, f.run, f.id, 2); err != ErrVersionAbsent {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"execution", "item", "token", "scope"} {
+		r := f.run
+		switch field {
+		case "execution":
+			r.Execution = "other"
+		case "item":
+			r.Item = "other"
+		case "scope":
+			r.Scope = "implement"
+		case "token":
+			r.Token = "other"
+		}
+		if _, err := f.s.ReadProposal(ctx, r, f.id, 2); err != ErrSourceForbidden {
+			t.Fatalf("%s: %v", field, err)
+		}
+		if _, err := f.s.WriteProposal(ctx, r, f.id, 1, p.Files, p.Digest); err != ErrSourceForbidden {
+			t.Fatalf("write %s: %v", field, err)
+		}
+	}
+	if _, err := f.s.WriteProposal(ctx, f.run, f.id, 1, p.Files, "wrong"); err != ErrSourceInvalid {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	for range 2 {
+		go func() { _, err := f.s.WriteProposal(ctx, f.run, f.id, 1, p.Files, p.Digest); results <- err }()
+	}
+	a, b := <-results, <-results
+	if a == nil {
+		a, b = b, a
+	}
+	if a != ErrSourceConflict || b != nil {
+		t.Fatalf("CAS %v %v", a, b)
+	}
+	if _, err := f.s.pool.Exec(ctx, "UPDATE source_proposals SET digest='wrong' WHERE binding_id=$1", f.id); err == nil {
+		t.Fatal("mutable version")
+	}
+	if err := f.s.ArchiveSourceVersions(ctx, f.id, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.ReadProposal(ctx, f.run, f.id, 1); err != ErrSourceUnknown {
+		t.Fatal(err)
+	}
+	if p, err := f.s.ReadProposal(ctx, f.run, f.id, 0); err != nil || p.Version != 2 {
+		t.Fatal("head lost")
+	}
+	if err := f.s.RevokeSource(ctx, f.id, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if bind(f.spec) != ErrSourceExists {
+		t.Fatal("rebound tombstone")
+	}
+	if _, err := f.s.ReadProposal(ctx, f.run, f.id, 2); err != ErrSourceUnknown {
+		t.Fatal(err)
+	}
+	if _, err := f.s.WriteProposal(ctx, f.run, f.id, 2, p.Files, p.Digest); err != ErrSourceUnknown {
+		t.Fatal(err)
+	}
+}
+
+func TestSourceGrant(t *testing.T) {
+	for _, tc := range []string{"approve", "deny", "stale", "digest", "revoked", "rollback", "reviewer"} {
+		t.Run(tc, func(t *testing.T) {
+			f := newSource(t)
+			ctx := t.Context()
+			p := f.write(t, 0)
+			in := approvalInput(f.s, f.id)
+			in.ActionKind = "mctl-agents-approve"
+			in.WorkItemID = f.run.Item
+			in.ExecutionID = f.run.Execution
+			in.Target = SourceTarget(f.id, 1)
+			in.ArtifactHash = p.Digest
+			if tc == "digest" {
+				in.ArtifactHash = "sha256:other"
+			}
+			a := createApproval(t, f.s, in)
+			decision := ActionDecisionInput{ID: a.ID, Decision: DecisionApprove, DecidedBy: "github:alice", DecidedByPrincipalID: "reviewer", ContextDigest: "strong"}
+			if tc == "deny" {
+				decision.Decision = DecisionDeny
+			}
+			if _, err := f.s.DecideActionApproval(ctx, decision); !errors.Is(err, ErrSourceForbidden) {
+				t.Fatalf("generic approval: %v", err)
+			}
+			if _, err := f.s.ProposalForDecision(ctx, a.ID, f.wf, a.Target, "other", f.spec); err == nil {
+				t.Fatal("wrong reviewer")
+			}
+			if _, err := f.s.ProposalForDecision(ctx, a.ID, f.wf, a.Target, "reviewer", f.spec); (err == nil) != (tc != "digest") {
+				t.Fatalf("review: %v", err)
+			}
+			switch tc {
+			case "reviewer":
+				decision.DecidedByPrincipalID = "other"
+			case "revoked":
+				if err := f.s.RevokeSource(ctx, f.id, "operator"); err != nil {
+					t.Fatal(err)
+				}
+			case "stale":
+				f.write(t, 1)
+			case "rollback":
+				// Force the grant UPDATE to fail after inserting its disposition.
+				decision.AuthorityBasis = "invalid\x00text"
+			}
+			_, err := f.s.DecideSourceProposal(ctx, decision, f.wf, a.Target, f.spec)
+			success := tc == "approve" || tc == "deny"
+			if (err == nil) != success {
+				t.Fatalf("decision: %v", err)
+			}
+			var status string
+			if err := f.s.pool.QueryRow(ctx, `SELECT coalesce((SELECT status FROM source_dispositions WHERE binding_id=$1),'proposed')`, f.id).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			current, err := f.s.ActionApproval(ctx, a.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, grant := "proposed", ApprovalPending
+			if tc == "approve" {
+				want, grant = "accepted", ApprovalApproved
+			}
+			if tc == "deny" {
+				want, grant = "rejected", ApprovalDenied
+			}
+			if status != want || current.State != grant {
+				t.Fatalf("partial decision %s %s", status, current.State)
+			}
+		})
+	}
+}

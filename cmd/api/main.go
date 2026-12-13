@@ -1610,6 +1610,7 @@ func main() {
 	}
 
 	options := mctlapi.Options{
+		SourcePolicyFile:               os.Getenv("MCTL_SOURCE_POLICY_FILE"),
 		Signup:                         signup,
 		GlovoC2KillSwitch:              glovoC2Kill,
 		Registry:                       registry,
