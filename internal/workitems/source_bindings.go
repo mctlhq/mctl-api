@@ -146,7 +146,18 @@ func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref 
 	}
 	// A missing item binding cannot authorize a cross-item attachment.
 	// Include evidence from the workflow and all of its previous executions.
-	return checkPublicApproval(ctx, tx, item, "", workflow, s.requireSourceSchema)
+	if err := checkPublicApproval(ctx, tx, item, "", workflow, s.requireSourceSchema); err != nil || !installed {
+		return err
+	}
+	// Preserve the association even if a restore later loses this execution.
+	_, err = tx.Exec(ctx, sourceRouteLinks+`INSERT INTO source_public_routes(workflow,item_id)
+ SELECT lower($3::text),$1::text WHERE EXISTS (SELECT 1 FROM source_public_routes
+ WHERE 'w:'||lower(workflow) IN (SELECT node FROM route) OR 'i:'||item_id IN (SELECT node FROM route))
+ ON CONFLICT DO NOTHING`, item, "", workflow)
+	if err != nil {
+		return ErrSourceUnknown
+	}
+	return nil
 }
 
 func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
@@ -380,6 +391,21 @@ func verifySourceGrants(ctx context.Context, tx sourceQuery, b SourceBinding) er
 	return verifyRouteGrants(ctx, tx, b.Item, "", b.workflow(), &b)
 }
 
+func matchesStoredIntent(a *ActionApprovalRequest) bool {
+	intent := ActionIntent{ExecutionID: a.ExecutionID, ActionKind: a.ActionKind, Target: a.Target,
+		ArgsDigest: a.ArgsDigest, PolicyRuleID: a.PolicyRuleID, PolicyVersion: a.PolicyVersion, ArtifactHash: a.ArtifactHash, WorkItemID: a.WorkItemID}
+	// GlovoIntent and GlovoBasketIntent encode the fingerprint once in
+	// ArgsDigest. Their stored rows also copy it into artifact_hash.
+	switch a.ActionKind {
+	case ActionKindGlovoPlaceOrderFake, ActionKindGlovoBasketApproval:
+		if a.ArtifactHash != a.ArgsDigest {
+			return false
+		}
+		intent.ArtifactHash = ""
+	}
+	return a.IntentHash == IntentHash(intent)
+}
+
 // A nil binding denotes a public route. Verify linked intents on both
 // paths so changing the target alone cannot switch the route.
 func verifyRouteGrants(ctx context.Context, tx sourceQuery, item, execution, workflow string, b *SourceBinding) error {
@@ -400,15 +426,7 @@ func verifyRouteGrants(ctx context.Context, tx sourceQuery, item, execution, wor
 		if err != nil {
 			return ErrSourceUnknown
 		}
-		// Dedicated approval kinds use their own intent encodings. They
-		// cannot own private targets or establish a DevLoop route.
-		if isDedicatedKind(a.ActionKind) && !IsSourceTarget(a.Target) {
-			continue
-		}
-		intent := ActionIntent{ExecutionID: a.ExecutionID, ActionKind: a.ActionKind, Target: a.Target,
-			ArgsDigest: a.ArgsDigest, PolicyRuleID: a.PolicyRuleID, PolicyVersion: a.PolicyVersion, ArtifactHash: a.ArtifactHash, WorkItemID: a.WorkItemID}
-		// Check the intent before classifying the target or action kind.
-		if a.IntentHash != IntentHash(intent) {
+		if !matchesStoredIntent(a) {
 			return ErrSourceUnknown
 		}
 		if b == nil {

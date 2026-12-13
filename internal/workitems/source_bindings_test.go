@@ -512,7 +512,13 @@ func TestSourceOrphanGrant(t *testing.T) {
 	if _, found, err := f.s.SourceIndex(ctx, spec); err != nil || found {
 		t.Fatalf("unrelated valid grant: %v", err)
 	}
-	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET target='other' WHERE id=$1", a.ID); err != nil {
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET action_kind='glovo.x' WHERE id=$1", a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceUnknown {
+		t.Errorf("reclassified grant: %v", err)
+	}
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET action_kind='github.merge_pr',target='other' WHERE id=$1", a.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceUnknown {
@@ -650,6 +656,10 @@ func TestSourceRouteLinks(t *testing.T) {
 	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceForbidden {
 		t.Errorf("late attachment: %v", err)
 	}
+	var reserved bool
+	if err := f.s.pool.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM source_public_routes WHERE workflow=$1 AND item_id=$2)", wf, spec.Item).Scan(&reserved); err != nil || !reserved {
+		t.Errorf("no durable item reservation: %v", err)
+	}
 	in := approvalInput(f.s, spec.Item)
 	in.WorkItemID = spec.Item
 	in.ExecutionID = "lost-" + spec.Item
@@ -753,5 +763,17 @@ func TestSourceIncompleteAdmission(t *testing.T) {
 	}
 	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err == nil {
 		t.Error("bound across gap")
+	}
+}
+
+func TestSourceDedicatedIntent(t *testing.T) {
+	in := GlovoIntent(GlovoBinding{ExecutionID: "exec", WorkItemID: "item", BasketFingerprint: "digest"})
+	a := ActionApprovalRequest{ExecutionID: in.ExecutionID, WorkItemID: in.WorkItemID, ActionKind: in.ActionKind, Target: in.Target, ArgsDigest: in.ArgsDigest, PolicyRuleID: in.PolicyRuleID, PolicyVersion: in.PolicyVersion, ArtifactHash: in.ArgsDigest, IntentHash: IntentHash(in)}
+	if !matchesStoredIntent(&a) {
+		t.Fatal("valid dedicated grant")
+	}
+	a.ArtifactHash = "other"
+	if matchesStoredIntent(&a) {
+		t.Fatal("changed duplicate fingerprint")
 	}
 }
