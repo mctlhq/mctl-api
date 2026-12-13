@@ -618,6 +618,9 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 				return err
 			}
 		}
+		if IsSourceTarget(in.Target) && in.ActionKind != "mctl-agents-approve" {
+			return ErrSourceForbidden
+		}
 		// A newer grant cannot slip between a private head check and its disposition.
 		if in.ActionKind == "mctl-agents-approve" {
 			if IsSourceTarget(in.Target) {
@@ -875,11 +878,12 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 			if err := s.recordDisposition(ctx, tx, cur, in); err != nil {
 				return err
 			}
-			if !s.now().Before(cur.ExpiresAt) {
-				return ErrApprovalExpired
-			}
 		}
 		now := s.now()
+		// Use the same instant for the validity test and persisted decision.
+		if in.source != nil && !now.Before(cur.ExpiresAt) {
+			return ErrApprovalExpired
+		}
 		var freshUntil *time.Time
 		if to == ApprovalApproved && in.FreshFor > 0 {
 			// LEAST(expires_at, now+FreshFor); the row is locked FOR UPDATE.

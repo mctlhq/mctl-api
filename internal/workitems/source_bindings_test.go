@@ -407,7 +407,7 @@ func TestSourceRunExpiresAtLock(t *testing.T) {
 }
 
 func TestSourceIncompleteRestore(t *testing.T) {
-	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation", "bad-content", "bad-history", "mislinked", "intent"} {
+	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation", "bad-content", "bad-history", "mislinked", "intent", "kind", "target"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newSource(t)
 			ctx := t.Context()
@@ -429,7 +429,7 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,$2,$3,$4)`, f.id, f.run.Execution, "sha256:"+strings.Repeat("0", 64), files)
 			case "lost-execution":
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,'missing',$2,$3)`, f.id, digest, files)
-			case "lost-disposition", "pending", "mislinked", "intent":
+			case "lost-disposition", "pending", "mislinked", "intent", "kind", "target":
 				f.write(t, 0)
 				in := approvalInput(f.s, f.id)
 				in.ActionKind = "mctl-agents-approve"
@@ -437,6 +437,15 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				in.ExecutionID = f.run.Execution
 				in.Target = SourceTarget(f.id, 1)
 				in.ArtifactHash = digest
+				if scenario == "kind" || scenario == "target" {
+					a := createApproval(t, f.s, in)
+					if scenario == "kind" {
+						_, err = f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET action_kind='other' WHERE id=$1", a.ID)
+					} else {
+						_, err = f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET target='other' WHERE id=$1", a.ID)
+					}
+					break
+				}
 				if scenario == "mislinked" || scenario == "intent" {
 					a := createApproval(t, f.s, in)
 					if scenario == "mislinked" {

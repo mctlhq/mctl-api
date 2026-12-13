@@ -81,7 +81,7 @@ func sourceOccupation(ctx context.Context, q querier, spec SourceSpec) error {
 	err := q.QueryRow(ctx, `SELECT EXISTS(
  SELECT 1 FROM action_approval_requests a
  LEFT JOIN work_item_executions e ON e.id=a.execution_id
- WHERE a.action_kind='mctl-agents-approve' AND starts_with(a.target,'source:')
+ WHERE starts_with(a.target,'source:')
  AND (a.work_item_id=$1 OR e.work_item_id=$1 OR
  (e.engine='temporal' AND (e.engine_ref=$2 OR starts_with(e.engine_ref,$2||'#'))))
  AND NOT EXISTS (SELECT 1 FROM source_bindings b WHERE b.id=split_part(a.target,':',2)
@@ -192,13 +192,14 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 }
 
 // A surviving grant may identify the source through any one of these links.
-const relatedSourceGrants = ` FROM action_approval_requests
- WHERE action_kind='mctl-agents-approve' AND starts_with(target,'source:')
- AND (work_item_id=$2 OR starts_with(target,'source:'||$1||':')
+const linkedApprovals = ` FROM action_approval_requests
+ WHERE (work_item_id=$2 OR starts_with(target,'source:'||$1||':')
  OR execution_id IN (SELECT id FROM work_item_executions WHERE work_item_id=$2))`
 
+const relatedSourceGrants = linkedApprovals + " AND starts_with(target,'source:')"
+
 func verifySourceGrants(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
-	rows, err := tx.Query(ctx, "SELECT "+actionApprovalColumns+relatedSourceGrants, b.ID, b.Item)
+	rows, err := tx.Query(ctx, "SELECT "+actionApprovalColumns+linkedApprovals, b.ID, b.Item)
 	if err != nil {
 		return ErrSourceUnknown
 	}
@@ -211,7 +212,14 @@ func verifySourceGrants(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
 		}
 		intent := ActionIntent{ExecutionID: a.ExecutionID, ActionKind: a.ActionKind, Target: a.Target,
 			ArgsDigest: a.ArgsDigest, PolicyRuleID: a.PolicyRuleID, PolicyVersion: a.PolicyVersion, ArtifactHash: a.ArtifactHash, WorkItemID: a.WorkItemID}
-		if a.IntentHash != IntentHash(intent) || a.WorkItemID != b.Item || !strings.HasPrefix(a.Target, "source:"+b.ID+":") || !a.ExpiresAt.After(a.CreatedAt) {
+		// Check the intent before classifying the target or action kind.
+		if a.IntentHash != IntentHash(intent) {
+			return ErrSourceUnknown
+		}
+		if !IsSourceTarget(a.Target) {
+			continue
+		}
+		if a.ActionKind != "mctl-agents-approve" || a.WorkItemID != b.Item || !strings.HasPrefix(a.Target, "source:"+b.ID+":") || !a.ExpiresAt.After(a.CreatedAt) {
 			return ErrSourceUnknown
 		}
 		if a.State == ApprovalPending {
