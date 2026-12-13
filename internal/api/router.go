@@ -56,8 +56,9 @@ import (
 // Options holds all dependencies for the API router.
 type Options struct {
 	// SourcePolicyFile enables private bindings and proposals only with a mounted allowlist.
-	SourcePolicyFile string
-	Signup           *SignupOptions
+	SourcePolicyFile     string
+	SourceSchemaRequired bool
+	Signup               *SignupOptions
 	// GlovoC2KillSwitch mounts the admin route that flips the mctl-glovo
 	// runtime kill switch; nil leaves it unmounted (404).
 	GlovoC2KillSwitch             *GlovoC2KillSwitch

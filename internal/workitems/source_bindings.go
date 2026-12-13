@@ -83,23 +83,25 @@ type sourceQuery interface {
 // Existing installations may have no source schema. A private grant is
 // still a veto even if that schema is unavailable after a restore.
 func checkPublicApproval(ctx context.Context, q querier, item, execution, workflow string, requireSchema bool) error {
-	var installed, private bool
-	err := q.QueryRow(ctx, `SELECT to_regclass('source_bindings') IS NOT NULL, EXISTS(
+	var installed int
+	var private bool
+	err := q.QueryRow(ctx, `SELECT num_nonnulls(to_regclass('source_bindings'),to_regclass('source_revocations'),
+ to_regclass('source_proposals'),to_regclass('source_archives'),to_regclass('source_dispositions')), EXISTS(
  SELECT 1 FROM action_approval_requests a WHERE starts_with(a.target,'source:') AND (
  ($1<>'' AND a.work_item_id=$1) OR ($2<>'' AND a.execution_id=$2)
  OR a.execution_id IN (SELECT id FROM work_item_executions WHERE
  ($3<>'' AND engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($3))
  OR work_item_id IN (SELECT work_item_id FROM work_item_executions WHERE id=$2))))`, item, execution, workflow).Scan(&installed, &private)
-	if err != nil || (!installed && requireSchema) {
+	if err != nil || (installed != 5 && (requireSchema || installed != 0)) {
 		return ErrSourceUnknown
 	}
 	if private {
 		return ErrSourceForbidden
 	}
-	if !installed {
+	if installed == 0 {
 		return nil
 	}
-	err = q.QueryRow(ctx, `WITH run AS (SELECT work_item_id, split_part(engine_ref,'#',1) AS wf FROM work_item_executions WHERE id=$2)
+	err = q.QueryRow(ctx, `WITH run AS (SELECT work_item_id, split_part(engine_ref,'#',1) AS wf FROM work_item_executions WHERE id=$2 OR ($3<>'' AND engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($3)))
  SELECT EXISTS(SELECT 1 FROM source_bindings b
  WHERE b.item_id=$1 OR b.record->>'work_item_id'=$1
  OR b.item_id IN (SELECT work_item_id FROM run) OR b.record->>'work_item_id' IN (SELECT work_item_id FROM run)
@@ -117,7 +119,23 @@ func checkPublicApproval(ctx context.Context, q querier, item, execution, workfl
 
 // CheckPublicApproval also guards legacy dispatch when no grant exists.
 func (s *Store) CheckPublicApproval(ctx context.Context, item, execution, workflow string, requireSchema bool) error {
-	return checkPublicApproval(ctx, s.pool, item, execution, workflow, requireSchema)
+	return checkPublicApproval(ctx, s.pool, item, execution, workflow, requireSchema || s.requireSourceSchema)
+}
+
+// WithRequiredSourceSchema stays enabled after removing the route policy.
+func WithRequiredSourceSchema(required bool) StoreOption {
+	return func(s *Store) { s.requireSourceSchema = required }
+}
+
+// DispatchPublicApproval closes the check-to-signal race with BindSource.
+// The caller supplies the bounded signal context and does not retry here.
+func (s *Store) DispatchPublicApproval(ctx context.Context, workflow string, requireSchema bool, signal func() error) error {
+	return s.withTx(ctx, "source-admission", func(tx pgx.Tx) error {
+		if err := checkPublicApproval(ctx, tx, "", "", workflow, requireSchema || s.requireSourceSchema); err != nil {
+			return err
+		}
+		return signal()
+	})
 }
 
 // BindSource receives the live repository identities and resolved branch SHA

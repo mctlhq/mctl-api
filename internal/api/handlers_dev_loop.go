@@ -649,7 +649,13 @@ func (h *Handlers) ApproveDevLoopWorkflow(w http.ResponseWriter, r *http.Request
 	// The decision is already durable: a cancelled request must not drop the
 	// signal, so it runs detached from the request with its own deadline.
 	sigCtx, sigCancel := devLoopSignalContext(r.Context())
-	err := h.opts.TemporalClient.SignalApprove(sigCtx, workflowID, payload)
+	signal := func() error { return h.opts.TemporalClient.SignalApprove(sigCtx, workflowID, payload) }
+	var err error
+	if h.opts.WorkItems != nil {
+		err = h.opts.WorkItems.DispatchPublicApproval(sigCtx, workflowID, h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile != "", signal)
+	} else {
+		err = signal()
+	}
 	sigCancel()
 	if err != nil {
 		if temporalclient.IsNotFound(err) {
@@ -1000,7 +1006,7 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 		return refuse(http.StatusServiceUnavailable, wiCodeUnavailable, "could not read the DevLoop's approval grant")
 	}
 	if h.opts.WorkItems == nil {
-		if h.opts.LegacyApproverDisabled || bind != nil {
+		if h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile != "" || h.opts.LegacyApproverDisabled || bind != nil {
 			return refuse(http.StatusServiceUnavailable, wiCodeUnavailable,
 				"the work-item store is not configured, so the DevLoop's approval grant cannot be read")
 		}
@@ -1017,7 +1023,7 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 		if len(execs) == 1 {
 			item, execution = execs[0].WorkItemID, execs[0].ID
 		}
-		if guardErr := h.opts.WorkItems.CheckPublicApproval(ctx, item, execution, workflowID, h.opts.SourcePolicyFile != ""); guardErr != nil {
+		if guardErr := h.opts.WorkItems.CheckPublicApproval(ctx, item, execution, workflowID, h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile != ""); guardErr != nil {
 			if errors.Is(guardErr, workitems.ErrSourceForbidden) {
 				return refuse(http.StatusForbidden, "private_decision_required", "private approval requires the decide page")
 			}

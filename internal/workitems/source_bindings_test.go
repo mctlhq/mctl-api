@@ -574,3 +574,45 @@ func TestSourcePublicExclusion(t *testing.T) {
 		t.Fatalf("bound public approval: %v", err)
 	}
 }
+
+func TestSourceDispatchGuard(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	if err := f.s.DispatchPublicApproval(ctx, f.wf, false, func() error { t.Error("bound signal"); return nil }); err != ErrSourceForbidden {
+		t.Fatal(err)
+	}
+	called := false
+	err := f.s.DispatchPublicApproval(ctx, f.wf+"-unbound", true, func() error {
+		called = true
+		tx, err := f.s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		var free bool
+		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtext('source-admission'))").Scan(&free); err != nil {
+			return err
+		}
+		if free {
+			t.Error("binding can race dispatch")
+		}
+		return nil
+	})
+	if err != nil || !called {
+		t.Fatalf("unbound signal: %v", err)
+	}
+	tx, err := f.s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL search_path=pg_catalog; CREATE TEMP TABLE action_approval_requests (target text,work_item_id text,execution_id text); CREATE TEMP TABLE work_item_executions (id text,work_item_id text,engine text,engine_ref text)"); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkPublicApproval(ctx, tx, "", "", f.wf, true); err != ErrSourceUnknown {
+		t.Errorf("lost schema: %v", err)
+	}
+	if err := checkPublicApproval(ctx, tx, "", "", f.wf, false); err != nil {
+		t.Errorf("pre-migration: %v", err)
+	}
+}

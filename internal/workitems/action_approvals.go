@@ -591,7 +591,7 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('source-admission'))"); err != nil {
 				return ErrSourceUnknown
 			}
-			if err := checkPublicApproval(ctx, tx, in.WorkItemID, in.ExecutionID, "", in.RequireSourceSchema); err != nil {
+			if err := checkPublicApproval(ctx, tx, in.WorkItemID, in.ExecutionID, "", in.RequireSourceSchema || s.requireSourceSchema); err != nil {
 				return err
 			}
 		}
@@ -891,7 +891,7 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 			return fmt.Errorf("%w: %s is %s", ErrApprovalAlreadyDecided, cur.ID, cur.State)
 		}
 		if cur.ActionKind == "mctl-agents-approve" && !IsSourceTarget(cur.Target) {
-			if err := checkPublicApproval(ctx, tx, cur.WorkItemID, cur.ExecutionID, "", false); err != nil {
+			if err := checkPublicApproval(ctx, tx, cur.WorkItemID, cur.ExecutionID, "", s.requireSourceSchema); err != nil {
 				return err
 			}
 		}

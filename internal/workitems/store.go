@@ -204,7 +204,8 @@ const (
 // id)), the agentregistry.promote pattern, so two surfaces racing on the same
 // item resolve to one effect and one idempotent replay or 409.
 type Store struct {
-	pool *pgxpool.Pool
+	requireSourceSchema bool
+	pool                *pgxpool.Pool
 	// The pool is shared (pgshared): a second Close must not drop
 	// another holder's reference.
 	releaseOnce sync.Once
