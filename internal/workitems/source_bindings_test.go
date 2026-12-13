@@ -248,6 +248,24 @@ func TestSourceGrant(t *testing.T) {
 			if tc == "deny" {
 				want, grant = "rejected", ApprovalDenied
 			}
+			if success {
+				token, _, err := f.s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "implementer", Scope: "implement", ExecutionID: f.run.Execution})
+				if err != nil {
+					t.Fatal(err)
+				}
+				run := f.run
+				run.Scope, run.Token = "implement", token.ID
+				for _, v := range []int64{0, 1, 2} {
+					got, err := f.s.ReadProposal(ctx, run, f.id, v)
+					if tc == "approve" && v != 2 {
+						if err != nil || got.Digest != p.Digest || got.Status != "accepted" {
+							t.Fatalf("accepted read %d: %v", v, err)
+						}
+					} else if err != ErrSourceForbidden || got.Files != nil {
+						t.Fatalf("disclosed version %d: %v", v, err)
+					}
+				}
+			}
 			if status != want || current.State != grant {
 				t.Fatalf("partial decision %s %s", status, current.State)
 			}
@@ -282,36 +300,45 @@ func TestSourceReviewExpiresWhileWaiting(t *testing.T) {
 }
 
 func TestSourceRunIsolation(t *testing.T) {
-	f := newSource(t)
-	ctx := t.Context()
-	p := f.write(t, 0)
-	in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: f.spec.Item, Engine: EngineTemporal, EngineRef: f.wf + "#request", Phase: PhaseSucceeded}
-	if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
-		t.Fatal(err)
-	}
-	in.EngineRef = f.wf + "#next"
-	in.Phase = PhaseRunning
-	next, _, err := f.s.AttachExecution(ctx, in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	token, _, err := f.s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: next.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := f.run
-	r.Token = token.ID
-	r.Execution = next.ID
-	if _, err := f.s.ResolveSource(ctx, r); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range []int64{0, 1} {
-		if got, err := f.s.ReadProposal(ctx, r, f.id, v); err != ErrSourceForbidden || got.Files != nil {
-			t.Error("other execution read content")
-		}
-	}
-	if _, err := f.s.WriteProposal(ctx, r, f.id, 1, p.Files, p.Digest); err != ErrSourceForbidden {
-		t.Error("other execution superseded content")
+	for _, populated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("populated=%t", populated), func(t *testing.T) {
+			f := newSource(t)
+			ctx := t.Context()
+			if populated {
+				f.write(t, 0)
+			}
+			files := sourceFiles()
+			in := ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: f.spec.Item, Engine: EngineTemporal, EngineRef: f.wf + "#request", Phase: PhaseSucceeded}
+			if _, _, err := f.s.AttachExecution(ctx, in); err != nil {
+				t.Fatal(err)
+			}
+			in.EngineRef = f.wf + "#next"
+			in.Phase = PhaseRunning
+			next, _, err := f.s.AttachExecution(ctx, in)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, _, err := f.s.MintAgentRunToken(ctx, MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: next.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := f.run
+			r.Token = token.ID
+			r.Execution = next.ID
+			if got, err := f.s.ResolveSource(ctx, r); err != ErrSourceForbidden || got.ID != "" {
+				t.Error("released another execution's binding")
+			}
+			for _, v := range []int64{0, 1, 2, 999999} {
+				if got, err := f.s.ReadProposal(ctx, r, f.id, v); err != ErrSourceForbidden || got.Files != nil {
+					t.Errorf("other execution read version %d: %v", v, err)
+				}
+			}
+			for _, base := range []int64{0, 1, 2, 999999} {
+				if _, err := f.s.WriteProposal(ctx, r, f.id, base, files, proposalcontent.Digest(files)); err != ErrSourceForbidden {
+					t.Errorf("version oracle at base %d: %v", base, err)
+				}
+			}
+		})
 	}
 }
 

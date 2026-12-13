@@ -203,6 +203,9 @@ type ProposalRun struct {
 	Spec                          SourceSpec
 }
 
+// Only the first execution of this workflow owns the binding. Decide this
+// before consulting proposal history so even an empty store looks the same
+// to a subsequent execution. Token rotation within an execution is allowed.
 func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r ProposalRun, write bool) error {
 	if b.SourceSpec != r.Spec || b.Item != r.Item || r.Execution == "" || r.Token == "" {
 		return ErrSourceForbidden
@@ -221,7 +224,11 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r 
  JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$1 AND t.execution_id=$2 AND t.work_item_id=$3
  AND e.work_item_id=$3 AND t.scope=$4 AND t.agent=$5 AND t.revoked_at IS NULL
  AND w.tenant=$6 AND w.state IN ('active','waiting') AND e.engine='temporal'
- AND (e.engine_ref=$7 OR left(e.engine_ref,length($7)+1)=$7||'#') AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, b.Tenant, b.workflow()).Scan(&ok)
+ AND (e.engine_ref=$7 OR left(e.engine_ref,length($7)+1)=$7||'#')
+ AND NOT EXISTS (SELECT 1 FROM work_item_executions earlier
+   WHERE earlier.work_item_id=e.work_item_id AND earlier.engine=e.engine AND earlier.attempt<e.attempt
+   AND (earlier.engine_ref=$7 OR left(earlier.engine_ref,length($7)+1)=$7||'#'))
+ AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, b.Tenant, b.workflow()).Scan(&ok)
 	if err != nil {
 		return sourceAccessError(err)
 	}
@@ -329,10 +336,14 @@ func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v in
 		if deadlineErr := s.checkSourceDeadline(ctx, tx, r.Token); deadlineErr != nil {
 			return deadlineErr
 		}
+		// Implementers cannot distinguish unpublished versions from missing ones.
+		if r.Scope == "implement" && (err != nil || out.Status != "accepted") {
+			return ErrSourceForbidden
+		}
 		if err != nil {
 			return err
 		}
-		if out.Execution != r.Execution || (r.Scope != "investigate" && out.Status != "accepted") {
+		if out.Execution != r.Execution {
 			return ErrSourceForbidden
 		}
 		return nil
