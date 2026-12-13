@@ -31,6 +31,7 @@ func TestDialogsStatusMiddleware(t *testing.T) {
 		{"other tenant", dialogs, "mctl_get_service_status", map[string]any{"team": "other", "service": "web"}, false},
 		{"no team", dialogs, "mctl_get_service_status", map[string]any{"service": "web"}, false},
 		{"empty team", dialogs, "mctl_get_service_status", map[string]any{"team": "", "service": "web"}, false},
+		{"secret as team", dialogs, "mctl_get_service_status", map[string]any{"team": "secret-bearer-value-0123456789abcdef", "service": "web"}, false},
 		{"team not a string", dialogs, "mctl_get_service_status", map[string]any{"team": []any{"labs"}, "service": "web"}, false},
 		{"another read tool", dialogs, "mctl_list_services", map[string]any{"team": "labs"}, false},
 		{"logs", dialogs, "mctl_get_service_logs", map[string]any{"team": "labs", "service": "web"}, false},
@@ -58,6 +59,9 @@ func TestDialogsStatusMiddleware(t *testing.T) {
 			}
 			if !c.want && (!res.IsError || !strings.Contains(res.Content[0].(mcplib.TextContent).Text, DialogsStatusCodeDenied)) {
 				t.Fatalf("refusal = %+v, want %s", res, DialogsStatusCodeDenied)
+			}
+			if !c.want && strings.Contains(res.Content[0].(mcplib.TextContent).Text, "secret-bearer-value") {
+				t.Fatalf("refusal echoes the team argument: %+v", res)
 			}
 		})
 	}

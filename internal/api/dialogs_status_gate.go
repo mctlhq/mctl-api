@@ -41,8 +41,8 @@ const (
 // GET /api/v1/status/{team}/{service} for a team it is bound to: the REST
 // read mctl_get_service_status makes over loopback with the caller's token.
 // Everything else answers 403 before any handler runs, so a route added to
-// the API tomorrow is closed to it too. A refusal is audited and logged; the
-// token never is.
+// the API tomorrow is closed to it too. A refusal is audited and logged with
+// its method only; neither the path nor the token is recorded.
 func (h *Handlers) dialogsStatusGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user := auth.UserFromContext(r.Context())
@@ -50,16 +50,18 @@ func (h *Handlers) dialogsStatusGate(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		route := r.Method + " " + r.URL.Path
-		slog.Warn("dialogs-status principal: route refused", "principal", user.ID, "route", route)
+		// Only the method is recorded, never the path: a misconfigured client
+		// could put its bearer secret in the path, and the log and the audit
+		// row would then keep it.
+		slog.Warn("dialogs-status principal: route refused", "principal", user.ID, "method", r.Method)
 		h.logAudit(r, audit.Entry{
 			UserID:    user.ID,
 			Operation: operationDialogsStatusDenied,
 			Status:    "denied",
 			RiskLevel: string(operations.RiskLow),
 			Parameters: map[string]string{
-				"route": route,
-				"code":  codeDialogsStatusRouteNotAllowed,
+				"method": r.Method,
+				"code":   codeDialogsStatusRouteNotAllowed,
 			},
 			Message: "route outside the dialogs-status principal",
 		})

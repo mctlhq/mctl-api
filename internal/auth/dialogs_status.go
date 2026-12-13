@@ -15,7 +15,6 @@
 package auth
 
 import (
-	"bufio"
 	"fmt"
 	"log/slog"
 	"os"
@@ -44,8 +43,9 @@ const (
 	DialogsStatusTool = "mctl_get_service_status"
 )
 
-// dialogsStatusTeamPattern is a DNS label, the shape of a tenant name.
-var dialogsStatusTeamPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
+// dialogsStatusTeamPattern is a DNS label, the shape of a tenant name: it
+// neither starts nor ends with '-'.
+var dialogsStatusTeamPattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // NewDialogsStatusUser builds the dialogs-status principal bound to teams.
 // Exported for tests; only the middleware mints it from a token. The slice is
@@ -99,13 +99,26 @@ func ParseDialogsStatusTeams(raw string) ([]string, error) {
 }
 
 // ValidateDialogsStatusEnv is the boot check (cmd/api config.validate): with
-// MCTL_DIALOGS_STATUS_TOKEN set, MCTL_DIALOGS_STATUS_TEAMS must be present and
-// well formed, or the process refuses to start. A token problem (too short,
-// shared with another principal) is not a boot error: like every other static
-// principal it only disables this one (dialogsStatusConfig).
+// MCTL_DIALOGS_STATUS_TOKEN set, the token must be long enough, must not equal
+// any other static principal's token, and MCTL_DIALOGS_STATUS_TEAMS must be
+// present and well formed, or the process refuses to start. A shared token is
+// a boot error, not only a disabled principal: some readers (the mctl-agent
+// service token among them) keep accepting a shared value, and the voice
+// integration holding it would then act with their rights.
 func ValidateDialogsStatusEnv() error {
-	if strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv)) == "" {
+	token := strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv))
+	if token == "" {
 		return nil
+	}
+	if len(token) < minSurfaceTokenLen {
+		return fmt.Errorf("%s is shorter than %d characters", dialogsStatusTokenEnv, minSurfaceTokenLen)
+	}
+	env, err := dialogsStatusCollision(token)
+	if err != nil {
+		return fmt.Errorf("%s is set: %w", dialogsStatusTokenEnv, err)
+	}
+	if env != "" {
+		return fmt.Errorf("%s equals the credential in %s; give each principal its own token", dialogsStatusTokenEnv, env)
 	}
 	if _, err := ParseDialogsStatusTeams(os.Getenv(dialogsStatusTeamsEnv)); err != nil {
 		return fmt.Errorf("%s is set: %w", dialogsStatusTokenEnv, err)
@@ -113,18 +126,61 @@ func ValidateDialogsStatusEnv() error {
 	return nil
 }
 
+// dialogsStatusSingleTokenEnvs are the variables that each hold one token.
+func dialogsStatusSingleTokenEnvs() []string {
+	envs := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv,
+		supportIncidentProducerTokenEnv, glovoFacadeTokenEnv}
+	for _, env := range surfaceTokenEnv {
+		envs = append(envs, env)
+	}
+	return envs
+}
+
+// dialogsStatusRefTokenEnvs are the variables that hold "ref=token" lines.
+var dialogsStatusRefTokenEnvs = []string{securityProviderTokensEnv, bridgeProviderTokensEnv}
+
+// dialogsStatusCollision returns the variable whose credential equals token,
+// or "" when none does. Single-token variables are compared whole; only the
+// "ref=token" variables are split into lines (no length limit per line). The
+// Glovo worker credential is read raw from its file, not through
+// glovoWorkerToken, which drops a credential it refused; a file that is
+// configured but cannot be read is an error, because the comparison could not
+// be made.
+func dialogsStatusCollision(token string) (string, error) {
+	for _, env := range dialogsStatusSingleTokenEnvs() {
+		if strings.TrimSpace(os.Getenv(env)) == token {
+			return env, nil
+		}
+	}
+	for _, env := range dialogsStatusRefTokenEnvs {
+		for _, line := range strings.Split(os.Getenv(env), "\n") {
+			if _, tok, ok := strings.Cut(strings.TrimSpace(line), "="); ok && strings.TrimSpace(tok) == token {
+				return env, nil
+			}
+		}
+	}
+	if path := strings.TrimSpace(os.Getenv(glovoWorkerTokenFileEnv)); path != "" {
+		raw, err := os.ReadFile(path) //nolint:gosec // operator-configured path
+		if err != nil {
+			return "", fmt.Errorf("cannot read %s to compare tokens: %w", glovoWorkerTokenFileEnv, err)
+		}
+		if strings.TrimSpace(string(raw)) == token {
+			return glovoWorkerTokenFileEnv, nil
+		}
+	}
+	return "", nil
+}
+
 var dialogsStatusUnsetLogged sync.Once
 
 // dialogsStatusConfig reads the dialogs-status token and its tenants. It
 // returns ("", nil), with the principal disabled and the reason logged, when
-// the token is unset, shorter than minSurfaceTokenLen, equal to the
-// mctl-agent service token or to any other static principal's token
-// (writers, registry publisher, support-incident producer, surfaces,
-// security and bridge providers, Glovo worker and facade), or when the
-// tenants are missing or malformed. The other readers refuse equality with
-// this token in turn, so a shared value disables both sides. Comparison
-// tokens are re-read from the environment, so a token that was itself
-// refused is still not reusable here. The token value is never logged.
+// the token is unset, shorter than minSurfaceTokenLen, equal to any other
+// static principal's token (dialogsStatusCollision), when that comparison
+// could not be made, or when the tenants are missing or malformed. Boot
+// refuses all but the unset case (ValidateDialogsStatusEnv); this is the
+// second line. The other readers refuse equality with this token in turn.
+// The token value is never logged.
 func dialogsStatusConfig() (string, []string) {
 	token := strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv))
 	if token == "" {
@@ -137,37 +193,14 @@ func dialogsStatusConfig() (string, []string) {
 		slog.Error("dialogs-status token too short; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "min_length", minSurfaceTokenLen)
 		return "", nil
 	}
-	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv,
-		supportIncidentProducerTokenEnv, securityProviderTokensEnv, bridgeProviderTokensEnv, glovoFacadeTokenEnv}
-	for _, env := range surfaceTokenEnv {
-		others = append(others, env)
+	env, err := dialogsStatusCollision(token)
+	if err != nil {
+		slog.Error("dialogs-status token could not be compared with the other tokens; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "error", err)
+		return "", nil
 	}
-	for _, env := range others {
-		v := strings.TrimSpace(os.Getenv(env))
-		if v == "" {
-			continue
-		}
-		if v == token {
-			slog.Error("dialogs-status token equals another principal's token; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "equals", env)
-			return "", nil
-		}
-		// Multi-line "ref=token" variables: compare each token too.
-		sc := bufio.NewScanner(strings.NewReader(v))
-		for sc.Scan() {
-			if _, tok, ok := strings.Cut(strings.TrimSpace(sc.Text()), "="); ok && strings.TrimSpace(tok) == token {
-				slog.Error("dialogs-status token equals another principal's token; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "equals", env)
-				return "", nil
-			}
-		}
-	}
-	// The Glovo worker credential lives in a file, not an env value. Read raw,
-	// not through glovoWorkerToken, which drops a credential it refused (and
-	// refuses one equal to this token).
-	if path := strings.TrimSpace(os.Getenv(glovoWorkerTokenFileEnv)); path != "" {
-		if raw, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(raw)) == token { //nolint:gosec // operator-configured path
-			slog.Error("dialogs-status token equals another principal's token; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "equals", glovoWorkerTokenFileEnv)
-			return "", nil
-		}
+	if env != "" {
+		slog.Error("dialogs-status token equals another principal's token; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "equals", env)
+		return "", nil
 	}
 	teams, err := ParseDialogsStatusTeams(os.Getenv(dialogsStatusTeamsEnv))
 	if err != nil {

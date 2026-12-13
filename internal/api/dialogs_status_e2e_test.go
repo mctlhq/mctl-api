@@ -3,6 +3,7 @@ package api_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +20,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/operations"
 )
 
-const dialogsE2EToken = "dialogs-status-e2e-token-0123456789abcdef"
+const dialogsE2EToken = "dialogs-status-e2e-token-0123456789abcdef" //nolint:gosec // test fixture, not a credential
 
 // dialogsStatusBackend serves the real router, behind the real auth
 // middleware, with the real in-process MCP server calling back into it over
@@ -189,6 +190,9 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 		{http.MethodPost, "/api/v1/incidents"},
 		{http.MethodPost, "/api/v1/operations/deploy/execute"},
 		{http.MethodPost, "/api/v1/usage/records"},
+		// A client that put its secret in the path: refused, and the
+		// secret is not recorded (checked on the audit rows below).
+		{http.MethodGet, "/api/v1/logs/" + dialogsE2EToken},
 	}
 	for _, c := range refused {
 		code, body := do(c.method, c.path)
@@ -204,7 +208,7 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 	for _, e := range log.List(1000) {
 		if e.Operation == "dialogs_status.denied" && e.Status == "denied" && e.UserID == auth.DialogsStatusUserID {
 			denied++
-			if strings.Contains(e.Parameters["route"], dialogsE2EToken) || strings.Contains(e.Message, dialogsE2EToken) {
+			if strings.Contains(fmt.Sprint(e.Parameters), dialogsE2EToken) || strings.Contains(e.Message, dialogsE2EToken) {
 				t.Fatalf("audit row carries the token: %+v", e)
 			}
 		}

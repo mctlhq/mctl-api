@@ -47,9 +47,13 @@ fixed set of tenants. It is a static token like the support-incident
 producer, not an OAuth session, and it is bound to tenants:
 
 - `MCTL_DIALOGS_STATUS_TOKEN`: at least 32 characters, compared in constant
-  time, and refused (the principal stays disabled, with an error log naming
-  the clashing variable, never the value) when it equals any other static
-  principal's token. Unset: the principal does not exist.
+  time. A short token, one equal to any other static principal's token, or
+  a configured Glovo worker token file that cannot be read for the
+  comparison refuses startup; the error names the clashing variable, never
+  the value. (Some readers, the mctl-agent service token among them, keep
+  accepting a shared value, so only disabling this principal would leave the
+  voice integration holding their rights.) Unset: the principal does not
+  exist.
 - `MCTL_DIALOGS_STATUS_TEAMS`: comma-separated tenant names, required with
   the token. Missing, empty, malformed, duplicated or `admins` refuses
   startup.
@@ -60,10 +64,12 @@ What it may do, enforced server-side in three places:
    admits only `POST`/`GET`/`DELETE /mcp` and
    `GET /api/v1/status/{team}/{service}` for a bound team. Every other route
    answers 403 `dialogs_status_route_not_allowed` and writes a
-   `dialogs_status.denied` audit row.
+   `dialogs_status.denied` audit row with the method only: the path, which
+   a misconfigured client could fill with its secret, is not recorded.
 2. On `/mcp`, `tools/list` shows it only `mctl_get_service_status`, and any
    other tool answers "not found" on `tools/call`. A middleware refuses that
-   tool for a `team` outside its tenants with `dialogs_status_denied`.
+   tool for a `team` outside its tenants with `dialogs_status_denied`,
+   without logging or echoing the `team` value.
 3. The status handler's own tenant check: `HasTenantAccess` admits exactly
    the bound tenants. The principal is not an admin, holds no named
    permission and has no groups, so principal mode

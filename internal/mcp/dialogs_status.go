@@ -65,9 +65,11 @@ func (s *Server) dialogsStatusMiddleware(next server.ToolHandlerFunc) server.Too
 		}
 		team, _ := req.GetArguments()["team"].(string)
 		if !user.DialogsStatusAllowsTeam(team) {
-			slog.Warn("dialogs-status principal: team refused", "principal", user.ID, "tool", tool, "team", team)
+			// The team value is neither logged nor echoed: a misconfigured
+			// client could pass its bearer secret there.
+			slog.Warn("dialogs-status principal: team refused", "principal", user.ID, "tool", tool)
 			return mcplib.NewToolResultError(fmt.Sprintf(
-				"%s: team %q is not one the dialogs-status principal may read", DialogsStatusCodeDenied, team)), nil
+				"%s: the team is not one the dialogs-status principal may read", DialogsStatusCodeDenied)), nil
 		}
 		return next(ctx, req)
 	}

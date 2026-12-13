@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const dialogsStatusToken32 = "dialogs-status-token-0123456789abcdef"
+const dialogsStatusToken32 = "dialogs-status-token-0123456789abcdef" //nolint:gosec // test fixture, not a credential
 
 // The dialogs-status principal authenticates from its own token, on both the
 // federation registry and the legacy chain, and carries nothing but its
@@ -99,6 +99,9 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 				t.Setenv(k, v)
 			}
 			t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+			if err := ValidateDialogsStatusEnv(); err == nil {
+				t.Fatal("boot accepted a token shared with another principal")
+			}
 			u := authAs(t, dialogsStatusToken32)
 			if u.IsDialogsStatus() {
 				t.Fatal("minted the dialogs-status principal from a shared token")
@@ -116,12 +119,52 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 		}
 		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", path)
 		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		if err := ValidateDialogsStatusEnv(); err == nil {
+			t.Fatal("boot accepted a token shared with the Glovo worker")
+		}
 		if u := authAs(t, dialogsStatusToken32); u.IsDialogsStatus() || u.IsGlovoWorker() {
 			t.Fatalf("a token shared with the Glovo worker still authenticates: %+v", u)
 		}
 	})
+	t.Run("glovo worker file unreadable", func(t *testing.T) {
+		t.Setenv("MCTL_AGENT_SERVICE_TOKEN", "svc-token-123")
+		// A directory: configured, but ReadFile fails.
+		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", t.TempDir())
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		if err := ValidateDialogsStatusEnv(); err == nil || !strings.Contains(err.Error(), "MCTL_GLOVO_WORKER_TOKEN_FILE") {
+			t.Fatalf("ValidateDialogsStatusEnv() = %v, want a refusal naming MCTL_GLOVO_WORKER_TOKEN_FILE", err)
+		}
+		if u := authAs(t, dialogsStatusToken32); u.IsDialogsStatus() {
+			t.Fatalf("minted although the worker token could not be compared: %+v", u)
+		}
+	})
+	t.Run("ref token after a long line", func(t *testing.T) {
+		t.Setenv("MCTL_AGENT_SERVICE_TOKEN", "svc-token-123")
+		t.Setenv("SECURITY_PROVIDERS", secProvidersJSON)
+		t.Setenv("MCTL_SECURITY_PROVIDER_TOKENS", "junk="+strings.Repeat("x", 70*1024)+"\ntrivy="+dialogsStatusToken32)
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		if err := ValidateDialogsStatusEnv(); err == nil {
+			t.Fatal("boot accepted a token shared with a security provider listed after a long line")
+		}
+		if u := authAs(t, dialogsStatusToken32); u.IsDialogsStatus() {
+			t.Fatalf("minted from a token shared with a security provider: %+v", u)
+		}
+	})
+	t.Run("ref syntax in a single-token variable is not split", func(t *testing.T) {
+		t.Setenv("MCTL_AGENT_SERVICE_TOKEN", "prefix="+dialogsStatusToken32)
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		if err := ValidateDialogsStatusEnv(); err != nil {
+			t.Fatalf("ValidateDialogsStatusEnv() = %v", err)
+		}
+		if u := authAs(t, dialogsStatusToken32); !u.IsDialogsStatus() {
+			t.Fatalf("a distinct token was refused: %+v", u)
+		}
+	})
 	t.Run("too short", func(t *testing.T) {
 		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", "short-dialogs-token")
+		if err := ValidateDialogsStatusEnv(); err == nil {
+			t.Fatal("boot accepted a short token")
+		}
 		if u := authAs(t, "short-dialogs-token"); u.IsDialogsStatus() {
 			t.Fatal("minted from a short token")
 		}
@@ -141,7 +184,7 @@ func TestDialogsStatusTeamsAreRequired(t *testing.T) {
 	t.Setenv("AUTH_REQUIRED", "true")
 	t.Setenv("MCTL_AGENT_SERVICE_TOKEN", "svc-token-123")
 	t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
-	for _, raw := range []string{"", "  ", "labs,", ",labs", "Labs", "labs/x", "admins", "labs,labs", "-labs", strings.Repeat("a", 64)} {
+	for _, raw := range []string{"", "  ", "labs,", ",labs", "Labs", "labs/x", "admins", "labs,labs", "-labs", "labs-", strings.Repeat("a", 64)} {
 		t.Run(raw, func(t *testing.T) {
 			t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", raw)
 			if err := ValidateDialogsStatusEnv(); err == nil || !strings.Contains(err.Error(), "MCTL_DIALOGS_STATUS_TEAMS") {
