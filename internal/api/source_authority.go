@@ -76,11 +76,15 @@ func (h *Handlers) ServeSourceGrant(ctx context.Context, raw net.Conn, a SourceA
 		return false
 	}
 	body, err := json.Marshal(grant)
-	if err != nil || len(body) > 8192 {
+	if err != nil {
+		return false
+	}
+	size := len(body)
+	if size < 1 || size > 8192 {
 		return false
 	}
 	tag := sha256.Sum256(request[:])
-	reply := binary.BigEndian.AppendUint32(tag[:], uint32(len(body)))
+	reply := binary.BigEndian.AppendUint32(tag[:], uint32(size))
 	reply = append(reply, body...)
 	n, err := conn.Write(reply)
 	return err == nil && n == len(reply)
