@@ -138,6 +138,9 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  WHERE operation IN ('execution','resume') AND result_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM work_item_execution_requests WHERE execution_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||resumed_from_execution_id FROM work_item_execution_requests WHERE resumed_from_execution_id<>''
+ UNION ALL SELECT 'e:'||execution_id,'e:'||parent_execution_id FROM execution_provenance WHERE parent_execution_id<>''
+ UNION ALL SELECT 'e:'||execution_id,'e:'||root_execution_id FROM execution_provenance WHERE root_execution_id<>execution_id
+ UNION ALL SELECT 'e:'||id,'e:'||resumed_from_execution_id FROM work_item_executions WHERE resumed_from_execution_id<>''
  UNION ALL SELECT 'e:'||execution_id,'w:'||lower(engine_run) FROM execution_provenance WHERE engine='temporal'
  UNION ALL SELECT 'i:'||item_id,'w:'||lower(workflow) FROM source_public_routes WHERE item_id<>''
  UNION ALL SELECT 'i:'||work_item_id,'e:'||execution_id FROM action_approval_requests
@@ -221,7 +224,8 @@ func checkSourceAttempts(ctx context.Context, q querier, item string) error {
  UNION ALL SELECT resumed_from_execution_id FROM work_item_execution_requests WHERE work_item_id=$1
  UNION ALL SELECT resumed_from_execution_id FROM work_item_executions WHERE work_item_id=$1
  )
- SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
+ SELECT EXISTS (SELECT 1 FROM work_items WHERE id=$1)
+ AND coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
  AND NOT EXISTS (SELECT 1 FROM work_item_events ev LEFT JOIN work_item_executions e
  ON e.id=ev.detail->>'execution_id' AND e.work_item_id=ev.work_item_id
  WHERE ev.work_item_id=$1 AND ev.kind IN ('execution_attached','resumed','execution_request_fulfilled','execution_orphan_closed')

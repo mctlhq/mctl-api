@@ -1078,3 +1078,43 @@ func TestSourceRestoreWitnesses(t *testing.T) {
 		t.Error("empty resume result")
 	}
 }
+
+func TestSourceRestoreBrokenForeignKeys(t *testing.T) {
+	f := newSource(t)
+	ctx := t.Context()
+	tx, err := f.s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := tx.Rollback(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	// Shadow tables only in this transaction to simulate a partial restore.
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := tx.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("CREATE TEMP TABLE work_items ON COMMIT DROP AS SELECT * FROM work_items")
+	exec("CREATE TEMP TABLE execution_provenance ON COMMIT DROP AS SELECT * FROM execution_provenance")
+	check := func() error { return checkRouteHistory(ctx, tx, "", "", f.wf) }
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	exec("DELETE FROM work_items WHERE id=$1", f.spec.Item)
+	if check() == nil {
+		t.Error("missing execution owner")
+	}
+	exec("INSERT INTO work_items(id) VALUES ($1)", f.spec.Item)
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO execution_provenance(execution_id,engine,engine_run,parent_execution_id)
+ VALUES('lost-child','temporal','different',$1)`, f.run.Execution)
+	if check() == nil {
+		t.Error("missing resumed execution")
+	}
+}
