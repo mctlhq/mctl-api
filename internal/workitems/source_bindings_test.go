@@ -163,6 +163,9 @@ func TestSourceLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.s.now = func() time.Time { return cutoff }
+	if err := f.s.ArchiveSourceVersions(ctx, "sb_0000000000000000", cutoff); err != ErrSourceUnknown {
+		t.Errorf("missing archive target: %v", err)
+	}
 	if err := f.s.ArchiveSourceVersions(ctx, f.id, cutoff); err != nil {
 		t.Fatal(err)
 	}
@@ -173,6 +176,9 @@ func TestSourceLifecycle(t *testing.T) {
 		t.Fatal("head lost")
 	}
 	if err := f.s.RevokeSource(ctx, f.id, "operator"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.ArchiveSourceVersions(ctx, f.id, cutoff); err != nil {
 		t.Fatal(err)
 	}
 	if bind(f.spec) != ErrSourceExists {
@@ -338,6 +344,21 @@ func TestSourceRunIsolation(t *testing.T) {
 					t.Errorf("version oracle at base %d: %v", base, err)
 				}
 			}
+			if err := f.s.RevokeSource(ctx, f.id, "operator"); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := f.s.ResolveSource(ctx, r); err != ErrSourceForbidden || got.ID != "" {
+				t.Errorf("revoked binding disclosed: %v", err)
+			}
+			for _, id := range []string{f.id, "sb_0000000000000000"} {
+				if _, err := f.s.ReadProposal(ctx, r, id, 1); err != ErrSourceForbidden {
+					t.Errorf("binding disclosed on read: %v", err)
+				}
+				if _, err := f.s.WriteProposal(ctx, r, id, 0, files, proposalcontent.Digest(files)); err != ErrSourceForbidden {
+					t.Errorf("binding disclosed on write: %v", err)
+				}
+			}
+
 		})
 	}
 }

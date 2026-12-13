@@ -64,7 +64,7 @@ type SourceBinding struct {
 	Creator string `json:"created_by" yaml:"created_by"`
 }
 
-func (b SourceBinding) workflow() string {
+func (b SourceSpec) workflow() string {
 	m := issueKey.FindStringSubmatch(b.IssueURL)
 	return "dev-loop-mctlhq-" + m[1] + "-" + m[2]
 }
@@ -132,9 +132,15 @@ func lockedSource(ctx context.Context, tx pgx.Tx, id string) (SourceBinding, err
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "source:"+id); err != nil {
 		return b, ErrSourceUnknown
 	}
+	return sealedSource(ctx, tx, id, false)
+}
+
+// The caller holds the source advisory lock. Only retention may include tombstones.
+func sealedSource(ctx context.Context, tx pgx.Tx, id string, includeRevoked bool) (SourceBinding, error) {
+	var b SourceBinding
 	var raw []byte
 	var seal string
-	err := tx.QueryRow(ctx, `SELECT record,seal FROM source_bindings b WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=b.id)`, id).Scan(&raw, &seal)
+	err := tx.QueryRow(ctx, `SELECT record,seal FROM source_bindings b WHERE id=$1 AND ($2 OR NOT EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=b.id))`, id, includeRevoked).Scan(&raw, &seal)
 	if err != nil || json.Unmarshal(raw, &b) != nil || b.ID != id || !b.Valid() {
 		return SourceBinding{}, ErrSourceUnknown
 	}
@@ -164,6 +170,9 @@ func (s *Store) ArchiveSourceVersions(ctx context.Context, id string, before tim
 		return ErrSourceInvalid
 	}
 	return sourceError(s.withTx(ctx, "source:"+id, func(tx pgx.Tx) error {
+		if _, err := sealedSource(ctx, tx, id, true); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `INSERT INTO source_archives(binding_id,version)
  SELECT binding_id,version FROM source_proposals WHERE binding_id=$1 AND created_at<$2
  AND (version < (SELECT max(version) FROM source_proposals WHERE binding_id=$1)
@@ -206,8 +215,8 @@ type ProposalRun struct {
 // Only the first execution of this workflow owns the binding. Decide this
 // before consulting proposal history so even an empty store looks the same
 // to a subsequent execution. Token rotation within an execution is allowed.
-func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r ProposalRun, write bool) error {
-	if b.SourceSpec != r.Spec || b.Item != r.Item || r.Execution == "" || r.Token == "" {
+func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, write bool) error {
+	if !r.Spec.Valid() || r.Spec.Item != r.Item || r.Execution == "" || r.Token == "" {
 		return ErrSourceForbidden
 	}
 	agent := "issue-investigator"
@@ -228,11 +237,34 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, b SourceBinding, r 
  AND NOT EXISTS (SELECT 1 FROM work_item_executions earlier
    WHERE earlier.work_item_id=e.work_item_id AND earlier.engine=e.engine AND earlier.attempt<e.attempt
    AND (earlier.engine_ref=$7 OR left(earlier.engine_ref,length($7)+1)=$7||'#'))
- AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, b.Tenant, b.workflow()).Scan(&ok)
+ AND e.phase IN `+openPhasesSQL+` FOR SHARE OF t,e,w`, r.Token, r.Execution, r.Item, r.Scope, agent, r.Spec.Tenant, r.Spec.workflow()).Scan(&ok)
 	if err != nil {
 		return sourceAccessError(err)
 	}
 	return s.checkSourceDeadline(ctx, tx, r.Token)
+}
+
+// Authenticate against the operator policy before any binding lookup.
+// An empty ID is permitted only for resolution by work item.
+func (s *Store) runSource(ctx context.Context, tx pgx.Tx, r ProposalRun, id string, write, resolve bool) (SourceBinding, error) {
+	if err := s.authorizeRun(ctx, tx, r, write); err != nil {
+		return SourceBinding{}, err
+	}
+	var expected string
+	if err := tx.QueryRow(ctx, "SELECT id FROM source_bindings WHERE item_id=$1", r.Item).Scan(&expected); err != nil || (!resolve && expected != id) {
+		return SourceBinding{}, ErrSourceUnknown
+	}
+	b, err := lockedSource(ctx, tx, expected)
+	if deadlineErr := s.checkSourceDeadline(ctx, tx, r.Token); deadlineErr != nil {
+		return SourceBinding{}, deadlineErr
+	}
+	if err != nil {
+		return SourceBinding{}, err
+	}
+	if b.SourceSpec != r.Spec {
+		return SourceBinding{}, ErrSourceForbidden
+	}
+	return b, nil
 }
 
 // PostgreSQL may evaluate WHERE before waiting for a row lock. Sample
@@ -277,11 +309,7 @@ func (s *Store) WriteProposal(ctx context.Context, r ProposalRun, id string, bas
 		return out, ErrSourceInvalid
 	}
 	err = s.withTx(ctx, "publish:"+id, func(tx pgx.Tx) error {
-		b, err := lockedSource(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err := s.authorizeRun(ctx, tx, b, r, true); err != nil {
+		if _, err := s.runSource(ctx, tx, r, id, true, false); err != nil {
 			return err
 		}
 		var head int64
@@ -325,13 +353,10 @@ func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v in
 		return out, ErrSourceInvalid
 	}
 	err := s.withTx(ctx, "read:"+id, func(tx pgx.Tx) error {
-		b, err := lockedSource(ctx, tx, id)
-		if err != nil {
+		if _, err := s.runSource(ctx, tx, r, id, false, false); err != nil {
 			return err
 		}
-		if err := s.authorizeRun(ctx, tx, b, r, false); err != nil {
-			return err
-		}
+		var err error
 		out, err = readVersion(ctx, tx, id, v)
 		if deadlineErr := s.checkSourceDeadline(ctx, tx, r.Token); deadlineErr != nil {
 			return deadlineErr
@@ -451,19 +476,9 @@ func (s *Store) recordDisposition(ctx context.Context, tx pgx.Tx, a *ActionAppro
 func (s *Store) ResolveSource(ctx context.Context, r ProposalRun) (SourceBinding, error) {
 	var out SourceBinding
 	err := s.withTx(ctx, "resolve:"+r.Item, func(tx pgx.Tx) error {
-		var id string
-		if err := tx.QueryRow(ctx, "SELECT id FROM source_bindings WHERE item_id=$1", r.Item).Scan(&id); err != nil {
-			return ErrSourceUnknown
-		}
-		b, err := lockedSource(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if err := s.authorizeRun(ctx, tx, b, r, false); err != nil {
-			return err
-		}
-		out = b
-		return nil
+		var err error
+		out, err = s.runSource(ctx, tx, r, "", false, true)
+		return err
 	})
 	if err != nil {
 		return SourceBinding{}, sourceError(err)
