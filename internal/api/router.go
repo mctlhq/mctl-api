@@ -55,7 +55,10 @@ import (
 
 // Options holds all dependencies for the API router.
 type Options struct {
-	Signup *SignupOptions
+	// SourcePolicyFile enables private bindings and proposals only with a mounted allowlist.
+	SourcePolicyFile     string
+	SourceSchemaRequired bool
+	Signup               *SignupOptions
 	// GlovoC2KillSwitch mounts the admin route that flips the mctl-glovo
 	// runtime kill switch; nil leaves it unmounted (404).
 	GlovoC2KillSwitch             *GlovoC2KillSwitch
@@ -1062,6 +1065,12 @@ func NewRouter(opts Options) http.Handler {
 				})))
 				r.Post("/operations/{name}/execute", h.ExecuteOperation)
 				r.Post("/agents/dev-loop/start", h.StartDevLoopWorkflow)
+				if opts.SourcePolicyFile != "" {
+					r.Post("/source-bindings/items/{item}", h.manageSource)
+					r.Get("/source-bindings/items/{item}", h.manageSource)
+					r.Post("/source-bindings/{binding}/revoke", h.manageSource)
+					r.Post("/work-items/{item}/executions/{execution}/proposals/{binding}", h.sourceContent)
+				}
 				// Starts one DevLoop per item of a publication-bound plan
 				// (mctl-api#334), on this budget like the single start.
 				r.Post("/roadmap/waves/execute", h.ExecuteRoadmapWave)
@@ -1350,6 +1359,10 @@ func NewRouter(opts Options) http.Handler {
 			// which would eat the 20/min write budget shared with
 			// /operations/{name}/execute and starve real writes.
 			r.Get("/agents/dev-loop/{workflow_id}", h.GetDevLoopWorkflow)
+			if opts.SourcePolicyFile != "" {
+				r.Get("/work-items/{item}/executions/{execution}/source-binding", h.sourceContent)
+				r.Get("/work-items/{item}/executions/{execution}/proposals/{binding}/{version}", h.sourceContent)
+			}
 			// The grant a bound approve would decide (mctl-api#936): a read,
 			// outside the write group for the same reason.
 			r.Get("/agents/dev-loop/{workflow_id}/approval", h.GetDevLoopApproval)

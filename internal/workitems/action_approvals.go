@@ -363,6 +363,9 @@ func IntentHash(in ActionIntent) string {
 // ActionApprovalInput creates a request.
 type ActionApprovalInput struct {
 	ActionIntent
+	// Operator policy is supplied only by the server. Check it under the binding lock.
+	AllowSource         func(SourceSpec) bool `json:"-"`
+	RequireSourceSchema bool                  `json:"-"`
 	// RequestedBy is the authenticated principal; never from a body.
 	RequestedBy string
 	// RequestedByPrincipalID and ViaPrincipalID are recorded only
@@ -584,6 +587,14 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 	// One lock per (requester, key): the lookup and the insert are one
 	// decision; the UNIQUE constraint is the backstop.
 	err := s.withTx(ctx, fmt.Sprintf("action-approval-create:%d:%s:%s", len(in.RequestedBy), in.RequestedBy, in.IdempotencyKey), func(tx pgx.Tx) error {
+		if in.ActionKind == "mctl-agents-approve" && !IsSourceTarget(in.Target) {
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('source-admission'))"); err != nil {
+				return ErrSourceUnknown
+			}
+			if err := checkPublicApproval(ctx, tx, in.WorkItemID, in.ExecutionID, "", in.RequireSourceSchema || s.requireSourceSchema); err != nil {
+				return err
+			}
+		}
 		now := s.now()
 		reasons := in.PolicyReasons
 		if reasons == nil {
@@ -597,6 +608,15 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 			if existing.IntentHash != hash {
 				return fmt.Errorf("%w: key %q names %s with intent %s, not %s",
 					ErrApprovalIdempotencyConflict, in.IdempotencyKey, existing.ID, existing.IntentHash, hash)
+			}
+			if IsSourceTarget(in.Target) {
+				spec, err := validateSourceGrant(ctx, tx, in, true)
+				if err != nil {
+					return err
+				}
+				if !in.AllowSource(spec) {
+					return ErrSourceForbidden
+				}
 			}
 			out = existing
 			return nil
@@ -618,6 +638,33 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 				return err
 			}
 		}
+		if IsSourceTarget(in.Target) && in.ActionKind != "mctl-agents-approve" {
+			return ErrSourceForbidden
+		}
+		var grantSource SourceSpec
+		// A newer grant cannot slip between a private head check and its disposition.
+		if in.ActionKind == "mctl-agents-approve" {
+			if IsSourceTarget(in.Target) {
+				if grantSource, err = validateSourceGrant(ctx, tx, in, false); err != nil {
+					return err
+				}
+				// Order grants at the serialized insertion point. Do not allow
+				// clock skew or PostgreSQL timestamp precision to invert the order.
+				var last *time.Time
+				if err := tx.QueryRow(ctx, "SELECT max(created_at) FROM action_approval_requests WHERE execution_id=$1 AND action_kind=$2", in.ExecutionID, in.ActionKind).Scan(&last); err != nil {
+					return ErrSourceUnknown
+				}
+				now = s.now().Truncate(time.Microsecond)
+				if !in.ExpiresAt.Truncate(time.Microsecond).After(now) {
+					return ErrApprovalExpired
+				}
+				if last != nil && !now.After(*last) {
+					return ErrSourceConflict
+				}
+			} else if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+in.ExecutionID); err != nil {
+				return ErrSourceUnknown
+			}
+		}
 		out, err = scanActionApproval(tx.QueryRow(ctx, `INSERT INTO action_approval_requests (
 				id, execution_id, action_kind, target, args_digest, policy_rule_id, policy_version,
 				artifact_hash, work_item_id, idempotency_key, requested_by, intent_hash, state,
@@ -635,6 +682,16 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 			in.RiskLevel, in.SideEffect, in.IntentSource, in.PolicyDecision, reasons), now)
 		if err != nil {
 			return fmt.Errorf("workitems: insert action approval: %w", err)
+		}
+		// The execution and INSERT may both wait. Recheck the exact
+		// sealed mapping and deadline before allowing this transaction to commit.
+		if IsSourceTarget(in.Target) {
+			if !in.AllowSource(grantSource) {
+				return ErrSourceForbidden
+			}
+			if !s.now().Before(out.ExpiresAt) {
+				return ErrApprovalExpired
+			}
 		}
 		created = true
 		return nil
@@ -760,7 +817,8 @@ func (s *Store) ActionApprovals(ctx context.Context, f ActionApprovalFilter) ([]
 
 // ActionDecisionInput decides a pending request.
 type ActionDecisionInput struct {
-	ID string
+	source *sourceDecision
+	ID     string
 	// DecidedBy is the authenticated human principal; never from a body.
 	DecidedBy string
 	// DecidedByPrincipalID and DecidedViaPrincipalID (the surface that
@@ -834,7 +892,8 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 		return nil, invalid("decision must be %q or %q", DecisionApprove, DecisionDeny)
 	}
 	var out *ActionApprovalRequest
-	err := s.withTx(ctx, "action-approval:"+in.ID, func(tx pgx.Tx) error {
+	var expires time.Time
+	err := s.withFinalCheck(ctx, "action-approval:"+in.ID, s.reviewDeadline(&expires), func(tx pgx.Tx) error {
 		cur, err := s.getActionApproval(ctx, tx, in.ID, " FOR UPDATE")
 		if err != nil {
 			return err
@@ -856,7 +915,25 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 		default:
 			return fmt.Errorf("%w: %s is %s", ErrApprovalAlreadyDecided, cur.ID, cur.State)
 		}
+		if cur.ActionKind == "mctl-agents-approve" && !IsSourceTarget(cur.Target) {
+			if err := checkPublicApproval(ctx, tx, cur.WorkItemID, cur.ExecutionID, "", s.requireSourceSchema); err != nil {
+				return err
+			}
+		}
+		if in.source != nil || (cur.ActionKind == "mctl-agents-approve" && IsSourceTarget(cur.Target)) {
+			expires = cur.ExpiresAt
+			if err := s.recordDisposition(ctx, tx, cur, in); err != nil {
+				return err
+			}
+		}
 		now := s.now()
+		// Use the same instant for the validity test and persisted decision.
+		if in.source != nil && now.Before(cur.CreatedAt) {
+			return ErrSourceConflict
+		}
+		if in.source != nil && !now.Before(cur.ExpiresAt) {
+			return ErrApprovalExpired
+		}
 		var freshUntil *time.Time
 		if to == ApprovalApproved && in.FreshFor > 0 {
 			// LEAST(expires_at, now+FreshFor); the row is locked FOR UPDATE.

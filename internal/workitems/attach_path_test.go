@@ -167,8 +167,15 @@ func TestEveryExecutionInsertPassesAnAttachPath(t *testing.T) {
 				if !ok {
 					return true
 				}
-				id, ok := call.Fun.(*ast.Ident)
-				if !ok {
+				// Track both package functions and Store methods. A method
+				// receiver is not an argument in a call like s.resumeTx(...).
+				var id *ast.Ident
+				switch callee := call.Fun.(type) {
+				case *ast.Ident:
+					id = callee
+				case *ast.SelectorExpr:
+					id = callee.Sel
+				default:
 					return true
 				}
 				idx, tracked := pathArg[id.Name]

@@ -245,6 +245,9 @@ var actionApprovalRefusals = []struct {
 	{workitems.ErrApprovalInFlight, http.StatusConflict, aarCodeInFlight, false},
 	{workitems.ErrApprovalTargetMismatch, http.StatusConflict, aarCodeTargetMismatch, false},
 	{workitems.ErrApprovalKindNotSpendable, http.StatusConflict, aarCodeKindNotSpendable, false},
+	{workitems.ErrSourceConflict, http.StatusConflict, "proposal_conflict", false},
+	{workitems.ErrSourceForbidden, http.StatusForbidden, "source_binding_forbidden", false},
+	{workitems.ErrSourceUnknown, http.StatusServiceUnavailable, "source_unknown", false},
 	{workitems.ErrApprovalKindNotCreatable, http.StatusBadRequest, aarCodeKindNotCreatable, false},
 }
 
@@ -515,6 +518,17 @@ func (h *Handlers) CreateActionApproval(w http.ResponseWriter, r *http.Request) 
 	if subject != nil {
 		in.SubjectPrincipalID = subject.PrincipalID
 		in.SubjectKind = subject.Kind
+	}
+	in.RequireSourceSchema = h.opts.SourcePolicyFile != ""
+	if workitems.IsSourceTarget(in.Target) {
+		in.AllowSource = func(spec workitems.SourceSpec) bool {
+			policy, err := loadSourcePolicy(h.opts.SourcePolicyFile)
+			if err != nil {
+				return false
+			}
+			entry, ok := policy.entry(spec.Item)
+			return ok && entry.Spec == spec
+		}
 	}
 	a, created, err := h.opts.WorkItems.CreateActionApproval(r.Context(), in)
 	if err != nil {

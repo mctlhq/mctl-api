@@ -709,7 +709,7 @@ func main() {
 		slog.Warn("no WORK_ITEMS_DB_URL or AUDIT_DB_URL; /api/v1/work-items and /api/v1/action-approvals routes will return 503")
 	default:
 		ws, wsErr := initStore(initCtx, storeFailures, "work items", func(ctx context.Context) (*workitems.Store, error) {
-			return workitems.NewStore(ctx, workItemsDBURL, workitems.WithClock(approvalClock), workitems.WithQueueWhileActive(queueWhileActive))
+			return workitems.NewStore(ctx, workItemsDBURL, workitems.WithClock(approvalClock), workitems.WithRequiredSourceSchema(cfg.SourceSchemaRequired == "true"), workitems.WithQueueWhileActive(queueWhileActive))
 		})
 		if wsErr != nil {
 			slog.Error("work-items store init failed; /api/v1/work-items and /api/v1/action-approvals routes will return 503", "error", wsErr)
@@ -1610,6 +1610,8 @@ func main() {
 	}
 
 	options := mctlapi.Options{
+		SourcePolicyFile:               cfg.SourcePolicyFile,
+		SourceSchemaRequired:           cfg.SourceSchemaRequired == "true",
 		Signup:                         signup,
 		GlovoC2KillSwitch:              glovoC2Kill,
 		Registry:                       registry,
@@ -1893,6 +1895,9 @@ func actionsTokenSource() ghtoken.Source {
 }
 
 type config struct {
+	SourcePolicyFile     string
+	SourceSchemaRequired string
+
 	Port            string
 	GitOpsRepoURL   string
 	GitOpsBranch    string
@@ -2178,6 +2183,8 @@ func loadConfig() config {
 	// Read once: collabEnvFromLookup logs when COLLAB_DB_URL is invalid.
 	collabCfg := collabEnvFromLookup(os.LookupEnv)
 	return config{
+		SourcePolicyFile:                    os.Getenv("MCTL_SOURCE_POLICY_FILE"),
+		SourceSchemaRequired:                os.Getenv("MCTL_SOURCE_SCHEMA_REQUIRED"),
 		Port:                                envOr("PORT", "8080"),
 		GitOpsRepoURL:                       envOr("GITOPS_REPO_URL", "https://github.com/mctlhq/mctl-gitops.git"),
 		GitOpsBranch:                        envOr("GITOPS_BRANCH", "main"),
@@ -2496,6 +2503,10 @@ const maxOAuthTokenTTL = 24 * time.Hour
 // server. Called from main immediately after loadConfig; loadConfig itself
 // stays total so it remains usable from tests.
 func (c config) validate() error {
+	if (c.SourcePolicyFile != "" || c.SourceSchemaRequired != "") && c.SourceSchemaRequired != "true" {
+		return errors.New("MCTL_SOURCE_SCHEMA_REQUIRED must be true when enabling source bindings and remain true through rollback")
+	}
+
 	// TENANT_AUTHZ_MODE first: it does not depend on any kill switch below,
 	// so none of them can skip it.
 	mode, err := mctlapi.ParseTenantAuthzMode(c.TenantAuthzModeRaw)

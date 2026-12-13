@@ -1,0 +1,63 @@
+-- Optional S2 migration, applied separately by the migration owner. No destructive down migration.
+BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('source-admission'));
+CREATE TABLE IF NOT EXISTS source_public_routes (
+ workflow text NOT NULL,
+ item_id text NOT NULL,
+ reserved_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(workflow,item_id)
+);
+CREATE TABLE IF NOT EXISTS source_bindings (
+ id text PRIMARY KEY CHECK (id ~ '^sb_[0-9a-f]{16}$'),
+ issue_url text NOT NULL,
+ issue_repo_id bigint NOT NULL,
+ issue_number bigint NOT NULL,
+ item_id text UNIQUE NOT NULL,
+ record jsonb NOT NULL,
+ seal text NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ UNIQUE(issue_repo_id,issue_number)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS source_issue_key ON source_bindings(lower(issue_url));
+CREATE TABLE IF NOT EXISTS source_revocations (
+ binding_id text PRIMARY KEY REFERENCES source_bindings(id),
+ revoked_by text NOT NULL,
+ revoked_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS source_proposals (
+ binding_id text NOT NULL REFERENCES source_bindings(id),
+ version bigint NOT NULL CHECK(version>0),
+ execution_id text NOT NULL,
+ digest text NOT NULL,
+ files jsonb NOT NULL,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(binding_id,version)
+);
+CREATE TABLE IF NOT EXISTS source_dispositions (
+ binding_id text NOT NULL,
+ version bigint NOT NULL,
+ approval_id text UNIQUE NOT NULL,
+ status text NOT NULL CHECK(status IN ('accepted','rejected')),
+ decided_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(binding_id,version),
+ FOREIGN KEY(binding_id,version) REFERENCES source_proposals(binding_id,version)
+);
+CREATE TABLE IF NOT EXISTS source_archives (
+ binding_id text NOT NULL, version bigint NOT NULL,
+ archived_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(binding_id,version),
+ FOREIGN KEY(binding_id,version) REFERENCES source_proposals(binding_id,version)
+);
+CREATE OR REPLACE FUNCTION source_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'source history is immutable';
+END $$;
+DO $$
+DECLARE t text;
+BEGIN
+ FOREACH t IN ARRAY ARRAY['source_public_routes','source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
+  EXECUTE format('REVOKE ALL ON TABLE %I FROM PUBLIC',t);
+  EXECUTE format('CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION source_append_only()',t);
+ END LOOP;
+END $$;
+COMMIT;

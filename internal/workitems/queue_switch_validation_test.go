@@ -380,7 +380,7 @@ func TestQueueValidation_T8_RaceBetweenScanAndLock(t *testing.T) {
 	}
 	// The claimant has scanned the request as a candidate and waits on the
 	// lock; open an execution now, then release.
-	if _, err := insertExecution(ctx, holder, as(platform), w.ID, EngineTemporal, "wf#run_late", PhaseRunning, "", 1, AttachPathAttach, time.Now()); err != nil {
+	if _, err := s.insertExecution(ctx, holder, as(platform), w.ID, EngineTemporal, "wf#run_late", PhaseRunning, "", 1, AttachPathAttach, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if err := holder.Commit(ctx); err != nil {
