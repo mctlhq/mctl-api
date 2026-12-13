@@ -767,13 +767,48 @@ func TestSourceIncompleteAdmission(t *testing.T) {
 }
 
 func TestSourceDedicatedIntent(t *testing.T) {
-	in := GlovoIntent(GlovoBinding{ExecutionID: "exec", WorkItemID: "item", BasketFingerprint: "digest"})
-	a := ActionApprovalRequest{ExecutionID: in.ExecutionID, WorkItemID: in.WorkItemID, ActionKind: in.ActionKind, Target: in.Target, ArgsDigest: in.ArgsDigest, PolicyRuleID: in.PolicyRuleID, PolicyVersion: in.PolicyVersion, ArtifactHash: in.ArgsDigest, IntentHash: IntentHash(in)}
-	if !matchesStoredIntent(&a) {
-		t.Fatal("valid dedicated grant")
+	for _, in := range []ActionIntent{
+		GlovoIntent(GlovoBinding{ExecutionID: "exec", WorkItemID: "item", BasketFingerprint: "digest"}),
+		GlovoBasketIntent(GlovoBasketBinding{BasketID: "basket", BasketFingerprint: "digest"}),
+	} {
+		a := ActionApprovalRequest{ExecutionID: in.ExecutionID, WorkItemID: in.WorkItemID, ActionKind: in.ActionKind, Target: in.Target, ArgsDigest: in.ArgsDigest, PolicyRuleID: in.PolicyRuleID, PolicyVersion: in.PolicyVersion, ArtifactHash: in.ArgsDigest, IntentHash: IntentHash(in)}
+		if !matchesStoredIntent(&a) {
+			t.Fatal("valid dedicated grant")
+		}
+		a.ArtifactHash = "other"
+		if matchesStoredIntent(&a) {
+			t.Fatal("changed duplicate fingerprint")
+		}
 	}
-	a.ArtifactHash = "other"
-	if matchesStoredIntent(&a) {
-		t.Fatal("changed duplicate fingerprint")
+}
+
+func TestSourceGrantCreationClock(t *testing.T) {
+	f := newSource(t)
+	p := f.write(t, 0)
+	in := approvalInput(f.s, f.id)
+	in.ActionKind = "mctl-agents-approve"
+	in.Target = SourceTarget(f.id, 1)
+	in.WorkItemID = f.run.Item
+	in.ExecutionID = f.run.Execution
+	in.ArtifactHash = p.Digest
+	now := f.s.now().Truncate(time.Microsecond)
+	f.s.now = func() time.Time { return now }
+	in.AllowSource = func(spec SourceSpec) bool { return spec == f.spec }
+	first := createApproval(t, f.s, in)
+	p = f.write(t, 1)
+	in.IdempotencyKey += "-second"
+	in.Target = SourceTarget(f.id, 2)
+	in.ArtifactHash = p.Digest
+	now = first.CreatedAt.Add(-time.Second)
+	in.AllowSource = func(spec SourceSpec) bool {
+		now = first.CreatedAt.Add(time.Second)
+		return spec == f.spec
+	}
+	second := createApproval(t, f.s, in)
+	if !second.CreatedAt.Equal(now) {
+		t.Errorf("grant was timestamped before validation")
+	}
+	if _, err := f.s.ProposalForDecision(t.Context(), second.ID, f.wf, second.Target, f.spec.Reviewer, f.spec); err != nil {
+		t.Errorf("newest grant: %v", err)
 	}
 }

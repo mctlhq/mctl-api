@@ -643,12 +643,21 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 				if err := validateSourceGrant(ctx, tx, in, false); err != nil {
 					return err
 				}
-			}
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+in.ExecutionID); err != nil {
+				// Order grants at the serialized insertion point. Do not allow
+				// clock skew or PostgreSQL timestamp precision to invert the order.
+				var last *time.Time
+				if err := tx.QueryRow(ctx, "SELECT max(created_at) FROM action_approval_requests WHERE execution_id=$1 AND action_kind=$2", in.ExecutionID, in.ActionKind).Scan(&last); err != nil {
+					return ErrSourceUnknown
+				}
+				now = s.now().Truncate(time.Microsecond)
+				if !in.ExpiresAt.Truncate(time.Microsecond).After(now) {
+					return ErrApprovalExpired
+				}
+				if last != nil && !now.After(*last) {
+					return ErrSourceConflict
+				}
+			} else if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+in.ExecutionID); err != nil {
 				return ErrSourceUnknown
-			}
-			if IsSourceTarget(in.Target) && !in.ExpiresAt.After(s.now()) {
-				return ErrApprovalExpired
 			}
 		}
 		out, err = scanActionApproval(tx.QueryRow(ctx, `INSERT INTO action_approval_requests (

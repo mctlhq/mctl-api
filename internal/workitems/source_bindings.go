@@ -769,7 +769,13 @@ func validateSourceGrant(ctx context.Context, tx pgx.Tx, in ActionApprovalInput,
 		return ErrSourceForbidden
 	}
 	b, err := lockedSource(ctx, tx, parts[1])
-	if err != nil || b.Item != in.WorkItemID || in.AllowSource == nil || !in.AllowSource(b.SourceSpec) {
+	if err != nil || b.Item != in.WorkItemID || in.AllowSource == nil {
+		return ErrSourceForbidden
+	}
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+in.ExecutionID); err != nil {
+		return ErrSourceUnknown
+	}
+	if !in.AllowSource(b.SourceSpec) {
 		return ErrSourceForbidden
 	}
 	if err := checkSourceHistory(ctx, tx, b); err != nil {

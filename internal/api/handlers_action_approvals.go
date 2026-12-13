@@ -245,6 +245,7 @@ var actionApprovalRefusals = []struct {
 	{workitems.ErrApprovalInFlight, http.StatusConflict, aarCodeInFlight, false},
 	{workitems.ErrApprovalTargetMismatch, http.StatusConflict, aarCodeTargetMismatch, false},
 	{workitems.ErrApprovalKindNotSpendable, http.StatusConflict, aarCodeKindNotSpendable, false},
+	{workitems.ErrSourceConflict, http.StatusConflict, "proposal_conflict", false},
 	{workitems.ErrSourceForbidden, http.StatusForbidden, "source_binding_forbidden", false},
 	{workitems.ErrSourceUnknown, http.StatusServiceUnavailable, "source_unknown", false},
 	{workitems.ErrApprovalKindNotCreatable, http.StatusBadRequest, aarCodeKindNotCreatable, false},
