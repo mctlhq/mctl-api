@@ -205,6 +205,9 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  SELECT * FROM related WHERE state<>'pending'
  )
  SELECT n=head AND runs<=1
+ AND NOT EXISTS (SELECT 1 FROM source_archives a WHERE a.binding_id=$1
+ AND (a.version>head OR (a.version=head AND NOT EXISTS (
+ SELECT 1 FROM source_revocations WHERE binding_id=$1))))
  AND (n=0 OR coalesce(owner=(SELECT id FROM work_item_executions WHERE work_item_id=$2
  AND engine='temporal' AND (engine_ref=$3 OR starts_with(engine_ref,$3||'#')) ORDER BY attempt LIMIT 1),false))
  AND NOT EXISTS (
@@ -452,6 +455,34 @@ func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v in
 // SourceTarget is deliberately not a valid public GitOps service/slug.
 func SourceTarget(id string, v int64) string { return "source:" + id + ":" + strconv.FormatInt(v, 10) }
 func IsSourceTarget(target string) bool      { return strings.HasPrefix(target, "source:") }
+
+// Lock the binding before the execution grant lock, in the same order
+// as reviewVersion. A malformed pending grant must never poison history.
+func validateSourceGrant(ctx context.Context, tx pgx.Tx, in ActionApprovalInput) error {
+	parts := strings.Split(in.Target, ":")
+	if len(parts) != 3 {
+		return ErrSourceForbidden
+	}
+	b, err := lockedSource(ctx, tx, parts[1])
+	if err != nil || b.Item != in.WorkItemID {
+		return ErrSourceForbidden
+	}
+	if err := checkSourceHistory(ctx, tx, b); err != nil {
+		return err
+	}
+	p, err := readVersion(ctx, tx, b.ID, 0)
+	if err != nil || p.Status != "proposed" || p.Execution != in.ExecutionID ||
+		p.Digest != in.ArtifactHash || SourceTarget(b.ID, p.Version) != in.Target {
+		return ErrSourceForbidden
+	}
+	var active bool
+	if err := tx.QueryRow(ctx, `SELECT true FROM work_item_executions e JOIN work_items w ON w.id=e.work_item_id
+ WHERE e.id=$1 AND w.id=$2 AND w.tenant=$3 AND w.state IN ('active','waiting')
+ AND e.phase IN `+openPhasesSQL+` FOR SHARE OF e,w`, in.ExecutionID, b.Item, b.Tenant).Scan(&active); err != nil {
+		return sourceAccessError(err)
+	}
+	return nil
+}
 
 type sourceDecision struct {
 	Workflow, Target, Reviewer string

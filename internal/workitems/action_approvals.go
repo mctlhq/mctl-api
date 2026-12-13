@@ -620,8 +620,16 @@ func (s *Store) createActionApproval(ctx context.Context, in ActionApprovalInput
 		}
 		// A newer grant cannot slip between a private head check and its disposition.
 		if in.ActionKind == "mctl-agents-approve" {
+			if IsSourceTarget(in.Target) {
+				if err := validateSourceGrant(ctx, tx, in); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "source-grants:"+in.ExecutionID); err != nil {
 				return ErrSourceUnknown
+			}
+			if IsSourceTarget(in.Target) && !in.ExpiresAt.After(s.now()) {
+				return ErrApprovalExpired
 			}
 		}
 		out, err = scanActionApproval(tx.QueryRow(ctx, `INSERT INTO action_approval_requests (

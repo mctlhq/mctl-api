@@ -205,7 +205,14 @@ func TestSourceGrant(t *testing.T) {
 			in.Target = SourceTarget(f.id, 1)
 			in.ArtifactHash = p.Digest
 			if tc == "digest" {
-				in.ArtifactHash = "sha256:other"
+				in.ArtifactHash = "sha256:" + strings.Repeat("0", 64)
+				if _, created, err := f.s.CreateActionApproval(ctx, in); err != ErrSourceForbidden || created {
+					t.Errorf("bad digest accepted: %v", err)
+				}
+				if _, err := f.s.ReadProposal(ctx, f.run, f.id, 1); err != nil {
+					t.Fatalf("invalid grant poisoned version: %v", err)
+				}
+				return
 			}
 			a := createApproval(t, f.s, in)
 			decision := ActionDecisionInput{ID: a.ID, Decision: DecisionApprove, DecidedBy: "github:alice", DecidedByPrincipalID: "reviewer", ContextDigest: "strong"}
@@ -218,7 +225,7 @@ func TestSourceGrant(t *testing.T) {
 			if _, err := f.s.ProposalForDecision(ctx, a.ID, f.wf, a.Target, "other", f.spec); err == nil {
 				t.Fatal("wrong reviewer")
 			}
-			if _, err := f.s.ProposalForDecision(ctx, a.ID, f.wf, a.Target, "reviewer", f.spec); (err == nil) != (tc != "digest") {
+			if _, err := f.s.ProposalForDecision(ctx, a.ID, f.wf, a.Target, "reviewer", f.spec); err != nil {
 				t.Fatalf("review: %v", err)
 			}
 			switch tc {
@@ -382,7 +389,7 @@ func TestSourceRunExpiresAtLock(t *testing.T) {
 }
 
 func TestSourceIncompleteRestore(t *testing.T) {
-	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution"} {
+	for _, scenario := range []string{"gap", "lost-disposition", "lost-grant", "pending", "lost-execution", "lost-revocation"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newSource(t)
 			ctx := t.Context()
@@ -394,6 +401,9 @@ func TestSourceIncompleteRestore(t *testing.T) {
 			case "gap":
 				base = 2
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,2,$2,$3,$4)`, f.id, f.run.Execution, digest, files)
+			case "lost-revocation":
+				f.write(t, 0)
+				_, err = f.s.pool.Exec(ctx, "INSERT INTO source_archives(binding_id,version) VALUES($1,1)", f.id)
 			case "lost-execution":
 				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files) VALUES($1,1,'missing',$2,$3)`, f.id, digest, files)
 			case "lost-disposition", "pending":
@@ -405,8 +415,8 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				in.Target = SourceTarget(f.id, 1)
 				in.ArtifactHash = digest
 				if scenario == "pending" {
-					in.Target = SourceTarget(f.id, 2)
-					createApproval(t, f.s, in)
+					a := createApproval(t, f.s, in)
+					_, err = f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET target=$2 WHERE id=$1", a.ID, SourceTarget(f.id, 2))
 					break
 				}
 				a := createApproval(t, f.s, in)
@@ -439,9 +449,9 @@ func TestSourceOrphanGrant(t *testing.T) {
 	in := approvalInput(f.s, spec.Item)
 	in.ActionKind = "mctl-agents-approve"
 	in.WorkItemID = spec.Item
-	in.Target = SourceTarget("sb_0000000000000000", 1)
+	in.Target = "fixture/restore"
 	a := createApproval(t, f.s, in)
-	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET state='approved',decided_at=now() WHERE id=$1", a.ID); err != nil {
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET target=$2,state='approved',decided_at=now() WHERE id=$1", a.ID, SourceTarget("sb_0000000000000000", 1)); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := f.s.SourceIndex(ctx, spec); err != ErrSourceUnknown {
