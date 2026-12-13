@@ -182,13 +182,54 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 	if actor == "" {
 		return ErrSourceForbidden
 	}
-	return sourceError(s.withTx(ctx, "revoke:"+id, func(tx pgx.Tx) error {
-		if _, err := lockedSource(ctx, tx, id); err != nil {
+	return sourceError(s.withTx(ctx, "source:"+id, func(tx pgx.Tx) error {
+		if _, err := sealedSource(ctx, tx, id, true); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO source_revocations(binding_id,revoked_by) VALUES($1,$2)`, id, actor)
+		_, err := tx.Exec(ctx, `INSERT INTO source_revocations(binding_id,revoked_by) VALUES($1,$2) ON CONFLICT(binding_id) DO NOTHING`, id, actor)
 		return err
 	}))
+}
+
+// A surviving grant may identify the source through any one of these links.
+const relatedSourceGrants = ` FROM action_approval_requests
+ WHERE action_kind='mctl-agents-approve' AND starts_with(target,'source:')
+ AND (work_item_id=$2 OR starts_with(target,'source:'||$1||':')
+ OR execution_id IN (SELECT id FROM work_item_executions WHERE work_item_id=$2))`
+
+func verifySourceGrants(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
+	rows, err := tx.Query(ctx, "SELECT "+actionApprovalColumns+relatedSourceGrants, b.ID, b.Item)
+	if err != nil {
+		return ErrSourceUnknown
+	}
+	defer rows.Close()
+	for rows.Next() {
+		// Read persisted state without treating an expired grant as a lost decision.
+		a, err := scanActionApproval(rows, time.Time{})
+		if err != nil {
+			return ErrSourceUnknown
+		}
+		intent := ActionIntent{ExecutionID: a.ExecutionID, ActionKind: a.ActionKind, Target: a.Target,
+			ArgsDigest: a.ArgsDigest, PolicyRuleID: a.PolicyRuleID, PolicyVersion: a.PolicyVersion, ArtifactHash: a.ArtifactHash, WorkItemID: a.WorkItemID}
+		if a.IntentHash != IntentHash(intent) || a.WorkItemID != b.Item || !strings.HasPrefix(a.Target, "source:"+b.ID+":") || !a.ExpiresAt.After(a.CreatedAt) {
+			return ErrSourceUnknown
+		}
+		if a.State == ApprovalPending {
+			if a.DecidedAt != nil || a.DecidedBy != "" || a.DecidedByPrincipalID != "" || a.DecidedViaPrincipalID != "" || a.DecidedContextDigest != "" {
+				return ErrSourceUnknown
+			}
+			continue
+		}
+		if a.DecidedAt == nil || a.DecidedAt.Before(a.CreatedAt) || !a.DecidedAt.Before(a.ExpiresAt) ||
+			a.DecidedBy == "" || a.DecidedByPrincipalID != b.Reviewer || a.DecidedViaPrincipalID != "" ||
+			(a.State != ApprovalDenied && a.DecidedContextDigest == "") || CheckSelfDecision(a, a.DecidedBy, a.DecidedByPrincipalID) != nil {
+			return ErrSourceUnknown
+		}
+	}
+	if rows.Err() != nil {
+		return ErrSourceUnknown
+	}
+	return nil
 }
 
 // Check for observable partial restores under the source lock. A version
@@ -204,9 +245,7 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  FROM source_dispositions d LEFT JOIN source_proposals p USING(binding_id,version)
  WHERE d.binding_id=$1
  ), related AS (
- SELECT id,state,target,execution_id,work_item_id,artifact_hash FROM action_approval_requests
- WHERE action_kind='mctl-agents-approve' AND starts_with(target,'source:')
- AND (work_item_id=$2 OR starts_with(target,'source:'||$1||':'))
+ SELECT id,state,target,execution_id,work_item_id,artifact_hash`+relatedSourceGrants+`
  ), grants AS (
  SELECT * FROM related WHERE state<>'pending'
  )
@@ -234,6 +273,9 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
 		return ErrSourceUnknown
 	}
 
+	if err := verifySourceGrants(ctx, tx, b); err != nil {
+		return err
+	}
 	// Stream one version at a time, including archived versions. A missing
 	// exact version is meaningful only if the surviving history is intact.
 	rows, err := tx.Query(ctx, "SELECT files,digest FROM source_proposals WHERE binding_id=$1", b.ID)
