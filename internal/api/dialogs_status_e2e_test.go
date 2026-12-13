@@ -70,7 +70,10 @@ func dialogsMCP(t *testing.T, base string, msg map[string]any) (int, string) {
 		t.Fatal(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
 	return resp.StatusCode, string(body)
 }
 
@@ -168,7 +171,10 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = resp.Body.Close() }()
-		b, _ := io.ReadAll(resp.Body)
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
 		return resp.StatusCode, string(b)
 	}
 	if code, body := do(http.MethodGet, "/api/v1/status/labs/web"); code != http.StatusOK || !strings.Contains(body, "labs-rev") {

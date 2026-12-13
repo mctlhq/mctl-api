@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode"
 )
 
 // Dialogs-status principal: the voice-assistant integration (a Yandex
@@ -80,18 +81,20 @@ func ParseDialogsStatusTeams(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return nil, fmt.Errorf("%s is empty", dialogsStatusTeamsEnv)
 	}
+	// Errors name the entry by position, never by value: an operator who
+	// pasted the token into this variable must not find it in the logs.
 	var teams []string
-	for _, part := range strings.Split(raw, ",") {
+	for i, part := range strings.Split(raw, ",") {
 		team := strings.TrimSpace(part)
 		switch {
 		case team == "":
-			return nil, fmt.Errorf("%s has an empty entry", dialogsStatusTeamsEnv)
+			return nil, fmt.Errorf("%s: entry %d is empty", dialogsStatusTeamsEnv, i+1)
 		case !dialogsStatusTeamPattern.MatchString(team):
-			return nil, fmt.Errorf("%s: %q is not a tenant name (lowercase letters, digits and '-', at most 63)", dialogsStatusTeamsEnv, team)
+			return nil, fmt.Errorf("%s: entry %d is not a tenant name (lowercase letters, digits and '-', at most 63, no '-' at either end)", dialogsStatusTeamsEnv, i+1)
 		case team == "admins":
-			return nil, fmt.Errorf("%s: %q is the platform admin group, not a tenant", dialogsStatusTeamsEnv, team)
+			return nil, fmt.Errorf("%s: entry %d is the platform admin group, not a tenant", dialogsStatusTeamsEnv, i+1)
 		case slices.Contains(teams, team):
-			return nil, fmt.Errorf("%s: %q is listed twice", dialogsStatusTeamsEnv, team)
+			return nil, fmt.Errorf("%s: entry %d repeats an earlier one", dialogsStatusTeamsEnv, i+1)
 		}
 		teams = append(teams, team)
 	}
@@ -113,6 +116,9 @@ func ValidateDialogsStatusEnv() error {
 	if len(token) < minSurfaceTokenLen {
 		return fmt.Errorf("%s is shorter than %d characters", dialogsStatusTokenEnv, minSurfaceTokenLen)
 	}
+	if dialogsStatusTokenHasSpace(token) {
+		return fmt.Errorf("%s contains whitespace; a bearer token cannot", dialogsStatusTokenEnv)
+	}
 	env, err := dialogsStatusCollision(token)
 	if err != nil {
 		return fmt.Errorf("%s is set: %w", dialogsStatusTokenEnv, err)
@@ -124,6 +130,13 @@ func ValidateDialogsStatusEnv() error {
 		return fmt.Errorf("%s is set: %w", dialogsStatusTokenEnv, err)
 	}
 	return nil
+}
+
+// dialogsStatusTokenHasSpace reports whether the (trimmed) token has
+// whitespace inside, such as the line break of a multi-line Secret: no
+// Authorization header can carry it, so the principal could never be used.
+func dialogsStatusTokenHasSpace(token string) bool {
+	return strings.ContainsFunc(token, unicode.IsSpace)
 }
 
 // dialogsStatusSingleTokenEnvs are the variables that each hold one token.
@@ -191,6 +204,10 @@ func dialogsStatusConfig() (string, []string) {
 	}
 	if len(token) < minSurfaceTokenLen {
 		slog.Error("dialogs-status token too short; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "min_length", minSurfaceTokenLen)
+		return "", nil
+	}
+	if dialogsStatusTokenHasSpace(token) {
+		slog.Error("dialogs-status token contains whitespace; dialogs-status principal disabled", "env", dialogsStatusTokenEnv)
 		return "", nil
 	}
 	env, err := dialogsStatusCollision(token)

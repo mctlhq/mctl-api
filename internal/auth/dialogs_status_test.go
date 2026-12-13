@@ -160,6 +160,16 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 			t.Fatalf("a distinct token was refused: %+v", u)
 		}
 	})
+	t.Run("whitespace inside", func(t *testing.T) {
+		tok := "dialogs-status-token-01234567\n89abcdef"
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", tok)
+		if err := ValidateDialogsStatusEnv(); err == nil {
+			t.Fatal("boot accepted a token with a line break inside")
+		}
+		if u := authAs(t, "dialogs-status-token-0123456789abcdef"); u.IsDialogsStatus() {
+			t.Fatal("minted from a token with whitespace inside")
+		}
+	})
 	t.Run("too short", func(t *testing.T) {
 		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", "short-dialogs-token")
 		if err := ValidateDialogsStatusEnv(); err == nil {
@@ -195,6 +205,13 @@ func TestDialogsStatusTeamsAreRequired(t *testing.T) {
 			}
 		})
 	}
+	t.Run("token pasted as teams is not quoted", func(t *testing.T) {
+		secret := "Pasted-Secret-0123456789abcdefXYZ"
+		t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", secret)
+		if err := ValidateDialogsStatusEnv(); err == nil || strings.Contains(err.Error(), secret) {
+			t.Fatalf("ValidateDialogsStatusEnv() = %v, want a refusal without the value", err)
+		}
+	})
 	t.Run("valid", func(t *testing.T) {
 		t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", "labs,ops-2")
 		if err := ValidateDialogsStatusEnv(); err != nil {
