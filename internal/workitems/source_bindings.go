@@ -196,8 +196,6 @@ func (s *Store) RevokeSource(ctx context.Context, id, actor string) error {
 // Keep revocation available even if the proposal history needs repair.
 func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
 	var valid bool
-	var head int64
-	var revoked bool
 	err := tx.QueryRow(ctx, `WITH history AS (
  SELECT count(*) AS n, coalesce(max(version),0) AS head, count(DISTINCT execution_id) AS runs,min(execution_id) AS owner
  FROM source_proposals WHERE binding_id=$1
@@ -213,6 +211,8 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  SELECT * FROM related WHERE state<>'pending'
  )
  SELECT n=head AND runs<=1
+ AND (SELECT coalesce(min(attempt),1)=1 AND coalesce(max(attempt),0)=count(*)
+ FROM work_item_executions WHERE work_item_id=$2)
  AND NOT EXISTS (SELECT 1 FROM source_archives a WHERE a.binding_id=$1
  AND (a.version>head OR (a.version=head AND NOT EXISTS (
  SELECT 1 FROM source_revocations WHERE binding_id=$1))))
@@ -229,14 +229,27 @@ func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
  OR g.execution_id<>d.execution_id OR g.artifact_hash<>d.digest
  OR (g.state='denied')<>(d.status='rejected')
  OR (d.status='accepted' AND d.version<>head)
- ) ,head,EXISTS(SELECT 1 FROM source_revocations WHERE binding_id=$1) FROM history`, b.ID, b.Item, b.workflow()).Scan(&valid, &head, &revoked)
+ ) FROM history`, b.ID, b.Item, b.workflow()).Scan(&valid)
 	if err != nil || !valid {
 		return ErrSourceUnknown
 	}
-	if head > 0 && !revoked {
-		if _, err := readVersion(ctx, tx, b.ID, head); err != nil {
+
+	// Stream one version at a time, including archived versions. A missing
+	// exact version is meaningful only if the surviving history is intact.
+	rows, err := tx.Query(ctx, "SELECT files,digest FROM source_proposals WHERE binding_id=$1", b.ID)
+	if err != nil {
+		return ErrSourceUnknown
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var files map[string][]byte
+		var digest string
+		if err := rows.Scan(&files, &digest); err != nil || !validFiles(files, digest) {
 			return ErrSourceUnknown
 		}
+	}
+	if rows.Err() != nil {
+		return ErrSourceUnknown
 	}
 	return nil
 }
