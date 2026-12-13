@@ -49,7 +49,7 @@ func TestClientIP_IgnoresSpoofedXFF(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil)
 	req.RemoteAddr = "10.0.0.9:1234"
 	req.Header.Set("X-Forwarded-For", "1.2.3.4")
-	if got := clientIP(req, nil); got != "10.0.0.9" {
+	if got := clientIP(req, ProxyTrust{}); got != "10.0.0.9" {
 		t.Fatalf("untrusted XFF leaked: got %q", got)
 	}
 }
@@ -62,7 +62,7 @@ func TestClientIP_TrustsXFFFromTraefik(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/audit", nil)
 	req.RemoteAddr = "10.42.4.181:443"
 	req.Header.Set("X-Forwarded-For", "6.6.6.6, 203.0.113.9")
-	if got := clientIP(req, trusted); got != "203.0.113.9" {
+	if got := clientIP(req, ProxyTrust{CIDRs: trusted}); got != "203.0.113.9" {
 		t.Fatalf("got %q, want client 203.0.113.9 (rightmost, ignoring spoofed leftmost)", got)
 	}
 }
@@ -75,7 +75,7 @@ func TestClientIP_RejectsGarbageXFF(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "10.42.4.181:443"
 	req.Header.Set("X-Forwarded-For", "not-an-ip")
-	if got := clientIP(req, trusted); got != "10.42.4.181" {
+	if got := clientIP(req, ProxyTrust{CIDRs: trusted}); got != "10.42.4.181" {
 		t.Fatalf("got %q, want RemoteAddr", got)
 	}
 }
@@ -91,7 +91,7 @@ func TestLogAudit_RecordsIPAndUA(t *testing.T) {
 	req.RemoteAddr = "10.42.4.181:443"
 	req.Header.Set("X-Forwarded-For", "198.51.100.20")
 	req.Header.Set("User-Agent", "soc-test/1.0")
-	clientMetaMiddleware(trusted)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	clientMetaMiddleware(ProxyTrust{CIDRs: trusted})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h.logAudit(r, audit.Entry{UserID: "alice", Operation: "deploy-service", Status: "submitted"})
 	})).ServeHTTP(httptest.NewRecorder(), req)
 
@@ -133,7 +133,7 @@ func mustIP(s string) net.IP {
 // escaped by varying X-Forwarded-For.
 func buildLimitedRouter(trusted []*net.IPNet, limit int) http.Handler {
 	r := chi.NewRouter()
-	r.Use(clientMetaMiddleware(trusted))
+	r.Use(clientMetaMiddleware(ProxyTrust{CIDRs: trusted}))
 	r.Use(httprate.Limit(limit, time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
 	r.Get("/probe", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	return r

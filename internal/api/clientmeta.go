@@ -23,24 +23,19 @@ import (
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 )
 
 const maxUserAgentLen = 512
 
-type clientMetaKey struct{}
-
-// ClientMeta is the request identity recorded on audit events.
-type ClientMeta struct {
-	IP        string
-	UserAgent string
-	RequestID string
-}
+// ClientMeta is the request identity recorded on access records and audit
+// events.
+type ClientMeta = accesslog.ClientMeta
 
 // ParseTrustedProxyCIDRs parses a comma-separated list of CIDRs or bare IPs
-// (bare IPv4 becomes /32, IPv6 /128). Empty input yields a nil list, which
-// means X-Forwarded-For is never trusted.
+// (bare IPv4 becomes /32, IPv6 /128). Empty input yields a nil list.
 func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 	var out []*net.IPNet
 	for _, part := range strings.Split(raw, ",") {
@@ -68,26 +63,30 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 	return out, nil
 }
 
-func clientMetaMiddleware(trusted []*net.IPNet) func(http.Handler) http.Handler {
+func clientMetaMiddleware(trust ProxyTrust) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			meta := ClientMeta{
-				IP:        clientIP(r, trusted),
-				UserAgent: truncateUA(r.UserAgent()),
-				RequestID: middleware.GetReqID(r.Context()),
+			var meta ClientMeta
+			if fwd, ok := accesslog.Forwarded(r); ok && isLoopbackRemote(r) {
+				// An MCP tool's loopback call: the origin is the outer
+				// request's.
+				meta = fwd
+			} else {
+				meta = ClientMeta{
+					IP:        clientIP(r, trust),
+					UserAgent: truncateUA(r.UserAgent()),
+					RequestID: accesslog.SafeRequestID(middleware.GetReqID(r.Context())),
+				}
 			}
-			ctx := context.WithValue(r.Context(), clientMetaKey{}, meta)
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(accesslog.WithClientMeta(r.Context(), meta)))
 		})
 	}
 }
 
 // ClientMetaFromContext returns the meta resolved by clientMetaMiddleware:
-// the client IP, taken from X-Forwarded-For only when the transport peer is a
-// trusted proxy, plus the user agent and request ID.
+// the client IP (see clientIP), the user agent and the request ID.
 func ClientMetaFromContext(ctx context.Context) (ClientMeta, bool) {
-	m, ok := ctx.Value(clientMetaKey{}).(ClientMeta)
-	return m, ok
+	return accesslog.ClientMetaFrom(ctx)
 }
 
 // keyByTrustedIP keys rate limits by the IP captured before chi's RealIP
@@ -108,18 +107,42 @@ func keyByTrustedIP(r *http.Request) (string, error) {
 	return remoteHost(r.RemoteAddr), nil
 }
 
-func clientIP(r *http.Request, trusted []*net.IPNet) string {
+// cfConnectingIP is the header Cloudflare sets to the address of the client
+// that connected to it, overwriting anything the client sent.
+const cfConnectingIP = "Cf-Connecting-Ip"
+
+// clientIP is the address of the client of r. It believes a header only for
+// the hop that wrote it:
+//
+//   - the transport peer, unless it is a trusted proxy;
+//   - else the rightmost X-Forwarded-For entry that is not itself a trusted
+//     proxy, which is the address the proxy saw connect;
+//   - and only when that address is inside the trusted edge ranges, the
+//     single Cf-Connecting-Ip value the edge set.
+//
+// A request that reaches the proxy without passing the edge therefore cannot
+// name its own address with either header.
+func clientIP(r *http.Request, trust ProxyTrust) string {
 	host := remoteHost(r.RemoteAddr)
 	ip := net.ParseIP(host)
-	if ip != nil && isTrustedProxy(ip, trusted) {
-		if xff := forwardedClientIP(r.Header.Get("X-Forwarded-For"), trusted); xff != "" {
-			return xff
-		}
+	if ip == nil {
+		return host
 	}
-	if ip != nil {
+	if !trust.isProxy(ip) {
 		return ip.String()
 	}
-	return host
+	hop := forwardedHop(strings.Join(r.Header.Values("X-Forwarded-For"), ","), trust)
+	if hop == nil {
+		return ip.String()
+	}
+	if ipIn(trust.Edge, hop) {
+		if v := r.Header.Values(cfConnectingIP); len(v) == 1 {
+			if client := net.ParseIP(strings.TrimSpace(v[0])); client != nil {
+				return client.String()
+			}
+		}
+	}
+	return hop.String()
 }
 
 func remoteHost(remoteAddr string) string {
@@ -130,26 +153,24 @@ func remoteHost(remoteAddr string) string {
 	return host
 }
 
-func forwardedClientIP(xff string, trusted []*net.IPNet) string {
-	if xff == "" {
-		return ""
-	}
+// forwardedHop walks X-Forwarded-For right to left: each proxy appends the
+// peer that connected to it, so the rightmost entry that is not a trusted
+// proxy is the last one a trusted party wrote. Entries to its left are
+// supplied by the client and are never read.
+func forwardedHop(xff string, trust ProxyTrust) net.IP {
 	parts := strings.Split(xff, ",")
-	// Walk right-to-left: each proxy appends the connecting peer. Traefik is
-	// the only trusted hop, so the rightmost non-trusted IP is the client.
-	// Leftmost entries are attacker-supplied and must not be recorded.
 	for i := len(parts) - 1; i >= 0; i-- {
 		ip := net.ParseIP(strings.TrimSpace(parts[i]))
-		if ip == nil || isTrustedProxy(ip, trusted) {
+		if ip == nil || trust.isProxy(ip) {
 			continue
 		}
-		return ip.String()
+		return ip
 	}
-	return ""
+	return nil
 }
 
-func isTrustedProxy(ip net.IP, trusted []*net.IPNet) bool {
-	for _, n := range trusted {
+func ipIn(nets []*net.IPNet, ip net.IP) bool {
+	for _, n := range nets {
 		if n.Contains(ip) {
 			return true
 		}

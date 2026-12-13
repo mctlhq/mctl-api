@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/workitems"
@@ -457,7 +458,7 @@ func TestWorkItems_LongRequestIDNeverFailsAWrite(t *testing.T) {
 	raw, _ := json.Marshal(map[string]any{"tenant": e.tenant, "title": "x"})
 	req := httptest.NewRequest("POST", "/api/v1/work-items", bytes.NewReader(raw))
 	ctx := auth.WithUser(req.Context(), e.user("alice"))
-	ctx = context.WithValue(ctx, clientMetaKey{}, ClientMeta{RequestID: strings.Repeat("a", 300) + "\xff"})
+	ctx = accesslog.WithClientMeta(ctx, ClientMeta{RequestID: strings.Repeat("a", 300) + "\xff"})
 	rec := httptest.NewRecorder()
 	e.router.ServeHTTP(rec, req.WithContext(ctx))
 	if rec.Code != http.StatusCreated {

@@ -209,6 +209,11 @@ type User struct {
 	// token. Provenance only: never read for authorization.
 	oauthClientID string
 
+	// authMethod and tokenKind name how the request authenticated, set by the
+	// middleware for the access log. Never read for authorization.
+	authMethod string
+	tokenKind  string
+
 	// principalAuthz records that this caller's tenants and admin were
 	// decided by principal (TENANT_AUTHZ_MODE=principal, mctl-api#377):
 	// Groups then holds tenants only, and IsAdmin reads platformAdmin and
@@ -1162,6 +1167,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 				if !applyPrincipalAuthz(w, r, cfg.principalAuthz, dev) {
 					return
 				}
+				setCredential(dev, "", oauth)
 				ctx := context.WithValue(r.Context(), userContextKey, dev)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -1284,6 +1290,8 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 			if !applyGitHubBearerMode(r, cfg.githubBearerMode, user, writeErr) {
 				return
 			}
+
+			setCredential(user, token, oauth)
 
 			// Store user and raw token in context for downstream handlers.
 			ctx := context.WithValue(r.Context(), userContextKey, user)
