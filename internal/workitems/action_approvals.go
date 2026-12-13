@@ -928,6 +928,9 @@ func (s *Store) decideActionApproval(ctx context.Context, in ActionDecisionInput
 		}
 		now := s.now()
 		// Use the same instant for the validity test and persisted decision.
+		if in.source != nil && now.Before(cur.CreatedAt) {
+			return ErrSourceConflict
+		}
 		if in.source != nil && !now.Before(cur.ExpiresAt) {
 			return ErrApprovalExpired
 		}

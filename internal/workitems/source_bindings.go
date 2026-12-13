@@ -133,9 +133,9 @@ const sourceRouteLinks = `WITH RECURSIVE edges(x,y) AS (
  ) `
 
 // Only Temporal execution identities form workflow links. New attachments
-// share a lock with each other but cannot cross binding or route admission.
+// serialize so a late public reservation is visible to the next attachment.
 func (s *Store) guardSourceAttachment(ctx context.Context, tx pgx.Tx, item, ref string) error {
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext('source-admission'))"); err != nil {
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('source-admission'))"); err != nil {
 		return ErrSourceUnknown
 	}
 	installed, err := sourceSchema(ctx, tx, s.requireSourceSchema)
@@ -697,6 +697,32 @@ func readVersion(ctx context.Context, tx pgx.Tx, id string, v int64) (ProposalVe
 	return p, nil
 }
 
+// Rollback (including typed absence) and commit can wait on PostgreSQL.
+// Capture both deadlines under lock and check locally after the connection
+// has been returned. A final database round trip would add another wait.
+func (s *Store) withRunRead(ctx context.Context, key string, r ProposalRun, fn func(pgx.Tx) error) error {
+	var expires, limit time.Time
+	valid := func() bool { return s.now().Before(expires) && time.Now().Before(limit) }
+	err := s.withFinalCheck(ctx, key, func(tx pgx.Tx) error {
+		started := time.Now()
+		var dbNow time.Time
+		if err := tx.QueryRow(ctx, "SELECT expires_at,clock_timestamp() FROM agent_run_tokens WHERE id=$1 AND revoked_at IS NULL", r.Token).Scan(&expires, &dbNow); err != nil {
+			return sourceAccessError(err)
+		}
+		limit = started.Add(expires.Sub(dbNow))
+		if !valid() {
+			return ErrSourceForbidden
+		}
+		return nil
+	}, fn)
+	if err == nil || err == ErrVersionAbsent {
+		if checkSourcePolicy(ctx) != nil || !valid() {
+			return ErrSourceForbidden
+		}
+	}
+	return err
+}
+
 func (s *Store) runDeadline(ctx context.Context, r ProposalRun) func(pgx.Tx) error {
 	return func(tx pgx.Tx) error { return s.checkSourceDeadline(ctx, tx, r.Token) }
 }
@@ -763,7 +789,7 @@ func (s *Store) ReadProposal(ctx context.Context, r ProposalRun, id string, v in
 	if v < 0 {
 		return out, ErrSourceInvalid
 	}
-	err := s.withFinalCheck(ctx, "read:"+id, s.runDeadline(ctx, r), func(tx pgx.Tx) error {
+	err := s.withRunRead(ctx, "read:"+id, r, func(tx pgx.Tx) error {
 		if _, err := s.runSource(ctx, tx, r, id, false, false); err != nil {
 			return err
 		}
@@ -897,6 +923,9 @@ func (s *Store) ProposalForDecision(ctx context.Context, grant, workflow, target
 	if err != nil {
 		return ProposalVersion{}, sourceError(err)
 	}
+	if checkSourcePolicy(ctx) != nil || !s.now().Before(expires) {
+		return ProposalVersion{}, ErrSourceForbidden
+	}
 	return out, nil
 }
 
@@ -928,7 +957,7 @@ func (s *Store) recordDisposition(ctx context.Context, tx pgx.Tx, a *ActionAppro
 // ResolveSource never infers "unbound" from a missing or inaccessible record.
 func (s *Store) ResolveSource(ctx context.Context, r ProposalRun) (SourceBinding, error) {
 	var out SourceBinding
-	err := s.withFinalCheck(ctx, "resolve:"+r.Item, s.runDeadline(ctx, r), func(tx pgx.Tx) error {
+	err := s.withRunRead(ctx, "resolve:"+r.Item, r, func(tx pgx.Tx) error {
 		var err error
 		out, err = s.runSource(ctx, tx, r, "", false, true)
 		return err

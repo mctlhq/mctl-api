@@ -206,7 +206,7 @@ func TestSourceLifecycle(t *testing.T) {
 }
 
 func TestSourceGrant(t *testing.T) {
-	for _, tc := range []string{"approve", "deny", "stale", "digest", "revoked", "rollback", "reviewer", "attempt-gap"} {
+	for _, tc := range []string{"approve", "deny", "stale", "digest", "revoked", "rollback", "reviewer", "attempt-gap", "slow-clock"} {
 		t.Run(tc, func(t *testing.T) {
 			f := newSource(t)
 			ctx := t.Context()
@@ -243,6 +243,8 @@ func TestSourceGrant(t *testing.T) {
 				t.Fatalf("review: %v", err)
 			}
 			switch tc {
+			case "slow-clock":
+				f.s.now = func() time.Time { return a.CreatedAt.Add(-time.Second) }
 			case "attempt-gap":
 				if _, err := f.s.pool.Exec(ctx, "UPDATE work_item_executions SET attempt=2 WHERE id=$1", f.run.Execution); err != nil {
 					t.Fatal(err)
@@ -888,5 +890,25 @@ func TestSourceRevokedExecutionRecord(t *testing.T) {
 	}
 	if err := f.s.CheckPublicApproval(ctx, f.spec.Item, "", f.wf, true); err != ErrSourceForbidden {
 		t.Fatalf("public approval: %v", err)
+	}
+}
+
+func TestSourceReadDeadlineAfterTransaction(t *testing.T) {
+	f := newSource(t)
+	f.write(t, 0)
+	for _, v := range []int64{1, 2} {
+		now := time.Now()
+		f.s.now = func() time.Time { return now }
+		calls := 0
+		ctx := WithSourceRecheck(t.Context(), func() bool {
+			calls++
+			if calls == 3 {
+				now = now.Add(7 * 24 * time.Hour)
+			}
+			return true
+		})
+		if got, err := f.s.ReadProposal(ctx, f.run, f.id, v); err != ErrSourceForbidden || got.Files != nil {
+			t.Errorf("version %d after transaction: %v", v, err)
+		}
 	}
 }
