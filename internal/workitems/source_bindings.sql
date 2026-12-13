@@ -1,5 +1,12 @@
 -- Optional S2 migration, applied separately by the migration owner. No destructive down migration.
 BEGIN;
+SELECT pg_advisory_xact_lock(hashtext('source-admission'));
+CREATE TABLE IF NOT EXISTS source_public_routes (
+ workflow text NOT NULL,
+ item_id text NOT NULL,
+ reserved_at timestamptz NOT NULL DEFAULT now(),
+ PRIMARY KEY(workflow,item_id)
+);
 CREATE TABLE IF NOT EXISTS source_bindings (
  id text PRIMARY KEY CHECK (id ~ '^sb_[0-9a-f]{16}$'),
  issue_url text NOT NULL,
@@ -48,7 +55,7 @@ END $$;
 DO $$
 DECLARE t text;
 BEGIN
- FOREACH t IN ARRAY ARRAY['source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
+ FOREACH t IN ARRAY ARRAY['source_public_routes','source_bindings','source_revocations','source_proposals','source_dispositions','source_archives'] LOOP
   EXECUTE format('REVOKE ALL ON TABLE %I FROM PUBLIC',t);
   EXECUTE format('CREATE OR REPLACE TRIGGER immutable BEFORE UPDATE OR DELETE OR TRUNCATE ON %I FOR EACH STATEMENT EXECUTE FUNCTION source_append_only()',t);
  END LOOP;

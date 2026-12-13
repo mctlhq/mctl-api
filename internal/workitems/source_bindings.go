@@ -79,26 +79,66 @@ type sourceQuery interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
+// Only a never-enabled deployment may have none of the source tables.
+func sourceSchema(ctx context.Context, q querier, required bool) (bool, error) {
+	var installed int
+	err := q.QueryRow(ctx, `SELECT num_nonnulls(to_regclass('source_bindings'),to_regclass('source_revocations'),
+ to_regclass('source_proposals'),to_regclass('source_archives'),to_regclass('source_dispositions'),
+ to_regclass('source_public_routes'))`).Scan(&installed)
+	if err != nil || (installed != 6 && (required || installed != 0)) {
+		return false, ErrSourceUnknown
+	}
+	if installed == 0 {
+		return false, nil
+	}
+	var orphan bool
+	err = q.QueryRow(ctx, `SELECT EXISTS(
+ SELECT 1 FROM (SELECT binding_id FROM source_revocations UNION ALL SELECT binding_id FROM source_proposals
+ UNION ALL SELECT binding_id FROM source_archives UNION ALL SELECT binding_id FROM source_dispositions) r
+ WHERE NOT EXISTS (SELECT 1 FROM source_bindings b WHERE b.id=r.binding_id))`).Scan(&orphan)
+	if err != nil || orphan {
+		return false, ErrSourceUnknown
+	}
+	return true, nil
+}
+
+func checkPrivateRoute(ctx context.Context, q querier, spec SourceSpec) error {
+	if _, err := sourceSchema(ctx, q, true); err != nil {
+		return err
+	}
+	var occupied bool
+	err := q.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM source_public_routes WHERE workflow=lower($1) OR item_id=$2)`, spec.workflow(), spec.Item).Scan(&occupied)
+	if err != nil {
+		return ErrSourceUnknown
+	}
+	if occupied {
+		return ErrSourceForbidden
+	}
+	return nil
+}
+
 // Public grant creation and binding admission serialize with each other.
 // Existing installations may have no source schema. A private grant is
 // still a veto even if that schema is unavailable after a restore.
 func checkPublicApproval(ctx context.Context, q querier, item, execution, workflow string, requireSchema bool) error {
-	var installed int
+	installed, err := sourceSchema(ctx, q, requireSchema)
+	if err != nil {
+		return err
+	}
 	var private bool
-	err := q.QueryRow(ctx, `SELECT num_nonnulls(to_regclass('source_bindings'),to_regclass('source_revocations'),
- to_regclass('source_proposals'),to_regclass('source_archives'),to_regclass('source_dispositions')), EXISTS(
+	err = q.QueryRow(ctx, `SELECT EXISTS(
  SELECT 1 FROM action_approval_requests a WHERE starts_with(a.target,'source:') AND (
  ($1<>'' AND a.work_item_id=$1) OR ($2<>'' AND a.execution_id=$2)
  OR a.execution_id IN (SELECT id FROM work_item_executions WHERE
  ($3<>'' AND engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($3))
- OR work_item_id IN (SELECT work_item_id FROM work_item_executions WHERE id=$2))))`, item, execution, workflow).Scan(&installed, &private)
-	if err != nil || (installed != 5 && (requireSchema || installed != 0)) {
+ OR work_item_id IN (SELECT work_item_id FROM work_item_executions WHERE id=$2))))`, item, execution, workflow).Scan(&private)
+	if err != nil {
 		return ErrSourceUnknown
 	}
 	if private {
 		return ErrSourceForbidden
 	}
-	if installed == 0 {
+	if !installed {
 		return nil
 	}
 	err = q.QueryRow(ctx, `WITH run AS (SELECT work_item_id, split_part(engine_ref,'#',1) AS wf FROM work_item_executions WHERE id=$2 OR ($3<>'' AND engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($3)))
@@ -127,15 +167,40 @@ func WithRequiredSourceSchema(required bool) StoreOption {
 	return func(s *Store) { s.requireSourceSchema = required }
 }
 
-// DispatchPublicApproval closes the check-to-signal race with BindSource.
-// The caller supplies the bounded signal context and does not retry here.
+// Reserve the public workflow and all attached items before signalling.
+// An ambiguous delivery must never reopen a route for private use.
 func (s *Store) DispatchPublicApproval(ctx context.Context, workflow string, requireSchema bool, signal func() error) error {
-	return s.withTx(ctx, "source-admission", func(tx pgx.Tx) error {
-		if err := checkPublicApproval(ctx, tx, "", "", workflow, requireSchema || s.requireSourceSchema); err != nil {
+	if workflow == "" {
+		return ErrSourceForbidden
+	}
+	sent := false
+	err := s.withTx(ctx, "source-admission", func(tx pgx.Tx) error {
+		required := requireSchema || s.requireSourceSchema
+		if err := checkPublicApproval(ctx, tx, "", "", workflow, required); err != nil {
 			return err
 		}
-		return signal()
+		installed, err := sourceSchema(ctx, tx, required)
+		if err != nil {
+			return err
+		}
+		if !installed {
+			// The migration takes the same lock. Do not cross the upgrade boundary.
+			sent = true
+			return signal()
+		}
+		_, err = tx.Exec(ctx, `INSERT INTO source_public_routes(workflow,item_id)
+ SELECT lower($1::text),'' UNION ALL SELECT lower($1::text),work_item_id FROM work_item_executions
+ WHERE engine='temporal' AND lower(split_part(engine_ref,'#',1))=lower($1::text)
+ ON CONFLICT DO NOTHING`, workflow)
+		if err != nil {
+			return ErrSourceUnknown
+		}
+		return nil
 	})
+	if err != nil || sent {
+		return err
+	}
+	return signal()
 }
 
 // BindSource receives the live repository identities and resolved branch SHA
@@ -295,6 +360,9 @@ func verifySourceGrants(ctx context.Context, tx sourceQuery, b SourceBinding) er
 // number is never reused, and a decision and its grant commit atomically.
 // Keep revocation available even if the proposal history needs repair.
 func checkSourceHistory(ctx context.Context, tx pgx.Tx, b SourceBinding) error {
+	if err := checkPrivateRoute(ctx, tx, b.SourceSpec); err != nil {
+		return err
+	}
 	var valid bool
 	err := tx.QueryRow(ctx, `WITH history AS (
  SELECT count(*) AS n, coalesce(max(version),0) AS head, count(DISTINCT execution_id) AS runs,min(execution_id) AS owner
@@ -742,6 +810,9 @@ func (s *Store) SourceIndex(ctx context.Context, spec SourceSpec) (string, bool,
 // Consult both the indexes and the sealed identity. Neither a drifted
 // index nor an ambiguous match can establish a free slot or a valid ID.
 func sourceIndex(ctx context.Context, q sourceQuery, spec SourceSpec, number int64) (string, bool, error) {
+	if err := checkPrivateRoute(ctx, q, spec); err != nil {
+		return "", false, err
+	}
 	var id string
 	var count int
 	err := q.QueryRow(ctx, `SELECT id,count(*) OVER() FROM source_bindings

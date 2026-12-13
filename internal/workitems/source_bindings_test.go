@@ -581,27 +581,18 @@ func TestSourceDispatchGuard(t *testing.T) {
 	if err := f.s.DispatchPublicApproval(ctx, f.wf, false, func() error { t.Error("bound signal"); return nil }); err != ErrSourceForbidden {
 		t.Fatal(err)
 	}
-	called := false
-	err := f.s.DispatchPublicApproval(ctx, f.wf+"-unbound", true, func() error {
-		called = true
-		tx, err := f.s.pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		var free bool
-		if err := tx.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtext('source-admission'))").Scan(&free); err != nil {
-			return err
-		}
-		if free {
-			t.Error("binding can race dispatch")
-		}
-		return nil
-	})
-	if err != nil || !called {
-		t.Fatalf("unbound signal: %v", err)
-	}
-	tx, err := f.s.pool.Begin(ctx)
+	spec:=f.spec
+ spec.Item=open(t,f.s,CreateInput{}).ID
+ spec.IssueURL=fmt.Sprintf("https://github.com/mctlhq/example/issues/%d",time.Now().UnixNano())
+ called:=false
+ err:=f.s.DispatchPublicApproval(ctx,spec.workflow(),true,func()error{
+ called=true
+ if _,_,err:=f.s.SourceIndex(ctx,spec);err!=ErrSourceForbidden {t.Errorf("signal without durable reservation: %v",err)}
+ return ErrSourceUnknown
+ })
+ if err!=ErrSourceUnknown || !called {t.Fatalf("unbound signal: %v",err)}
+ if _,err:=f.s.BindSource(ctx,spec,"operator",strings.Repeat("a",40),1,2);err!=ErrSourceForbidden {t.Errorf("rebound after signal: %v",err)}
+ tx, err := f.s.pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -613,6 +604,8 @@ func TestSourceDispatchGuard(t *testing.T) {
 		t.Errorf("lost schema: %v", err)
 	}
 	if err := checkPublicApproval(ctx, tx, "", "", f.wf, false); err != nil {
-		t.Errorf("pre-migration: %v", err)
-	}
+		t.Errorf("pre-migration: %v",err)
+ }
+ if _,err:=tx.Exec(ctx,"CREATE TEMP TABLE source_bindings(id text)");err!=nil{t.Fatal(err)}
+ if _,_,err:=sourceIndex(ctx,tx,spec,1);err!=ErrSourceUnknown{t.Errorf("partial schema: %v",err)}
 }
