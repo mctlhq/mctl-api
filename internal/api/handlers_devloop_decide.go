@@ -669,7 +669,7 @@ func (h *Handlers) handleDevLoopDecideCallback(w http.ResponseWriter, r *http.Re
 			d.failed(w, http.StatusForbidden, "Private review unavailable.")
 			return
 		}
-		version, err := h.opts.WorkItems.ProposalForDecision(r.Context(), a.ID, c.workflowID, a.Target, user.PrincipalID(), spec)
+		version, err := h.opts.WorkItems.ProposalForDecision(h.sourceReviewContext(r.Context(), spec), a.ID, c.workflowID, a.Target, user.PrincipalID(), spec)
 		if err != nil || version.Digest != bind.ContentDigest {
 			d.failed(w, http.StatusConflict, "Private proposal unavailable or changed.")
 			return

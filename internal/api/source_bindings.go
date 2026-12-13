@@ -217,6 +217,20 @@ func (h *Handlers) manageSource(w http.ResponseWriter, r *http.Request) {
 		sourceFailure(w, workitems.ErrSourceForbidden)
 		return
 	}
+	item := chi.URLParam(r, "item")
+	allowed := func() bool {
+		current, err := loadSourcePolicy(h.opts.SourcePolicyFile)
+		if err != nil || current.Operator != policy.Operator {
+			return false
+		}
+		if item != "" {
+			old, ok := policy.entry(item)
+			fresh, found := current.entry(item)
+			return ok && found && old.Spec == fresh.Spec
+		}
+		return true
+	}
+	r = r.WithContext(workitems.WithSourceRecheck(r.Context(), allowed))
 	if id := chi.URLParam(r, "binding"); id != "" {
 		if err := h.opts.WorkItems.RevokeSource(r.Context(), id, u.PrincipalID()); err != nil {
 			sourceFailure(w, err)
@@ -233,6 +247,10 @@ func (h *Handlers) manageSource(w http.ResponseWriter, r *http.Request) {
 	existing, found, err := h.opts.WorkItems.SourceIndex(r.Context(), entry.Spec)
 	if err != nil {
 		sourceFailure(w, err)
+		return
+	}
+	if !allowed() {
+		sourceFailure(w, workitems.ErrSourceForbidden)
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -313,6 +331,11 @@ func (h *Handlers) sourceContent(w http.ResponseWriter, r *http.Request) {
 		sourceFailure(w, workitems.ErrSourceForbidden)
 		return
 	}
+	r = r.WithContext(workitems.WithSourceRecheck(r.Context(), func() bool {
+		current, err := loadSourcePolicy(h.opts.SourcePolicyFile)
+		fresh, ok := current.entry(u.WorkItemID())
+		return err == nil && ok && fresh.Spec == e.Spec && slices.Contains(fresh.Runs, u.AgentRunID())
+	}))
 	run := workitems.ProposalRun{Token: u.AgentRunID(), Execution: u.ExecutionID(), Item: u.WorkItemID(), Scope: u.AgentScopeName(), Spec: e.Spec}
 	id := chi.URLParam(r, "binding")
 	if id == "" {
@@ -369,6 +392,14 @@ func (h *Handlers) targetDecideURL(workflow, target string, b decisionBinding) (
 	return d.opts.BaseURL + decidePathPrefix + workflow + "?private_grant=" + b.ApprovalRef, true
 }
 
+func (h *Handlers) sourceReviewContext(ctx context.Context, spec workitems.SourceSpec) context.Context {
+	return workitems.WithSourceRecheck(ctx, func() bool {
+		policy, err := loadSourcePolicy(h.opts.SourcePolicyFile)
+		current, ok := policy.entry(spec.Item)
+		return err == nil && ok && current.Spec == spec
+	})
+}
+
 func (h *Handlers) sourceReviewer(ctx context.Context, u *auth.User, grant string) (*workitems.ActionApprovalRequest, workitems.SourceSpec, error) {
 	policy, err := loadSourcePolicy(h.opts.SourcePolicyFile)
 	if err != nil || h.opts.WorkItems == nil || u == nil || !u.IsAdmin() || u.IsService() || u.IsAgent() || u.ViaPrincipalID() != "" {
@@ -410,7 +441,7 @@ func (h *Handlers) confirmSource(w http.ResponseWriter, r *http.Request, u *auth
 		return
 	}
 	in := h.decisionCapture(workitems.ActionDecisionInput{ID: a.ID, Decision: kind, Reason: reason, DecidedBy: principalOf(u), DecidedByPrincipalID: u.PrincipalID()}, digest)
-	decided, err := h.opts.WorkItems.DecideSourceProposal(r.Context(), in, c.workflowID, c.sourceTarget, spec)
+	decided, err := h.opts.WorkItems.DecideSourceProposal(h.sourceReviewContext(r.Context(), spec), in, c.workflowID, c.sourceTarget, spec)
 	if err != nil {
 		switch {
 		case errors.Is(err, workitems.ErrApprovalExpired):

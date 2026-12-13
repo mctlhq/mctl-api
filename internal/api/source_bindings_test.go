@@ -101,6 +101,19 @@ func TestSourceBody(t *testing.T) {
 	}
 }
 
+type policyUpload struct {
+	io.Reader
+	beforeRead func()
+}
+
+func (u *policyUpload) Read(p []byte) (int, error) {
+	if u.beforeRead != nil {
+		u.beforeRead()
+		u.beforeRead = nil
+	}
+	return u.Reader.Read(p)
+}
+
 func TestSourceDecisionPage(t *testing.T) {
 	for _, tc := range []string{"approve", "deny", "stale", "policy removed", "no mfa"} {
 		t.Run(tc, func(t *testing.T) {
@@ -176,6 +189,23 @@ func TestSourceDecisionPage(t *testing.T) {
 			files := map[string][]byte{"requirements.md": []byte("\n---\r\n<script>canary</script>file.\u202etxt.exe\u202c"), "design.md": {}, "tasks.md": []byte("do\x00work")}
 			digest := proposalcontent.Digest(files)
 			payload := map[string]any{"files": files, "base_version": 0, "content_digest": digest}
+			if tc == "approve" {
+				body, _ := json.Marshal(payload)
+				req := httptest.NewRequest("POST", "/api/v1/work-items/"+item+"/executions/"+execution+proposal, &policyUpload{Reader: bytes.NewReader(body), beforeRead: func() {
+					removed, _ := yaml.Marshal(SourcePolicy{Operator: fixtureReviewer, Entries: []SourceEntry{{Spec: spec}}})
+					if err := os.WriteFile(path, removed, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}})
+				rec := httptest.NewRecorder()
+				r.ServeHTTP(rec, req.WithContext(auth.WithUser(ctx, user)))
+				if rec.Code != 403 {
+					t.Errorf("removed during upload: %d", rec.Code)
+				}
+				if err := os.WriteFile(path, b, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if rec := request(user, "POST", proposal, payload); rec.Code != 201 {
 				t.Fatalf("write %d %s", rec.Code, rec.Body)
 			}

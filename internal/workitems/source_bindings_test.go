@@ -799,6 +799,10 @@ func TestSourceGrantCreationClock(t *testing.T) {
 	in.IdempotencyKey += "-second"
 	in.Target = SourceTarget(f.id, 2)
 	in.ArtifactHash = p.Digest
+	now = first.CreatedAt
+	if _, _, err := f.s.CreateActionApproval(t.Context(), in); err != ErrSourceConflict {
+		t.Fatalf("equal timestamp: %v", err)
+	}
 	now = first.CreatedAt.Add(-time.Second)
 	in.AllowSource = func(spec SourceSpec) bool {
 		now = first.CreatedAt.Add(time.Second)

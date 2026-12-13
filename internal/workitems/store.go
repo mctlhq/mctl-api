@@ -276,8 +276,12 @@ func (s *Store) withTx(ctx context.Context, lockKey string, fn func(pgx.Tx) erro
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey); err != nil {
 		return fmt.Errorf("workitems: acquire lock: %w", err)
 	}
-	if err := fn(tx); err != nil {
+	result := fn(tx)
+	if err := checkSourcePolicy(ctx); err != nil {
 		return err
+	}
+	if result != nil {
+		return result
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("workitems: commit: %w", err)

@@ -31,6 +31,22 @@ var (
 	bindingKey         = regexp.MustCompile(`^sb_[a-f0-9]{16}$`)
 )
 
+type sourcePolicyKey struct{}
+
+// WithSourceRecheck binds a server-side policy check to this request.
+// Check again after waiting for locks and before committing a mutation
+// or releasing a result, including typed absence.
+func WithSourceRecheck(ctx context.Context, allowed func() bool) context.Context {
+	return context.WithValue(ctx, sourcePolicyKey{}, allowed)
+}
+
+func checkSourcePolicy(ctx context.Context) error {
+	if allowed, ok := ctx.Value(sourcePolicyKey{}).(func() bool); ok && (allowed == nil || !allowed()) {
+		return ErrSourceForbidden
+	}
+	return nil
+}
+
 // SourceSpec comes from the private operator policy, never the issue or a request body.
 type SourceSpec struct {
 	IssueURL    string `json:"issue_url" yaml:"issue_url"`
@@ -590,7 +606,7 @@ type ProposalRun struct {
 // before consulting proposal history so even an empty store looks the same
 // to a subsequent execution. Token rotation within an execution is allowed.
 func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, write bool) error {
-	if !r.Spec.Valid() || r.Spec.Item != r.Item || r.Execution == "" || r.Token == "" {
+	if checkSourcePolicy(ctx) != nil || !r.Spec.Valid() || r.Spec.Item != r.Item || r.Execution == "" || r.Token == "" {
 		return ErrSourceForbidden
 	}
 	agent := "issue-investigator"
