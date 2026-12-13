@@ -347,6 +347,14 @@ func checkPublicApproval(ctx context.Context, q sourceQuery, item, execution, wo
 	if private {
 		return ErrSourceForbidden
 	}
+	// A new public grant is not visible in the stored-grant scan yet.
+	// Hold its execution through insertion so the grant cannot poison the route.
+	if execution != "" {
+		var owner string
+		if err := q.QueryRow(ctx, "SELECT work_item_id FROM work_item_executions WHERE id=$1 AND engine='temporal' FOR SHARE", execution).Scan(&owner); err != nil || (item != "" && item != owner) {
+			return ErrSourceUnknown
+		}
+	}
 	if err := checkRouteHistory(ctx, q, item, execution, workflow); err != nil {
 		return err
 	}

@@ -587,6 +587,11 @@ func TestSourcePublicExclusion(t *testing.T) {
 	in := approvalInput(f.s, spec.Item)
 	in.ActionKind = "mctl-agents-approve"
 	in.WorkItemID = spec.Item
+	e, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: spec.Item, Engine: EngineTemporal, EngineRef: spec.workflow() + "#public", Phase: PhaseSucceeded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.ExecutionID = e.ID
 	createApproval(t, f.s, in)
 	if _, err := f.s.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2); err != ErrSourceForbidden {
 		t.Fatalf("bound public approval: %v", err)
@@ -1048,8 +1053,22 @@ func TestSourceRestoredEventAndGrant(t *testing.T) {
 	in := approvalInput(f.s, item)
 	in.WorkItemID = item
 	in.ActionKind = "mctl-agents-approve"
+	e, _, err := f.s.AttachExecution(ctx, ExecutionInput{Mutation: as("service:mctl-agent"), WorkItemID: item, Engine: EngineTemporal, EngineRef: wf + "#public", Phase: PhaseSucceeded})
+	if err != nil {
+		t.Fatal(err)
+	}
 	in.ExecutionID = "missing-" + item
-	createApproval(t, f.s, in)
+	if got, created, err := f.s.CreateActionApproval(ctx, in); err == nil || got != nil || created {
+		t.Fatal("accepted public grant without an execution")
+	}
+	if err := f.s.CheckPublicApproval(ctx, item, e.ID, wf, true); err != nil {
+		t.Fatal(err)
+	}
+	in.ExecutionID = e.ID
+	a := createApproval(t, f.s, in)
+	if _, err := f.s.pool.Exec(ctx, "UPDATE action_approval_requests SET execution_id=$2 WHERE id=$1", a.ID, "missing-"+item); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.s.pool.Exec(ctx, "INSERT INTO source_public_routes(workflow,item_id) VALUES($1,$2)", wf, item); err != nil {
 		t.Fatal(err)
 	}
