@@ -322,7 +322,8 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 			reply, body := dialogsCall(t, backend.URL, c.tool, c.args)
 			// Hidden by the filter, so mcp-go answers "not found" as a
 			// JSON-RPC error: the handler never runs.
-			if reply.Error == nil || len(reply.Result) != 0 || !strings.Contains(reply.Error.Message, "not found") {
+			if reply.Error == nil || len(reply.Result) != 0 || !strings.Contains(reply.Error.Message, "not found") ||
+				strings.Contains(body, "labs-rev") || strings.Contains(body, "other-rev") {
 				t.Fatalf("%s was not refused: %s", c.tool, body)
 			}
 		})
@@ -371,12 +372,11 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 		// secret is not recorded (checked on the audit rows below).
 		{http.MethodGet, "/api/v1/logs/" + dialogsE2EToken},
 	}
+	wantRefusal := `{"code":"dialogs_status_route_not_allowed","error":"the dialogs-status principal may only call the MCP endpoint and read the status of its own tenants' services"}`
 	for _, c := range refused {
 		code, body := do(c.method, c.path)
-		var refusal map[string]any
-		if code != http.StatusForbidden || json.Unmarshal([]byte(body), &refusal) != nil || len(refusal) != 2 ||
-			refusal["code"] != "dialogs_status_route_not_allowed" ||
-			refusal["error"] != "the dialogs-status principal may only call the MCP endpoint and read the status of its own tenants' services" {
+		// The exact bytes of the refusal: nothing more can ride along.
+		if code != http.StatusForbidden || strings.TrimSuffix(body, "\n") != wantRefusal {
 			t.Errorf("%s %s: %d %s, want 403 dialogs_status_route_not_allowed", c.method, c.path, code, body)
 		}
 	}

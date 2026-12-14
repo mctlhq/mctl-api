@@ -224,8 +224,10 @@ func readDialogsStatusTokenFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > dialogsStatusTokenFileMax {
-		return nil, errors.New("token file too large")
+	if int64(len(raw)) != info.Size() {
+		// Grew or shrank while being read (a rotation): the comparison
+		// would be against a partial token.
+		return nil, errors.New("token file changed while being read")
 	}
 	return raw, nil
 }
