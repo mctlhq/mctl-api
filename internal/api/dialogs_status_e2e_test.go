@@ -300,7 +300,14 @@ func dialogsNoDuplicateKeys(payload string) error {
 				}
 				// Case-folded: encoding/json matches struct fields without
 				// regard to case, so "Message" would overwrite "message".
+				// Keys must be ASCII: encoding/json also folds Unicode
+				// look-alikes such as U+017F onto ASCII field names.
 				key, _ := k.(string)
+				for i := 0; i < len(key); i++ {
+					if key[i] >= 0x80 {
+						return fmt.Errorf("member name %q is not ASCII", key)
+					}
+				}
 				key = strings.ToLower(key)
 				if seen[key] {
 					return fmt.Errorf("member %q appears twice", key)
