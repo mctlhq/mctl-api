@@ -232,6 +232,13 @@ func TestDialogsStatusTeamsAreRequired(t *testing.T) {
 			t.Fatalf("ValidateDialogsStatusEnv() = %v", err)
 		}
 	})
+	t.Run("whitespace-only token refuses boot", func(t *testing.T) {
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", " \n\t")
+		t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", "labs")
+		if err := ValidateDialogsStatusEnv(); err == nil {
+			t.Fatal("boot accepted a token that is only whitespace")
+		}
+	})
 	t.Run("no token, no requirement", func(t *testing.T) {
 		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", "")
 		t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", "")

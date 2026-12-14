@@ -108,8 +108,13 @@ func ParseDialogsStatusTeams(raw string) ([]string, error) {
 // service token among them) keep accepting a shared value, and the voice
 // integration holding it would then act with their rights.
 func ValidateDialogsStatusEnv() error {
-	token := strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv))
+	raw := os.Getenv(dialogsStatusTokenEnv)
+	token := strings.TrimSpace(raw)
 	if token == "" {
+		if raw != "" {
+			// Set, but only whitespace: a broken Secret, not "unset".
+			return fmt.Errorf("%s holds only whitespace", dialogsStatusTokenEnv)
+		}
 		return nil
 	}
 	if len(token) < minSurfaceTokenLen {

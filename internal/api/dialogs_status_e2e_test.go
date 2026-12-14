@@ -89,6 +89,44 @@ func dialogsCall(t *testing.T, base, tool string, args map[string]any) string {
 	return body
 }
 
+// dialogsToolResult decodes a whole tools/call reply (plain JSON or a single
+// SSE "data:" event) and fails the test unless it is a complete JSON-RPC
+// response for id with a result.
+func dialogsToolResult(t *testing.T, body string, id int) (isError bool, text string) {
+	t.Helper()
+	payload := strings.TrimSpace(body)
+	if strings.HasPrefix(payload, "event:") || strings.HasPrefix(payload, "data:") {
+		var data []string
+		for _, line := range strings.Split(payload, "\n") {
+			if rest, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "data:"); ok {
+				data = append(data, strings.TrimSpace(rest))
+			}
+		}
+		payload = strings.Join(data, "\n")
+	}
+	var reply struct {
+		JSONRPC string `json:"jsonrpc"`
+		ID      *int   `json:"id"`
+		Result  *struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(payload), &reply); err != nil {
+		t.Fatalf("tools/call reply is not complete JSON: %v: %s", err, body)
+	}
+	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id || reply.Result == nil || len(reply.Result.Content) == 0 {
+		t.Fatalf("tools/call reply is not a JSON-RPC result for id %d: %s", id, body)
+	}
+	for _, c := range reply.Result.Content {
+		text += c.Text
+	}
+	return reply.Result.IsError, text
+}
+
 var toolNameRe = regexp.MustCompile(`"name":"(mctl_[a-z_]+)"`)
 
 // The voice integration's whole path: initialize, tools/list, and
@@ -135,7 +173,8 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
 		// A complete tool error, not merely a body without other-rev: an
 		// empty or cut-off answer must not pass.
-		if !strings.Contains(body, `"id":3`) || !strings.Contains(body, `"isError":true`) || strings.Contains(body, "other-rev") {
+		isError, text := dialogsToolResult(t, body, 3)
+		if !isError || text == "" || strings.Contains(body, "other-rev") {
 			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}
 	})
