@@ -1,5 +1,27 @@
 # Changelog
 
+## [4.189.0](https://github.com/mctlhq/mctl-api/compare/4.188.0...4.189.0) (2026-12-14)
+
+
+### Features
+
+* **auth:** read-only tenant-bound dialogs-status principal ([379f8ad](https://github.com/mctlhq/mctl-api/commit/379f8ad103468aa7243934373926dd7e36229588))
+* **auth:** read-only tenant-bound dialogs-status principal ([2e983a4](https://github.com/mctlhq/mctl-api/commit/2e983a40956da651ffaaec4bc8e369612c34ed42))
+
+
+### Bug Fixes
+
+* **auth:** a shared dialogs-status token refuses boot; no secrets in refusals ([2c85538](https://github.com/mctlhq/mctl-api/commit/2c85538d561fb7b162645a2104a5b0a7ee040eb3))
+* **auth:** a whitespace-only dialogs-status token refuses boot ([56f78ef](https://github.com/mctlhq/mctl-api/commit/56f78ef3291ae782e1a32947d90ffd04c4be3412))
+* **auth:** bounded token file read at boot; stricter dialogs-status e2e ([011c858](https://github.com/mctlhq/mctl-api/commit/011c858d62656b8122f56a0c47127306cd98f7bf))
+* **auth:** dialogs-status boot errors never quote values; refuse spaced tokens ([2969c5d](https://github.com/mctlhq/mctl-api/commit/2969c5d89020f899014d1d90d8c1f6c8caa51bc7))
+* **auth:** dialogs-status is never an admin; refuse an empty token file ([9af3a70](https://github.com/mctlhq/mctl-api/commit/9af3a70618ba7400a0c9a93c388e17a8aee95e76))
+* **auth:** dialogs-status token must be visible ASCII; no path in file errors ([949b4a8](https://github.com/mctlhq/mctl-api/commit/949b4a8323f0cf3747a0c633dc735096835a665c))
+* **auth:** open the token file without blocking, then check it ([80cc20e](https://github.com/mctlhq/mctl-api/commit/80cc20ed5aff69b83242d839f124d8cf3435a3c4))
+* **auth:** refuse a blank token file; exact hidden-tool refusal in e2e ([5556b69](https://github.com/mctlhq/mctl-api/commit/5556b69119ff23b4d6af5c2c36a63bac0862b3ac))
+* **auth:** refuse a token file that changes while read; exact e2e refusals ([af65bba](https://github.com/mctlhq/mctl-api/commit/af65bbadaa6ecb2533b409e5980dbc9c7dc9367e))
+* **mcp:** dialogs-status service must be a service name, never echoed ([93a62ce](https://github.com/mctlhq/mctl-api/commit/93a62ce6fcebc6adf69a3e4dcc220c3247fd6f49))
+
 ## [4.188.0](https://github.com/mctlhq/mctl-api/compare/4.187.0...4.188.0) (2026-12-13)
 
 
