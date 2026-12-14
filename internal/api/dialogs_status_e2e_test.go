@@ -111,7 +111,7 @@ func dialogsCall(t *testing.T, base, tool string, args map[string]any) (dialogsR
 }
 
 // dialogsCallResult is dialogsCall for a reply that must be a tool result.
-func dialogsCallResult(t *testing.T, base, tool string, args map[string]any) (isError bool, text, body string) {
+func dialogsCallResult(t *testing.T, base, tool string, args map[string]any) (isError bool, text, canonical, body string) {
 	t.Helper()
 	status, contentType, body := dialogsMCPFull(t, base, map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -120,8 +120,8 @@ func dialogsCallResult(t *testing.T, base, tool string, args map[string]any) (is
 	if status != http.StatusOK {
 		t.Fatalf("tools/call %s: HTTP %d %s", tool, status, body)
 	}
-	isError, text = dialogsToolResult(t, contentType, body, 3)
-	return isError, text, body
+	isError, text, canonical = dialogsToolResult(t, contentType, body, 3)
+	return isError, text, canonical, body
 }
 
 // dialogsReply decodes a whole JSON-RPC reply and fails the test unless it
@@ -207,6 +207,9 @@ func decodeDialogsRPC(payload, body string, id int) (dialogsRPCReply, error) {
 	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id {
 		return reply, fmt.Errorf("reply is not JSON-RPC 2.0 for id %d: %q", id, body)
 	}
+	if err := dialogsNoDuplicateKeys(payload); err != nil {
+		return reply, fmt.Errorf("reply: %v: %q", err, body)
+	}
 	// Exactly jsonrpc, id and one of result or error, none of them null.
 	var members map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(payload), &members); err != nil {
@@ -235,22 +238,89 @@ func dialogsReply(t *testing.T, contentType, body string, id int) json.RawMessag
 	return result
 }
 
-// dialogsToolResult decodes a complete tools/call reply for id.
-func dialogsToolResult(t *testing.T, contentType, body string, id int) (isError bool, text string) {
+// dialogsToolResult decodes a complete tools/call reply for id. canonical
+// is the whole result re-encoded with sorted keys, for exact comparison.
+func dialogsToolResult(t *testing.T, contentType, body string, id int) (isError bool, text, canonical string) {
 	t.Helper()
+	raw := dialogsReply(t, contentType, body, id)
 	var result struct {
 		IsError *bool `json:"isError"`
 		Content []struct {
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if err := json.Unmarshal(dialogsReply(t, contentType, body, id), &result); err != nil || len(result.Content) == 0 {
+	if err := json.Unmarshal(raw, &result); err != nil || len(result.Content) == 0 {
 		t.Fatalf("tools/call result without content (%v): %q", err, body)
 	}
 	for _, c := range result.Content {
 		text += c.Text
 	}
-	return result.IsError != nil && *result.IsError, text
+	return result.IsError != nil && *result.IsError, text, dialogsCanonical(t, raw)
+}
+
+// dialogsCanonical re-encodes JSON with sorted keys.
+func dialogsCanonical(t *testing.T, raw []byte) string {
+	t.Helper()
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatalf("canonical: %v", err)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("canonical: %v", err)
+	}
+	return string(out)
+}
+
+// dialogsRefusalResult is the canonical tool result of a refusal: one text
+// block, isError, and nothing else.
+func dialogsRefusalResult(t *testing.T, text string) string {
+	t.Helper()
+	raw, _ := json.Marshal(map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}, "isError": true})
+	return dialogsCanonical(t, raw)
+}
+
+// dialogsNoDuplicateKeys fails on an object that names a member twice,
+// at any depth: encoding/json would silently keep the last one.
+func dialogsNoDuplicateKeys(payload string) error {
+	dec := json.NewDecoder(strings.NewReader(payload))
+	var walk func() error
+	walk = func() error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		switch tok {
+		case json.Delim('{'):
+			seen := map[string]bool{}
+			for dec.More() {
+				k, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				key, _ := k.(string)
+				if seen[key] {
+					return fmt.Errorf("member %q appears twice", key)
+				}
+				seen[key] = true
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		case json.Delim('['):
+			for dec.More() {
+				if err := walk(); err != nil {
+					return err
+				}
+			}
+			_, err = dec.Token()
+			return err
+		}
+		return nil
+	}
+	return walk()
 }
 
 // The voice integration's whole path: initialize, tools/list, and
@@ -305,25 +375,25 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 	}
 
 	t.Run("allowed: own tenant", func(t *testing.T) {
-		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "web"})
+		isError, text, _, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "web"})
 		if isError || !strings.Contains(text, "labs-rev") || !strings.Contains(text, "Healthy") {
 			t.Fatalf("allowed call: %s", body)
 		}
 	})
 	t.Run("refused: another tenant", func(t *testing.T) {
-		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "other", "service": "web"})
-		// Exactly the middleware's refusal text, nothing else.
-		if !isError || text != mctlmcp.DialogsStatusCodeDenied+": the team is not one the dialogs-status principal may read" {
+		_, _, canonical, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "other", "service": "web"})
+		// Exactly the middleware's refusal, nothing else in the result.
+		if canonical != dialogsRefusalResult(t, mctlmcp.DialogsStatusCodeDenied+": the team is not one the dialogs-status principal may read") {
 			t.Fatalf("other tenant: %s", body)
 		}
 	})
 	t.Run("refused: another tenant through a qualified service name", func(t *testing.T) {
 		// A complete tool error, not merely a body without other-rev: an
 		// empty or cut-off answer must not pass.
-		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
+		_, _, canonical, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
 		// The gate refused the escaped REST read; the tool reports exactly that.
 		want := "Failed to get status for labs/../../status/other/web: the dialogs-status principal may only call the MCP endpoint and read the status of its own tenants' services"
-		if !isError || text != want {
+		if canonical != dialogsRefusalResult(t, want) {
 			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}
 	})
