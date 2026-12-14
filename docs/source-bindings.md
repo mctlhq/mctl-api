@@ -119,7 +119,21 @@ a point before revocation requires separate reconciliation of revocations.
 
 ### Read the grant from the trusted authority
 
-ServeSourceGrant handles one connection for a provisioned investigation job.
+ServeSourceAuthority takes ownership of a dedicated listener for one
+investigation job. The controller supplies an immutable credential pair
+and a cancellation context. Startup requires a matching mounted job,
+distinct server and peer keys, valid leaf lifetimes and the correct key
+usages. Each accepted socket runs ServeSourceGrant with a two-second
+deadline. At most four sockets are handled per listener. Overflow closes
+immediately. A failed lookup closes only that connection.
+
+Cancel the context on retirement or credential rotation and wait for the
+listener to return before provisioning another pair. Cancellation or an
+accept failure closes the listener and interrupts active connections.
+Revoking a database grant denies subsequent lookups. It does not itself
+signal the listener or retract responses already delivered. Keep the
+controller responsible for explicit retirement and network isolation.
+
 No listener or public HTTP route is registered. Supply the verified job,
 a dedicated server key pair and the exact non-CA authority leaf from a
 trusted source outside the request. Pin a distinct pair for every job.
