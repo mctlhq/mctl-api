@@ -15,7 +15,9 @@
 package auth
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"regexp"
@@ -183,7 +185,7 @@ func dialogsStatusCollision(token string) (string, error) {
 		}
 	}
 	if path := strings.TrimSpace(os.Getenv(glovoWorkerTokenFileEnv)); path != "" {
-		raw, err := os.ReadFile(path) //nolint:gosec // operator-configured path
+		raw, err := readDialogsStatusTokenFile(path)
 		if err != nil {
 			// Neither the path nor the os error (which repeats the path) is
 			// returned: a token pasted into the variable would reach the logs.
@@ -194,6 +196,36 @@ func dialogsStatusCollision(token string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// dialogsStatusTokenFileMax bounds the token file read at boot.
+const dialogsStatusTokenFileMax = 4096
+
+// readDialogsStatusTokenFile reads a token file for the comparison. Only a
+// regular file of at most dialogsStatusTokenFileMax bytes is read: it is
+// checked before opening, because opening a FIFO without a writer would
+// block startup, and the read is bounded.
+func readDialogsStatusTokenFile(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > dialogsStatusTokenFileMax {
+		return nil, errors.New("not a regular file of a token's size")
+	}
+	f, err := os.Open(path) //nolint:gosec // operator-configured path
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, dialogsStatusTokenFileMax+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > dialogsStatusTokenFileMax {
+		return nil, errors.New("token file too large")
+	}
+	return raw, nil
 }
 
 var dialogsStatusUnsetLogged sync.Once

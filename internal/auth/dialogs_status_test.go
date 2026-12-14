@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 const dialogsStatusToken32 = "dialogs-status-token-0123456789abcdef" //nolint:gosec // test fixture, not a credential
@@ -176,6 +178,24 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 			}
 		})
 	}
+	t.Run("glovo worker file is a FIFO", func(t *testing.T) {
+		fifo := filepath.Join(t.TempDir(), "fifo")
+		if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+			t.Skipf("mkfifo: %v", err)
+		}
+		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", fifo)
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		done := make(chan error, 1)
+		go func() { done <- ValidateDialogsStatusEnv() }()
+		select {
+		case err := <-done:
+			if err == nil {
+				t.Fatal("boot accepted a FIFO as the Glovo worker token file")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("boot blocked on a FIFO")
+		}
+	})
 	t.Run("glovo worker path is not quoted", func(t *testing.T) {
 		pasted := filepath.Join(t.TempDir(), "Pasted-Secret-0123456789abcdefXYZ")
 		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", pasted)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -57,6 +58,10 @@ func dialogsStatusBackend(t *testing.T) (*httptest.Server, *audit.Logger) {
 	return backend, log
 }
 
+// dialogsHTTPClient never follows a redirect: the test judges the first
+// response, not wherever it points.
+var dialogsHTTPClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
 func dialogsMCP(t *testing.T, base string, msg map[string]any) (int, string) {
 	t.Helper()
 	status, _, body := dialogsMCPFull(t, base, msg)
@@ -71,7 +76,7 @@ func dialogsMCPFull(t *testing.T, base string, msg map[string]any) (int, string,
 	req.Header.Set("Authorization", "Bearer "+dialogsE2EToken)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := dialogsHTTPClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,8 +149,12 @@ func parseDialogsReply(contentType, body string, id int) (json.RawMessage, error
 // dialogsPayload returns the JSON of a complete reply: the body itself, or
 // the data of its one terminated SSE event.
 func dialogsPayload(contentType, body string) (string, error) {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil || (mediaType != "application/json" && mediaType != "text/event-stream") {
+		return "", fmt.Errorf("reply Content-Type %q is neither application/json nor text/event-stream: %q", contentType, body)
+	}
 	payload := body
-	if strings.HasPrefix(contentType, "text/event-stream") {
+	if mediaType == "text/event-stream" {
 		// SSE ends a line at CRLF, LF or a bare CR.
 		normalized := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
 		if !strings.HasSuffix(normalized, "\n\n") || strings.Contains(strings.TrimSuffix(normalized, "\n\n"), "\n\n") {
@@ -263,12 +272,12 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		Tools []struct {
 			Name string `json:"name"`
 		} `json:"tools"`
-		NextCursor string `json:"nextCursor"`
+		NextCursor json.RawMessage `json:"nextCursor"`
 	}
 	if err := json.Unmarshal(dialogsReply(t, contentType, body, 2), &list); err != nil {
 		t.Fatalf("tools/list result: %v: %q", err, body)
 	}
-	if list.NextCursor != "" {
+	if list.NextCursor != nil {
 		t.Fatalf("tools/list is paged; the first page alone proves nothing: %q", body)
 	}
 	var names []string
@@ -328,7 +337,7 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 		req, _ := http.NewRequest(method, backend.URL+path, strings.NewReader("{}"))
 		req.Header.Set("Authorization", "Bearer "+dialogsE2EToken)
 		req.Header.Set("Content-Type", "application/json")
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := dialogsHTTPClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -364,7 +373,9 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 	}
 	for _, c := range refused {
 		code, body := do(c.method, c.path)
-		if code != http.StatusForbidden || !json.Valid([]byte(body)) || !strings.Contains(body, "dialogs_status_route_not_allowed") {
+		var refusal map[string]any
+		if code != http.StatusForbidden || json.Unmarshal([]byte(body), &refusal) != nil || len(refusal) != 2 ||
+			refusal["code"] != "dialogs_status_route_not_allowed" || refusal["error"] == nil {
 			t.Errorf("%s %s: %d %s, want 403 dialogs_status_route_not_allowed", c.method, c.path, code, body)
 		}
 	}
