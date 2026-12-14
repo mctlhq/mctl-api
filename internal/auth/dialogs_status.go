@@ -15,6 +15,7 @@
 package auth
 
 import (
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -74,6 +75,14 @@ func (u *User) DialogsStatusTeams() []string {
 // read team. False for every other principal and for an empty team.
 func (u *User) DialogsStatusAllowsTeam(team string) bool {
 	return u.IsDialogsStatus() && team != "" && slices.Contains(u.dialogsStatusTeams, team)
+}
+
+// IsDialogsStatusToken reports whether v is the configured dialogs-status
+// token, so a caller that pasted its secret into an argument shaped like a
+// name can be refused without the value reaching a log or a request path.
+func IsDialogsStatusToken(v string) bool {
+	token := strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv))
+	return token != "" && subtle.ConstantTimeCompare([]byte(v), []byte(token)) == 1
 }
 
 // ParseDialogsStatusTeams parses MCTL_DIALOGS_STATUS_TEAMS: a comma-separated

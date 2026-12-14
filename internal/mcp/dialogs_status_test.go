@@ -18,6 +18,8 @@ import (
 // call is admitted only for mctl_get_service_status with a team it is bound
 // to, and every other caller passes through untouched.
 func TestDialogsStatusMiddleware(t *testing.T) {
+	// A configured token that is also a DNS label.
+	t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", "secret-bearer-value-0123456789abcdef")
 	dialogs := auth.WithUser(context.Background(), auth.NewDialogsStatusUser([]string{"labs"}))
 	member := auth.WithUser(context.Background(), auth.NewGitHubUser("dan", []string{"other"}))
 	cases := []struct {
@@ -34,6 +36,7 @@ func TestDialogsStatusMiddleware(t *testing.T) {
 		{"service path trick", dialogs, "mctl_get_service_status", map[string]any{"team": "labs", "service": "../../status/other/web"}, false},
 		{"no service", dialogs, "mctl_get_service_status", map[string]any{"team": "labs"}, false},
 		{"secret as service", dialogs, "mctl_get_service_status", map[string]any{"team": "labs", "service": "secret-bearer-value-0123456789abcdef!"}, false},
+		{"token shaped like a service name", dialogs, "mctl_get_service_status", map[string]any{"team": "labs", "service": "secret-bearer-value-0123456789abcdef"}, false},
 		{"secret as team", dialogs, "mctl_get_service_status", map[string]any{"team": "secret-bearer-value-0123456789abcdef", "service": "web"}, false},
 		{"team not a string", dialogs, "mctl_get_service_status", map[string]any{"team": []any{"labs"}, "service": "web"}, false},
 		{"another read tool", dialogs, "mctl_list_services", map[string]any{"team": "labs"}, false},

@@ -76,7 +76,9 @@ func (s *Server) dialogsStatusMiddleware(next server.ToolHandlerFunc) server.Too
 		// reaches the REST path, and like the team it is neither logged nor
 		// echoed when refused.
 		service, _ := req.GetArguments()["service"].(string)
-		if !dialogsStatusServicePattern.MatchString(service) {
+		// A token can itself be a DNS label: the configured one is refused
+		// the same way, so it never reaches the REST path either.
+		if !dialogsStatusServicePattern.MatchString(service) || auth.IsDialogsStatusToken(service) {
 			slog.Warn("dialogs-status principal: service refused", "principal", user.ID, "tool", tool)
 			return mcplib.NewToolResultError(DialogsStatusCodeDenied + ": the service is not a service name"), nil
 		}
