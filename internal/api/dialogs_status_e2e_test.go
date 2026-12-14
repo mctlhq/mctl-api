@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -60,6 +59,13 @@ func dialogsStatusBackend(t *testing.T) (*httptest.Server, *audit.Logger) {
 
 func dialogsMCP(t *testing.T, base string, msg map[string]any) (int, string) {
 	t.Helper()
+	status, _, body := dialogsMCPFull(t, base, msg)
+	return status, body
+}
+
+// dialogsMCPFull is dialogsMCP that also returns the Content-Type.
+func dialogsMCPFull(t *testing.T, base string, msg map[string]any) (int, string, string) {
+	t.Helper()
 	b, _ := json.Marshal(msg)
 	req, _ := http.NewRequest(http.MethodPost, base+"/mcp", bytes.NewReader(b))
 	req.Header.Set("Authorization", "Bearer "+dialogsE2EToken)
@@ -74,7 +80,7 @@ func dialogsMCP(t *testing.T, base string, msg map[string]any) (int, string) {
 	if err != nil {
 		t.Fatalf("read response: %v", err)
 	}
-	return resp.StatusCode, string(body)
+	return resp.StatusCode, resp.Header.Get("Content-Type"), string(body)
 }
 
 func dialogsCall(t *testing.T, base, tool string, args map[string]any) string {
@@ -89,51 +95,85 @@ func dialogsCall(t *testing.T, base, tool string, args map[string]any) string {
 	return body
 }
 
-// dialogsToolResult decodes a whole tools/call reply (plain JSON or a single
-// SSE "data:" event) and fails the test unless it is a complete JSON-RPC
-// response for id with a result.
-func dialogsToolResult(t *testing.T, body string, id int) (isError bool, text string) {
-	t.Helper()
-	payload := strings.TrimSpace(body)
-	if strings.HasPrefix(payload, "event:") || strings.HasPrefix(payload, "data:") {
-		// An SSE event is dispatched only at its terminating blank line; a
-		// stream cut before it delivered nothing. Exactly one event.
+// dialogsReply decodes a whole JSON-RPC reply and fails the test unless it
+// is complete: either one JSON document, or (text/event-stream) exactly one
+// SSE event terminated by its blank line, parsed by the spec: a line is
+// "field: value" with one optional space after the colon, a line starting
+// with ':' is a comment, and a field other than event, id, retry or data
+// (" data" with a leading space included) fails. The reply must be JSON-RPC
+// 2.0 for id with a result, which is returned raw.
+func parseDialogsReply(contentType, body string, id int) (json.RawMessage, error) {
+	payload := body
+	if strings.HasPrefix(contentType, "text/event-stream") {
 		normalized := strings.ReplaceAll(body, "\r\n", "\n")
-		if !strings.HasSuffix(normalized, "\n\n") || strings.Count(strings.TrimRight(normalized, "\n"), "\n\n") != 0 {
-			t.Fatalf("tools/call SSE reply is not exactly one terminated event: %q", body)
+		if !strings.HasSuffix(normalized, "\n\n") || strings.Contains(strings.TrimSuffix(normalized, "\n\n"), "\n\n") {
+			return nil, fmt.Errorf("SSE reply is not exactly one terminated event: %q", body)
 		}
 		var data []string
-		for _, line := range strings.Split(payload, "\n") {
-			if rest, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "data:"); ok {
-				data = append(data, strings.TrimSpace(rest))
+		for _, line := range strings.Split(strings.TrimSuffix(normalized, "\n\n"), "\n") {
+			if strings.HasPrefix(line, ":") {
+				continue
 			}
+			field, value, _ := strings.Cut(line, ":")
+			value = strings.TrimPrefix(value, " ")
+			switch field {
+			case "data":
+				data = append(data, value)
+			case "event", "id", "retry":
+			default:
+				return nil, fmt.Errorf("SSE reply has an unexpected line %q: %q", line, body)
+			}
+		}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("SSE reply has no data: %q", body)
 		}
 		payload = strings.Join(data, "\n")
 	}
 	var reply struct {
-		JSONRPC string `json:"jsonrpc"`
-		ID      *int   `json:"id"`
-		Result  *struct {
-			IsError bool `json:"isError"`
-			Content []struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"result"`
+		JSONRPC string          `json:"jsonrpc"`
+		ID      *int            `json:"id"`
+		Result  json.RawMessage `json:"result"`
 	}
-	if err := json.Unmarshal([]byte(payload), &reply); err != nil {
-		t.Fatalf("tools/call reply is not complete JSON: %v: %s", err, body)
+	dec := json.NewDecoder(strings.NewReader(payload))
+	if err := dec.Decode(&reply); err != nil {
+		return nil, fmt.Errorf("reply is not complete JSON: %v: %q", err, body)
 	}
-	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id || reply.Result == nil || len(reply.Result.Content) == 0 {
-		t.Fatalf("tools/call reply is not a JSON-RPC result for id %d: %s", id, body)
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("reply has trailing data: %q", body)
 	}
-	for _, c := range reply.Result.Content {
-		text += c.Text
+	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id || len(reply.Result) == 0 || string(reply.Result) == "null" {
+		return nil, fmt.Errorf("reply is not a JSON-RPC result for id %d: %q", id, body)
 	}
-	return reply.Result.IsError, text
+	return reply.Result, nil
 }
 
-var toolNameRe = regexp.MustCompile(`"name":"(mctl_[a-z_]+)"`)
+// dialogsReply is parseDialogsReply that fails the test on an error.
+func dialogsReply(t *testing.T, contentType, body string, id int) json.RawMessage {
+	t.Helper()
+	result, err := parseDialogsReply(contentType, body, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+// dialogsToolResult decodes a complete tools/call reply for id.
+func dialogsToolResult(t *testing.T, contentType, body string, id int) (isError bool, text string) {
+	t.Helper()
+	var result struct {
+		IsError *bool `json:"isError"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(dialogsReply(t, contentType, body, id), &result); err != nil || len(result.Content) == 0 {
+		t.Fatalf("tools/call result without content (%v): %q", err, body)
+	}
+	for _, c := range result.Content {
+		text += c.Text
+	}
+	return result.IsError != nil && *result.IsError, text
+}
 
 // The voice integration's whole path: initialize, tools/list, and
 // mctl_get_service_status for its own tenant, through the real auth
@@ -154,10 +194,18 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		t.Fatalf("notifications/initialized: %d %s", status, body)
 	}
 
-	_, body = dialogsMCP(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	_, contentType, body := dialogsMCPFull(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	var list struct {
+		Tools []struct {
+			Name string `json:"name"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(dialogsReply(t, contentType, body, 2), &list); err != nil {
+		t.Fatalf("tools/list result: %v: %q", err, body)
+	}
 	var names []string
-	for _, m := range toolNameRe.FindAllStringSubmatch(body, -1) {
-		names = append(names, m[1])
+	for _, tool := range list.Tools {
+		names = append(names, tool.Name)
 	}
 	if len(names) != 1 || names[0] != auth.DialogsStatusTool {
 		t.Fatalf("tools/list = %v, want only %s", names, auth.DialogsStatusTool)
@@ -176,10 +224,16 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		}
 	})
 	t.Run("refused: another tenant through a qualified service name", func(t *testing.T) {
-		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
+		status, contentType, body := dialogsMCPFull(t, backend.URL, map[string]any{
+			"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+			"params": map[string]any{"name": auth.DialogsStatusTool, "arguments": map[string]any{"team": "labs", "service": "../../status/other/web"}},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("tools/call: HTTP %d %s", status, body)
+		}
 		// A complete tool error, not merely a body without other-rev: an
 		// empty or cut-off answer must not pass.
-		isError, text := dialogsToolResult(t, body, 3)
+		isError, text := dialogsToolResult(t, contentType, body, 3)
 		if !isError || text == "" || strings.Contains(body, "other-rev") {
 			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}
@@ -268,5 +322,43 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 	}
 	if denied != len(refused) {
 		t.Errorf("denied audit rows = %d, want %d", denied, len(refused))
+	}
+}
+
+// The reply parser refuses every incomplete or malformed reply, so a test
+// built on it cannot pass on a partial answer.
+func TestParseDialogsReply(t *testing.T) {
+	const sse = "text/event-stream"
+	const ok = `{"jsonrpc":"2.0","id":3,"result":{"isError":true,"content":[{"type":"text","text":"x"}]}}`
+	good := []struct{ ct, body string }{
+		{"application/json", ok},
+		{sse, "event: message\ndata: " + ok + "\n\n"},
+		{sse, "data:" + ok + "\r\n\r\n"},
+		{sse, ": comment\nid: 1\ndata: " + ok + "\n\n"},
+	}
+	for _, c := range good {
+		if _, err := parseDialogsReply(c.ct, c.body, 3); err != nil {
+			t.Errorf("parse(%q) = %v, want ok", c.body, err)
+		}
+	}
+	bad := map[string]struct{ ct, body string }{
+		"empty":             {"application/json", ""},
+		"cut JSON":          {"application/json", ok[:len(ok)-5]},
+		"trailing data":     {"application/json", ok + ok},
+		"wrong id":          {"application/json", strings.Replace(ok, `"id":3`, `"id":4`, 1)},
+		"no result":         {"application/json", `{"jsonrpc":"2.0","id":3}`},
+		"null result":       {"application/json", `{"jsonrpc":"2.0","id":3,"result":null}`},
+		"not 2.0":           {"application/json", strings.Replace(ok, `"2.0"`, `"1.0"`, 1)},
+		"SSE unterminated":  {sse, "data: " + ok + "\n"},
+		"SSE two events":    {sse, "data: " + ok + "\n\ndata: " + ok + "\n\n"},
+		"SSE leading space": {sse, " data: " + ok + "\n\n"},
+		"SSE no data":       {sse, "event: message\n\n"},
+		"SSE cut JSON":      {sse, "data: " + ok[:20] + "\n\n"},
+		"SSE unknown field": {sse, "data: " + ok + "\nfoo: bar\n\n"},
+	}
+	for name, c := range bad {
+		if _, err := parseDialogsReply(c.ct, c.body, 3); err == nil {
+			t.Errorf("%s: parse(%q) accepted", name, c.body)
+		}
 	}
 }
