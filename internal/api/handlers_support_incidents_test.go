@@ -295,3 +295,10 @@ func TestSupportIncidentProducer_IsNotAHumanCaller(t *testing.T) {
 		t.Fatal("the support incident producer counts as a human caller")
 	}
 }
+
+// The dialogs-status principal never counts as a person either.
+func TestDialogsStatus_IsNotAHumanCaller(t *testing.T) {
+	if isHumanCaller(auth.NewDialogsStatusUser([]string{"labs"})) {
+		t.Fatal("the dialogs-status principal counts as a human caller")
+	}
+}

@@ -2562,6 +2562,12 @@ func (c config) validate() error {
 	if err := pgshared.ValidateEnv(); err != nil {
 		return err
 	}
+	// The dialogs-status principal is tenant-bound: its token without a
+	// well-formed MCTL_DIALOGS_STATUS_TEAMS refuses boot rather than leaving
+	// an operator to find the principal silently disabled.
+	if err := auth.ValidateDialogsStatusEnv(); err != nil {
+		return err
+	}
 	// Everything that reads the keys the zitadel-iac Job writes (the
 	// mctl-api-oidc-zitadel and identity-hook Secrets). One function, shared
 	// with `mctl-api --check-config` (check_config.go), so the gitops guard

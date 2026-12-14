@@ -345,6 +345,7 @@ func BuildFederationRegistry(ctx context.Context, cfg FederationProvidersConfig,
 	evidenceWriter := evidenceWriterToken()
 	registryPublisher := registryPublisherToken()
 	supportProducer := supportIncidentProducerToken()
+	dialogsStatusToken, dialogsStatusTeams := dialogsStatusConfig()
 	securityProviders := securityProviderTokens()
 	bridgeProviders := bridgeProviderTokens()
 	glovoWorker := glovoWorkerToken()
@@ -356,6 +357,7 @@ func BuildFederationRegistry(ctx context.Context, cfg FederationProvidersConfig,
 		newEvidenceWriterProvider(func() string { return evidenceWriter }),
 		newRegistryPublisherProvider(func() string { return registryPublisher }),
 		newSupportIncidentProducerProvider(func() string { return supportProducer }),
+		newDialogsStatusProvider(func() string { return dialogsStatusToken }, func() []string { return dialogsStatusTeams }),
 		newSecurityProviderProvider(func() map[string]string { return securityProviders }),
 		newBridgeProviderProvider(func() map[string]string { return bridgeProviders }),
 		newGlovoWorkerProvider(func() string { return glovoWorker }),

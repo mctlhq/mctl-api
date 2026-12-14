@@ -164,6 +164,8 @@ func (u *User) Identity() (Identity, bool) {
 		return Identity{Provider: ProviderService, Subject: RegistryPublisherUserID, Display: RegistryPublisherUserID, Kind: KindService}, true
 	case u.supportIncidentProducer:
 		return Identity{Provider: ProviderService, Subject: SupportIncidentProducerUserID, Display: SupportIncidentProducerUserID, Kind: KindService}, true
+	case u.dialogsStatus:
+		return Identity{Provider: ProviderService, Subject: DialogsStatusUserID, Display: DialogsStatusUserID, Kind: KindService}, true
 	case u.securityProvider != "":
 		return Identity{Provider: ProviderService, Subject: u.ID, Display: u.ID, Kind: KindService}, true
 	case u.orchestratorDevLoop:

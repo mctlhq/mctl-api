@@ -104,6 +104,10 @@ type Claims struct {
 	PersonalGrant bool
 	// OAuthClientID is the verified client_id claim (provenance only).
 	OAuthClientID string
+	// DialogsStatusTeams are the tenants the dialogs-status principal is
+	// bound to, from MCTL_DIALOGS_STATUS_TEAMS. Only dialogsStatusProvider
+	// sets it, and userFromVerified reads it only for that identity.
+	DialogsStatusTeams []string
 }
 
 // tokenShape is computed once per request from the existing isJWT/jwtIssuer

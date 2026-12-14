@@ -860,6 +860,10 @@ func NewRouter(opts Options) http.Handler {
 		// The support incident producer files incidents and nothing else
 		// (mctl-api#830).
 		r.Use(supportIncidentProducerGate)
+		// The dialogs-status principal reaches /mcp and the status read of
+		// its own tenants, nothing else; the MCP server confines it to one
+		// tool.
+		r.Use(h.dialogsStatusGate)
 		// A GitHub Actions principal reaches the deploy route and nothing
 		// else (mctl-api#530).
 		r.Use(ciPrincipalGate)
