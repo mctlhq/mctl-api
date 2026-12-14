@@ -96,6 +96,12 @@ func dialogsToolResult(t *testing.T, body string, id int) (isError bool, text st
 	t.Helper()
 	payload := strings.TrimSpace(body)
 	if strings.HasPrefix(payload, "event:") || strings.HasPrefix(payload, "data:") {
+		// An SSE event is dispatched only at its terminating blank line; a
+		// stream cut before it delivered nothing. Exactly one event.
+		normalized := strings.ReplaceAll(body, "\r\n", "\n")
+		if !strings.HasSuffix(normalized, "\n\n") || strings.Count(strings.TrimRight(normalized, "\n"), "\n\n") != 0 {
+			t.Fatalf("tools/call SSE reply is not exactly one terminated event: %q", body)
+		}
 		var data []string
 		for _, line := range strings.Split(payload, "\n") {
 			if rest, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "data:"); ok {
