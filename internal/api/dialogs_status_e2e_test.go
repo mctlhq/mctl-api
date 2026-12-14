@@ -83,16 +83,40 @@ func dialogsMCPFull(t *testing.T, base string, msg map[string]any) (int, string,
 	return resp.StatusCode, resp.Header.Get("Content-Type"), string(body)
 }
 
-func dialogsCall(t *testing.T, base, tool string, args map[string]any) string {
+// dialogsCall makes a tools/call and returns its complete, decoded reply
+// (dialogsPayload, decodeDialogsRPC) with the raw body for messages.
+func dialogsCall(t *testing.T, base, tool string, args map[string]any) (dialogsRPCReply, string) {
 	t.Helper()
-	status, body := dialogsMCP(t, base, map[string]any{
+	status, contentType, body := dialogsMCPFull(t, base, map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{"name": tool, "arguments": args},
 	})
 	if status != http.StatusOK {
 		t.Fatalf("tools/call %s: HTTP %d %s", tool, status, body)
 	}
-	return body
+	payload, err := dialogsPayload(contentType, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, err := decodeDialogsRPC(payload, body, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reply, body
+}
+
+// dialogsCallResult is dialogsCall for a reply that must be a tool result.
+func dialogsCallResult(t *testing.T, base, tool string, args map[string]any) (isError bool, text, body string) {
+	t.Helper()
+	status, contentType, body := dialogsMCPFull(t, base, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+		"params": map[string]any{"name": tool, "arguments": args},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("tools/call %s: HTTP %d %s", tool, status, body)
+	}
+	isError, text = dialogsToolResult(t, contentType, body, 3)
+	return isError, text, body
 }
 
 // dialogsReply decodes a whole JSON-RPC reply and fails the test unless it
@@ -103,11 +127,28 @@ func dialogsCall(t *testing.T, base, tool string, args map[string]any) string {
 // (" data" with a leading space included) fails. The reply must be JSON-RPC
 // 2.0 for id with a result, which is returned raw.
 func parseDialogsReply(contentType, body string, id int) (json.RawMessage, error) {
+	payload, err := dialogsPayload(contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := decodeDialogsRPC(payload, body, id)
+	if err != nil {
+		return nil, err
+	}
+	if reply.Error != nil || len(reply.Result) == 0 || string(reply.Result) == "null" {
+		return nil, fmt.Errorf("reply is not a JSON-RPC result for id %d: %q", id, body)
+	}
+	return reply.Result, nil
+}
+
+// dialogsPayload returns the JSON of a complete reply: the body itself, or
+// the data of its one terminated SSE event.
+func dialogsPayload(contentType, body string) (string, error) {
 	payload := body
 	if strings.HasPrefix(contentType, "text/event-stream") {
 		normalized := strings.ReplaceAll(body, "\r\n", "\n")
 		if !strings.HasSuffix(normalized, "\n\n") || strings.Contains(strings.TrimSuffix(normalized, "\n\n"), "\n\n") {
-			return nil, fmt.Errorf("SSE reply is not exactly one terminated event: %q", body)
+			return "", fmt.Errorf("SSE reply is not exactly one terminated event: %q", body)
 		}
 		var data []string
 		for _, line := range strings.Split(strings.TrimSuffix(normalized, "\n\n"), "\n") {
@@ -121,30 +162,41 @@ func parseDialogsReply(contentType, body string, id int) (json.RawMessage, error
 				data = append(data, value)
 			case "event", "id", "retry":
 			default:
-				return nil, fmt.Errorf("SSE reply has an unexpected line %q: %q", line, body)
+				return "", fmt.Errorf("SSE reply has an unexpected line %q: %q", line, body)
 			}
 		}
 		if len(data) == 0 {
-			return nil, fmt.Errorf("SSE reply has no data: %q", body)
+			return "", fmt.Errorf("SSE reply has no data: %q", body)
 		}
 		payload = strings.Join(data, "\n")
 	}
-	var reply struct {
-		JSONRPC string          `json:"jsonrpc"`
-		ID      *int            `json:"id"`
-		Result  json.RawMessage `json:"result"`
-	}
+	return payload, nil
+}
+
+type dialogsRPCReply struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      *int            `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// decodeDialogsRPC decodes exactly one JSON-RPC 2.0 document for id.
+func decodeDialogsRPC(payload, body string, id int) (dialogsRPCReply, error) {
+	var reply dialogsRPCReply
 	dec := json.NewDecoder(strings.NewReader(payload))
 	if err := dec.Decode(&reply); err != nil {
-		return nil, fmt.Errorf("reply is not complete JSON: %v: %q", err, body)
+		return reply, fmt.Errorf("reply is not complete JSON: %v: %q", err, body)
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return nil, fmt.Errorf("reply has trailing data: %q", body)
+		return reply, fmt.Errorf("reply has trailing data: %q", body)
 	}
-	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id || len(reply.Result) == 0 || string(reply.Result) == "null" {
-		return nil, fmt.Errorf("reply is not a JSON-RPC result for id %d: %q", id, body)
+	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id {
+		return reply, fmt.Errorf("reply is not JSON-RPC 2.0 for id %d: %q", id, body)
 	}
-	return reply.Result, nil
+	return reply, nil
 }
 
 // dialogsReply is parseDialogsReply that fails the test on an error.
@@ -182,26 +234,38 @@ func dialogsToolResult(t *testing.T, contentType, body string, id int) (isError 
 func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 	backend, _ := dialogsStatusBackend(t)
 
-	status, body := dialogsMCP(t, backend.URL, map[string]any{
+	status, contentType, body := dialogsMCPFull(t, backend.URL, map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{"protocolVersion": "2025-03-26", "capabilities": map[string]any{},
 			"clientInfo": map[string]any{"name": "dialogs", "version": "0"}},
 	})
-	if status != http.StatusOK || !strings.Contains(body, `"serverInfo"`) {
+	if status != http.StatusOK {
 		t.Fatalf("initialize: %d %s", status, body)
+	}
+	var initialized struct {
+		ServerInfo *struct {
+			Name string `json:"name"`
+		} `json:"serverInfo"`
+	}
+	if err := json.Unmarshal(dialogsReply(t, contentType, body, 1), &initialized); err != nil || initialized.ServerInfo == nil {
+		t.Fatalf("initialize result without serverInfo (%v): %q", err, body)
 	}
 	if status, body := dialogsMCP(t, backend.URL, map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}); status >= 300 {
 		t.Fatalf("notifications/initialized: %d %s", status, body)
 	}
 
-	_, contentType, body := dialogsMCPFull(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	_, contentType, body = dialogsMCPFull(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
 	var list struct {
 		Tools []struct {
 			Name string `json:"name"`
 		} `json:"tools"`
+		NextCursor string `json:"nextCursor"`
 	}
 	if err := json.Unmarshal(dialogsReply(t, contentType, body, 2), &list); err != nil {
 		t.Fatalf("tools/list result: %v: %q", err, body)
+	}
+	if list.NextCursor != "" {
+		t.Fatalf("tools/list is paged; the first page alone proves nothing: %q", body)
 	}
 	var names []string
 	for _, tool := range list.Tools {
@@ -212,28 +276,21 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 	}
 
 	t.Run("allowed: own tenant", func(t *testing.T) {
-		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "web"})
-		if strings.Contains(body, `"isError":true`) || !strings.Contains(body, "labs-rev") || !strings.Contains(body, "Healthy") {
+		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "web"})
+		if isError || !strings.Contains(text, "labs-rev") || !strings.Contains(text, "Healthy") {
 			t.Fatalf("allowed call: %s", body)
 		}
 	})
 	t.Run("refused: another tenant", func(t *testing.T) {
-		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "other", "service": "web"})
-		if !strings.Contains(body, `"isError":true`) || !strings.Contains(body, mctlmcp.DialogsStatusCodeDenied) || strings.Contains(body, "other-rev") {
+		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "other", "service": "web"})
+		if !isError || !strings.Contains(text, mctlmcp.DialogsStatusCodeDenied) || strings.Contains(body, "other-rev") {
 			t.Fatalf("other tenant: %s", body)
 		}
 	})
 	t.Run("refused: another tenant through a qualified service name", func(t *testing.T) {
-		status, contentType, body := dialogsMCPFull(t, backend.URL, map[string]any{
-			"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-			"params": map[string]any{"name": auth.DialogsStatusTool, "arguments": map[string]any{"team": "labs", "service": "../../status/other/web"}},
-		})
-		if status != http.StatusOK {
-			t.Fatalf("tools/call: HTTP %d %s", status, body)
-		}
 		// A complete tool error, not merely a body without other-rev: an
 		// empty or cut-off answer must not pass.
-		isError, text := dialogsToolResult(t, contentType, body, 3)
+		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
 		if !isError || text == "" || strings.Contains(body, "other-rev") {
 			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}
@@ -249,10 +306,10 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		{"mctl_scale_service", map[string]any{"team": "labs", "service": "web", "replicas": 0}},
 	} {
 		t.Run("refused: "+c.tool, func(t *testing.T) {
-			body := dialogsCall(t, backend.URL, c.tool, c.args)
+			reply, body := dialogsCall(t, backend.URL, c.tool, c.args)
 			// Hidden by the filter, so mcp-go answers "not found" as a
 			// JSON-RPC error: the handler never runs.
-			if !strings.Contains(body, `"error"`) || !strings.Contains(body, "not found") {
+			if reply.Error == nil || len(reply.Result) != 0 || !strings.Contains(reply.Error.Message, "not found") {
 				t.Fatalf("%s was not refused: %s", c.tool, body)
 			}
 		})
@@ -278,8 +335,8 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 		}
 		return resp.StatusCode, string(b)
 	}
-	if code, body := do(http.MethodGet, "/api/v1/status/labs/web"); code != http.StatusOK || !strings.Contains(body, "labs-rev") {
-		t.Fatalf("own tenant status: %d %s", code, body)
+	if code, body := do(http.MethodGet, "/api/v1/status/labs/web"); code != http.StatusOK || !json.Valid([]byte(body)) || !strings.Contains(body, "labs-rev") {
+		t.Fatalf("own tenant status: want complete JSON with the labs revision, got %d %s", code, body)
 	}
 	refused := []struct{ method, path string }{
 		{http.MethodGet, "/api/v1/status/other/web"},
