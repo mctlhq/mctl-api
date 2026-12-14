@@ -207,6 +207,21 @@ func decodeDialogsRPC(payload, body string, id int) (dialogsRPCReply, error) {
 	if reply.JSONRPC != "2.0" || reply.ID == nil || *reply.ID != id {
 		return reply, fmt.Errorf("reply is not JSON-RPC 2.0 for id %d: %q", id, body)
 	}
+	// Exactly jsonrpc, id and one of result or error, none of them null.
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(payload), &members); err != nil {
+		return reply, fmt.Errorf("reply is not a JSON object: %q", body)
+	}
+	_, hasResult := members["result"]
+	_, hasError := members["error"]
+	if len(members) != 3 || hasResult == hasError {
+		return reply, fmt.Errorf("reply must hold jsonrpc, id and exactly one of result or error: %q", body)
+	}
+	for k, v := range members {
+		if string(v) == "null" {
+			return reply, fmt.Errorf("reply member %q is null: %q", k, body)
+		}
+	}
 	return reply, nil
 }
 
@@ -297,7 +312,8 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 	})
 	t.Run("refused: another tenant", func(t *testing.T) {
 		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "other", "service": "web"})
-		if !isError || !strings.Contains(text, mctlmcp.DialogsStatusCodeDenied) || strings.Contains(body, "other-rev") {
+		// Exactly the middleware's refusal text, nothing else.
+		if !isError || text != mctlmcp.DialogsStatusCodeDenied+": the team is not one the dialogs-status principal may read" {
 			t.Fatalf("other tenant: %s", body)
 		}
 	})
@@ -305,7 +321,9 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		// A complete tool error, not merely a body without other-rev: an
 		// empty or cut-off answer must not pass.
 		isError, text, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
-		if !isError || text == "" || strings.Contains(body, "other-rev") {
+		// The gate refused the escaped REST read; the tool reports exactly that.
+		want := "Failed to get status for labs/../../status/other/web: the dialogs-status principal may only call the MCP endpoint and read the status of its own tenants' services"
+		if !isError || text != want {
 			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}
 	})
