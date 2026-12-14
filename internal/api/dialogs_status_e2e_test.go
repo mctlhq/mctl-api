@@ -323,7 +323,9 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 			reply, body := dialogsCall(t, backend.URL, c.tool, c.args)
 			// Hidden by the filter, so mcp-go answers "not found" as a
 			// JSON-RPC error: the handler never runs.
-			if reply.Error == nil || len(reply.Result) != 0 || !strings.Contains(reply.Error.Message, "not found") || reply.Error.Data != nil ||
+			// Exactly mcp-go's "not found" error, nothing else in it.
+			want := "tool '" + c.tool + "' not found: tool not found"
+			if reply.Error == nil || len(reply.Result) != 0 || reply.Error.Code != -32602 || reply.Error.Message != want || reply.Error.Data != nil ||
 				strings.Contains(body, "labs-rev") || strings.Contains(body, "other-rev") {
 				t.Fatalf("%s was not refused: %s", c.tool, body)
 			}

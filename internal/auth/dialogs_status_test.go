@@ -198,13 +198,15 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 	})
 	t.Run("glovo worker file empty", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "worker")
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", path)
-		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
-		if err := ValidateDialogsStatusEnv(); err == nil {
-			t.Fatal("boot accepted an empty Glovo worker token file without a comparison")
+		for _, content := range []string{"", "\n", " \t\r\n"} {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", path)
+			t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+			if err := ValidateDialogsStatusEnv(); err == nil {
+				t.Fatalf("boot accepted a blank Glovo worker token file %q without a comparison", content)
+			}
 		}
 	})
 	t.Run("glovo worker path is not quoted", func(t *testing.T) {
