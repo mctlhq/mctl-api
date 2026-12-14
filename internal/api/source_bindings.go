@@ -33,9 +33,10 @@ type SourcePolicy struct {
 	Entries  []SourceEntry `yaml:"entries"`
 }
 type SourceEntry struct {
-	Spec workitems.SourceSpec  `yaml:"source"`
-	Runs []string              `yaml:"run_ids"`
-	Jobs []workitems.SourceJob `yaml:"jobs,omitempty"`
+	Permit *SourceLaunchPermit   `yaml:"launch,omitempty"`
+	Spec   workitems.SourceSpec  `yaml:"source"`
+	Runs   []string              `yaml:"run_ids"`
+	Jobs   []workitems.SourceJob `yaml:"jobs,omitempty"`
 }
 
 func loadSourcePolicy(file string) (SourcePolicy, error) {

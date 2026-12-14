@@ -18,14 +18,15 @@ import (
 	"github.com/mctlhq/mctl-api/internal/workitems"
 )
 
-func TestSourcePrivateExchange(t *testing.T) {
+func privateSourceFixture(t *testing.T, suffix string) (*workItemsEnv, *pgxpool.Pool, workitems.SourceSpec, string, string) {
+	t.Helper()
 	e := newWorkItemsEnv(t)
 	ctx := t.Context()
 	pool, err := pgxpool.New(ctx, e.connStr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer pool.Close()
+	t.Cleanup(pool.Close)
 	ddl, err := os.ReadFile("../workitems/source_bindings.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -39,11 +40,17 @@ func TestSourcePrivateExchange(t *testing.T) {
 	spec.Tenant = e.tenant
 	n := time.Now().UnixNano()
 	spec.IssueURL = fmt.Sprintf("https://github.com/mctlhq/example/issues/%d", n)
-	execution := e.attachExecution(svc, spec.Item, fmt.Sprintf("dev-loop-mctlhq-example-%d", n), "Running")
+	execution := e.attachExecution(svc, spec.Item, fmt.Sprintf("dev-loop-mctlhq-example-%d", n)+suffix, "Running")
 	id, err := e.h.opts.WorkItems.BindSource(ctx, spec, "operator", strings.Repeat("a", 40), 1, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return e, pool, spec, id, execution
+}
+
+func TestSourcePrivateExchange(t *testing.T) {
+	e, pool, spec, id, execution := privateSourceFixture(t, "")
+	ctx := t.Context()
 	workflow := reservePrivateWorkflow(t, e.h.opts.WorkItems, spec, id, execution)
 	b := &k8s.AgentRunBinding{Workflow: workflow, Agent: "issue-investigator", Scope: "investigate", ExecutionID: execution, ServiceAccount: PrivateRunAccount, Namespace: "argo-workflows", Template: PrivateInvestigateTemplate, PodUID: uuid.NewString(), WorkflowUID: uuid.NewString()}
 	e.h.opts.AgentRunBinder = &fakeBinder{binding: b}
@@ -106,7 +113,7 @@ func TestSourcePrivateExchange(t *testing.T) {
 		t.Fatal("rotation reused row")
 	}
 	var run string
-	if err = pool.QueryRow(ctx, "SELECT first_run::text FROM source_submissions WHERE execution_id=$1 AND scope='investigate'", execution).Scan(&run); err != nil {
+	if err := pool.QueryRow(ctx, "SELECT first_run::text FROM source_submissions WHERE execution_id=$1 AND scope='investigate'", execution).Scan(&run); err != nil {
 		t.Fatal(err)
 	}
 	job, ok := privateExchangeJob(b)

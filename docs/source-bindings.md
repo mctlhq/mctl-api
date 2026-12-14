@@ -21,22 +21,50 @@ service account, policy or cluster role is deployed by this change.
 
 ### Claim the submission before creating a Workflow
 
-The unregistered DispatchSourceSubmission helper is for a trusted launcher.
-Supply the reviewed spec, binding ID, execution ID, role, Temporal namespace
-and pinned first run UUID, current run UUID, workflow type and task queue.
-WithSourceRecheck must reauthorize this exact
-launch against current independent policy, including the Temporal grant.
-Never source these fields from an issue or an agent request. The helper
-checks the live execution and sealed source and commits a claim for this
-execution and role before calling create. Implementation requires an accepted
-head and the same namespace and first run as investigation.
+Use LaunchSource only from a trusted controller. This draft registers no
+caller, public route, credentials or cluster client. The optional `launch`
+field on a mounted source entry grants a single operation on its sealed
+binding. Keep the policy out of request bodies and workflow inputs. Leave
+the field absent to deny new launches and transitions. Existing job and
+token access is controlled separately. Revoke the chain to stop access.
 
-The create callback must perform one create with the exact reserved name,
-with transport retries disabled. Use the existing operation naming convention
-and pass the reserved eight-hex suffix as the workflow request ID. Verify
-the resulting name before sending. Do not use the generic operations route
-for private work. No private operation, network callback or endpoint is
-registered by this draft.
+For dispatch, pin `action` to `dispatch`, the binding and execution IDs,
+the role, the namespace and both run IDs. The type and queue must be the
+ones authorized for this private workflow. A synthetic policy fragment
+inside one source entry follows.
+
+```yaml
+launch:
+  action: dispatch
+  binding_id: sb_0123456789abcdef
+  execution_id: we_fixture_shared
+  scope: investigate
+  namespace: fixture
+  first_run: 11111111-1111-4111-8111-111111111111
+  current_run: 11111111-1111-4111-8111-111111111111
+  workflow_type: PrivateFixture
+  task_queue: fixture-private
+```
+
+The caller supplies the expected permit and item. The launcher compares
+the complete permit and derives the source and workflow from the mounted
+entry. Require a canonical execution with engine reference
+`<workflow>#run_<first_run>`. Bare workflow and dispatch-request references
+cannot identify a run. The Temporal client checks its own namespace and
+describes the latest execution with an empty run selector. It must be
+running and match the pinned workflow, first and current run, type and
+queue. Use an independently secured Temporal connection. The local probe
+uses a disposable server on loopback and does not establish production
+transport security.
+
+DispatchSourceSubmission commits the reservation before any create. The
+launcher rechecks the running execution and the operator policy before
+calling the adapter. A failed second check leaves the reservation consumed.
+Implementation additionally requires the accepted head for that execution.
+The generated Argo Workflow uses the fixed private cluster template for its
+scope, the original reserved name and only the execution ID parameter in
+the argo-workflows namespace. The create adapter must send this object once
+with retries disabled. Never use the generic operations submission route.
 
 A lost response, empty result, cancellation, failed create or process death
 does not free the claim. On replay ErrSourceExists and the name permit a
@@ -56,12 +84,20 @@ A token for an earlier run cannot read or publish private content after the
 transition. Rotation must use the original Pod, the current policy and a
 newly authorized token row.
 
-Only a trusted launcher may call AdvanceSourceRun. Independently verify the
-exact transition against Temporal and policy before calling it. Pin the
-expected active run in the investigation launch and supply the approved
-successor UUID. A competing writer must reload state and verify the chain
-again. A stale writer cannot overwrite the winner. The chain admits at most
-16 transitions. No transition RPC or operator CLI is registered here.
+For each transition, use `action: advance` on the investigation permit,
+pin `current_run` to the existing grant and `next_run` to the exact approved
+successor. Invoke LaunchSource without a create adapter. It reads only the
+predecessor close event and checks the command, successor UUID, queue and
+type before describing the latest run. Reject retries, cron, failures,
+missing task references, partial history and skipped links. Each direct
+edge is checked against the persisted head by AdvanceSourceRun. The job
+authority independently walks the complete history on each access.
+
+Policy is checked again at commit. Temporal calls run outside database
+locks. A close or revocation can race a previous check. Keep per-command
+authorization and token checks enabled. A stale writer must reload and
+verify the chain again. At most 16 transitions are admitted. No transition
+RPC or operator CLI is registered here.
 
 SourceRunForJob returns the metadata expected by the investigation authority
 in mctlhq/mctl-agents#1217. The route uses the Temporal namespace, workflow
