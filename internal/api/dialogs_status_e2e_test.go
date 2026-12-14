@@ -375,7 +375,8 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 		code, body := do(c.method, c.path)
 		var refusal map[string]any
 		if code != http.StatusForbidden || json.Unmarshal([]byte(body), &refusal) != nil || len(refusal) != 2 ||
-			refusal["code"] != "dialogs_status_route_not_allowed" || refusal["error"] == nil {
+			refusal["code"] != "dialogs_status_route_not_allowed" ||
+			refusal["error"] != "the dialogs-status principal may only call the MCP endpoint and read the status of its own tenants' services" {
 			t.Errorf("%s %s: %d %s, want 403 dialogs_status_route_not_allowed", c.method, c.path, code, body)
 		}
 	}

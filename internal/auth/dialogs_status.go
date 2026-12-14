@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // Dialogs-status principal: the voice-assistant integration (a Yandex
@@ -201,23 +202,24 @@ func dialogsStatusCollision(token string) (string, error) {
 // dialogsStatusTokenFileMax bounds the token file read at boot.
 const dialogsStatusTokenFileMax = 4096
 
-// readDialogsStatusTokenFile reads a token file for the comparison. Only a
-// regular file of at most dialogsStatusTokenFileMax bytes is read: it is
-// checked before opening, because opening a FIFO without a writer would
-// block startup, and the read is bounded.
+// readDialogsStatusTokenFile reads a token file for the comparison. It opens
+// without blocking (O_NONBLOCK: a FIFO without a writer would otherwise hang
+// startup), then checks the opened file itself, so nothing can be swapped in
+// between: only a regular file of at most dialogsStatusTokenFileMax bytes is
+// read, through a limit.
 func readDialogsStatusTokenFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // operator-configured path
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > dialogsStatusTokenFileMax {
 		return nil, errors.New("not a regular file of a token's size")
 	}
-	f, err := os.Open(path) //nolint:gosec // operator-configured path
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = f.Close() }()
 	raw, err := io.ReadAll(io.LimitReader(f, dialogsStatusTokenFileMax+1))
 	if err != nil {
 		return nil, err
