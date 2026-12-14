@@ -147,3 +147,26 @@ func TestConfigValidate_ApprovalBinding(t *testing.T) {
 		}
 	}
 }
+
+// MCTL_DIALOGS_STATUS_TOKEN without a well-formed MCTL_DIALOGS_STATUS_TEAMS
+// refuses the boot: the principal is tenant-bound, so a token alone would
+// only ever be silently disabled.
+func TestConfigValidate_DialogsStatusTeams(t *testing.T) {
+	t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", "dialogs-status-token-0123456789abcdef")
+	for _, raw := range []string{"", "labs,", "Labs", "admins"} {
+		t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", raw)
+		cfg := config{CommerceDisabled: true}
+		if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "MCTL_DIALOGS_STATUS_TEAMS") {
+			t.Errorf("MCTL_DIALOGS_STATUS_TEAMS=%q: validate() = %v, want a refusal naming it", raw, err)
+		}
+	}
+	t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", "labs")
+	if err := (config{CommerceDisabled: true}).validate(); err != nil {
+		t.Fatalf("valid teams: validate() = %v", err)
+	}
+	t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", "")
+	t.Setenv("MCTL_DIALOGS_STATUS_TEAMS", "")
+	if err := (config{CommerceDisabled: true}).validate(); err != nil {
+		t.Fatalf("unset token: validate() = %v", err)
+	}
+}

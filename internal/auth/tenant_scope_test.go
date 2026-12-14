@@ -34,6 +34,7 @@ func TestTenantScopeMatchesHasTenantAccess(t *testing.T) {
 		"agent read all":       NewAgentUser("investigate", AgentRun{Scope: AgentScopeInvestigate}),
 		"agent review":         NewAgentUser("review", AgentRun{Scope: AgentScopeReview, Tenant: "team-a"}),
 		"agent unscoped":       NewAgentUser("legacy", AgentRun{}),
+		"dialogs status":       NewDialogsStatusUser([]string{"team-a", "team-b"}),
 	}
 	candidates := []string{"", "team-a", "team-b", "team-c", "admins"}
 

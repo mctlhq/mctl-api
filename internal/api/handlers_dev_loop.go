@@ -649,7 +649,13 @@ func (h *Handlers) ApproveDevLoopWorkflow(w http.ResponseWriter, r *http.Request
 	// The decision is already durable: a cancelled request must not drop the
 	// signal, so it runs detached from the request with its own deadline.
 	sigCtx, sigCancel := devLoopSignalContext(r.Context())
-	err := h.opts.TemporalClient.SignalApprove(sigCtx, workflowID, payload)
+	signal := func() error { return h.opts.TemporalClient.SignalApprove(sigCtx, workflowID, payload) }
+	var err error
+	if h.opts.WorkItems != nil {
+		err = h.opts.WorkItems.DispatchPublicApproval(sigCtx, workflowID, h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile != "", signal)
+	} else {
+		err = signal()
+	}
 	sigCancel()
 	if err != nil {
 		if temporalclient.IsNotFound(err) {
@@ -854,7 +860,7 @@ func (h *Handlers) pendingDevLoopDecideURL(ctx context.Context, user *auth.User,
 		return "", ""
 	}
 	dc := h.decisionContext(newest)
-	u, _ := h.decideURL(workflowID, decisionBinding{
+	u, _ := h.targetDecideURL(workflowID, newest.Target, decisionBinding{
 		ApprovalRef: newest.ID, ContextDigest: dc.ContextDigest, ContentDigest: dc.ArtifactHash,
 	})
 	return newest.ID, u
@@ -933,7 +939,7 @@ func (h *Handlers) GetDevLoopApproval(w http.ResponseWriter, r *http.Request) {
 	// a person to open and sign in on with a second factor; an AI client
 	// hands it over and does not decide in its place (mctl-api#964).
 	if newest.State == workitems.ApprovalPending {
-		if u, ok := h.decideURL(workflowID, decisionBinding{
+		if u, ok := h.targetDecideURL(workflowID, newest.Target, decisionBinding{
 			ApprovalRef: newest.ID, ContextDigest: dc.ContextDigest, ContentDigest: dc.ArtifactHash,
 		}); ok {
 			out["decide_url"] = u
@@ -1000,7 +1006,7 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 		return refuse(http.StatusServiceUnavailable, wiCodeUnavailable, "could not read the DevLoop's approval grant")
 	}
 	if h.opts.WorkItems == nil {
-		if h.opts.LegacyApproverDisabled || bind != nil {
+		if h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile != "" || h.opts.LegacyApproverDisabled || bind != nil {
 			return refuse(http.StatusServiceUnavailable, wiCodeUnavailable,
 				"the work-item store is not configured, so the DevLoop's approval grant cannot be read")
 		}
@@ -1012,6 +1018,18 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 	}
 	ctx := r.Context()
 	execs, err := h.opts.WorkItems.OpenExecutionsOfEngineRun(ctx, workitems.EngineTemporal, workflowID)
+	if err == nil && len(execs) <= 1 {
+		var item, execution string
+		if len(execs) == 1 {
+			item, execution = execs[0].WorkItemID, execs[0].ID
+		}
+		if guardErr := h.opts.WorkItems.CheckPublicApproval(ctx, item, execution, workflowID, h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile != ""); guardErr != nil {
+			if errors.Is(guardErr, workitems.ErrSourceForbidden) {
+				return refuse(http.StatusForbidden, "private_decision_required", "private approval requires the decide page")
+			}
+			return unavailable(guardErr)
+		}
+	}
 	switch {
 	case err != nil:
 		return unavailable(err)
@@ -1044,6 +1062,9 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 			map[string]interface{}{"current_approval_ref": newest.ID, "reapproval_required": true})
 		return "", false
 	}
+	if workitems.IsSourceTarget(newest.Target) {
+		return refuse(http.StatusForbidden, "private_decision_required", "private approval requires the decide page")
+	}
 	switch newest.State {
 	case workitems.ApprovalApproved:
 		if bind != nil && !bindingMatches(bind, &newest, newest.DecidedContextDigest) {
@@ -1056,7 +1077,7 @@ func (h *Handlers) decideDevLoopApproval(w http.ResponseWriter, r *http.Request,
 		// Deciding the grant is the human act; see mayDecideDevLoop.
 		if !h.mayDecideDevLoop(r) {
 			dc := h.decisionContext(&newest)
-			u, _ := h.decideURL(workflowID, decisionBinding{
+			u, _ := h.targetDecideURL(workflowID, newest.Target, decisionBinding{
 				ApprovalRef: newest.ID, ContextDigest: dc.ContextDigest, ContentDigest: dc.ArtifactHash,
 			})
 			h.refuseDevLoopBearerDecision(w, r, user, workflowID, newest.ID, auditParams, u)

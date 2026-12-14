@@ -224,7 +224,7 @@ func bridgeProviderTokens() map[string]string {
 		return nil
 	}
 	configured := LoadBridgeProviders()
-	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv, supportIncidentProducerTokenEnv, securityProviderTokensEnv}
+	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv, supportIncidentProducerTokenEnv, securityProviderTokensEnv, dialogsStatusTokenEnv}
 	for _, env := range surfaceTokenEnv {
 		others = append(others, env)
 	}

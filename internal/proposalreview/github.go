@@ -21,6 +21,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mctlhq/mctl-api/internal/ghtoken"
+	"github.com/mctlhq/mctl-api/internal/proposalcontent"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -36,7 +37,7 @@ const (
 var (
 	fullSHA             = regexp.MustCompile(`^[a-f0-9]{40}$`)
 	pathName            = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
-	digestFiles         = [...]string{"requirements.md", "design.md", "tasks.md", "proposed-content.md"}
+	digestFiles         = proposalcontent.Names()
 	errAnonymousBudget  = errors.New("proposal review anonymous GitHub budget exhausted")
 	errEvidenceTooLarge = errors.New("review evidence exceeds 256 KiB")
 	githubHTTP          = &http.Client{
@@ -200,18 +201,7 @@ func (g GitHub) blob(ctx context.Context, entry directoryEntry) ([]byte, error) 
 	return data, nil
 }
 
-func contentDigest(files map[string][]byte) string {
-	hash := sha256.New()
-	for _, name := range digestFiles {
-		if data, present := files[name]; present {
-			_, _ = fmt.Fprintf(hash, "%s\n%d\n", name, len(data))
-			hash.Write(data)
-		} else {
-			_, _ = fmt.Fprintf(hash, "%s\n-\n", name)
-		}
-	}
-	return fmt.Sprintf("sha256:%x", hash.Sum(nil))
-}
+func contentDigest(files map[string][]byte) string { return proposalcontent.Digest(files) }
 
 func sourceIssue(status []byte) (string, error) {
 	var meta struct {

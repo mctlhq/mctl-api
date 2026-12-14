@@ -695,12 +695,12 @@ func (s *Store) FulfilExecutionRequest(ctx context.Context, in FulfilInput) (*Ex
 		case ExecutionRequestStart:
 			item = cur
 			if err = checkStart(ctx, tx, cur, x, in); err == nil {
-				exec, err = attachNewTx(ctx, tx, cur, ExecutionInput{
+				exec, err = s.attachNewTx(ctx, tx, cur, ExecutionInput{
 					Mutation: in.Mutation, WorkItemID: cur.ID, Engine: in.Engine, EngineRef: in.EngineRef, Phase: PhaseRunning,
 				}, AttachPathFulfilStart, now)
 			}
 		case ExecutionRequestResume:
-			item, exec, err = resumeTx(ctx, tx, cur, ResumeInput{
+			item, exec, err = s.resumeTx(ctx, tx, cur, ResumeInput{
 				Mutation: in.Mutation, WorkItemID: cur.ID, ExpectedStateVersion: x.ExpectedStateVersion,
 				ResumedFromExecutionID: x.ResumedFromExecutionID, Engine: in.Engine, EngineRef: in.EngineRef,
 			}, AttachPathFulfilResume, now)

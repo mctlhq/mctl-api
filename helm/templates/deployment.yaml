@@ -131,6 +131,22 @@ spec:
                   key: MCTL_SUPPORT_INCIDENT_PRODUCER_TOKEN
                   optional: true
             {{- end }}
+            {{- if .Values.dialogsStatusTokenSecret }}
+            {{- if not .Values.dialogsStatusTeams }}
+            {{- fail "dialogsStatusTokenSecret needs dialogsStatusTeams: the dialogs-status principal is bound to tenants" }}
+            {{- end }}
+            # Optional on purpose: a missing Secret leaves the dialogs-status
+            # principal disabled, it does not keep the pod from starting. Its
+            # tenants are required whenever the token is set.
+            - name: MCTL_DIALOGS_STATUS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.dialogsStatusTokenSecret }}
+                  key: MCTL_DIALOGS_STATUS_TOKEN
+                  optional: true
+            - name: MCTL_DIALOGS_STATUS_TEAMS
+              value: {{ .Values.dialogsStatusTeams | quote }}
+            {{- end }}
             {{- if .Values.evidenceWriterTokenSecret }}
             # Optional on purpose: a missing Secret leaves the
             # evidence-writer principal disabled (only admins can write

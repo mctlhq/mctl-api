@@ -298,6 +298,10 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 		// mcp-go applies the filter to tools/list and again to tools/call, so
 		// a hidden tool is also not callable (it answers "not found").
 		server.WithToolFilter(s.ownerOnlyToolFilter),
+		// After the owner-only filter, so that one still sees the whole list
+		// it bases its call/list heuristic on. The dialogs-status principal
+		// sees, and can call, mctl_get_service_status alone.
+		server.WithToolFilter(s.dialogsStatusToolFilter),
 		// Outermost of the middlewares: a call one of the others refuses is
 		// recorded. A tool the filter above hides never gets this far.
 		server.WithToolHandlerMiddleware(accesslog.ToolMiddleware("mctl")),
@@ -315,6 +319,9 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 		// A scoped agent run reaches only the tools its scope names
 		// (mctlhq/mctl-agents#737); a refused call is still traced.
 		server.WithToolHandlerMiddleware(s.agentScopeMiddleware),
+		// The dialogs-status principal calls one tool for its own tenants;
+		// checked here as well as by the filter, never by the filter alone.
+		server.WithToolHandlerMiddleware(s.dialogsStatusMiddleware),
 		// Innermost, so a recovered panic flows back out through the tracing
 		// middleware as an error and the span is marked failed.
 		server.WithToolHandlerMiddleware(recoverToolPanic),

@@ -284,6 +284,7 @@ var agentScopes = map[string]*AgentScope{
 				Method: http.MethodGet, BindWorkItem: true,
 				Pattern: regexp.MustCompile(`^/api/v1/work-items/([^/]+)(/.*)?$`),
 			},
+			AgentScopeRoute{Method: http.MethodPost, BindWorkItem: true, BindExecution: true, Pattern: regexp.MustCompile(`^/api/v1/work-items/([^/]+)/executions/([^/]+)/proposals/sb_[0-9a-f]{16}$`)},
 			// Sealing what its own execution saw, so the run needs no
 			// static service token for it (mctlhq/mctl-agents#717).
 			AgentScopeRoute{

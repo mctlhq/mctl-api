@@ -2,11 +2,22 @@ package telemetry
 
 import (
 	"context"
+	"reflect"
 	"sort"
 	"testing"
 )
 
-func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+// Setup must have one source for OTEL_* settings. An injectable lookup in
+// Config would be invisible to the SDK and the exporter, which read the process
+// environment on their own.
+func TestConfigHasNoEnvironmentOverride(t *testing.T) {
+	typ := reflect.TypeOf(Config{})
+	for i := range typ.NumField() {
+		if f := typ.Field(i); f.Type.Kind() != reflect.String {
+			t.Errorf("Config.%s (%s) can diverge from the process environment", f.Name, f.Type)
+		}
+	}
+}
 
 func TestSetupModes(t *testing.T) {
 	cases := []struct {
@@ -21,7 +32,11 @@ func TestSetupModes(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			res, err := Setup(context.Background(), Config{Getenv: env(c.env)})
+			for _, k := range []string{"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+				"OTEL_SDK_DISABLED", "OTEL_TRACES_SAMPLER"} {
+				t.Setenv(k, c.env[k])
+			}
+			res, err := Setup(context.Background(), Config{})
 			if err != nil {
 				t.Fatal(err)
 			}

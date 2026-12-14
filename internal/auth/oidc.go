@@ -98,6 +98,13 @@ type User struct {
 	// (mctl-api#830). Unexported for the same reason as service.
 	supportIncidentProducer bool
 
+	// dialogsStatus is set only on the dialogs-status principal,
+	// authenticated by MCTL_DIALOGS_STATUS_TOKEN; dialogsStatusTeams are the
+	// tenants it is bound to (MCTL_DIALOGS_STATUS_TEAMS). Unexported for the
+	// same reason as service.
+	dialogsStatus      bool
+	dialogsStatusTeams []string
+
 	// orchestratorDevLoop is set only on the orchestrator DevLoop principal,
 	// a configured federated machine identity (mctl-api#963). Unexported for
 	// the same reason as service.
@@ -280,6 +287,11 @@ func (u *User) IsAdmin() bool {
 	if u == nil {
 		return false
 	}
+	// The dialogs-status principal is never an admin, whatever a principal
+	// record or a group says: it is confined to its tenants' status reads.
+	if u.dialogsStatus {
+		return false
+	}
 	if u.platformAdmin {
 		return true
 	}
@@ -298,6 +310,12 @@ func (u *User) IsAdmin() bool {
 func (u *User) HasTenantAccess(tenant string) bool {
 	if u.IsAdmin() {
 		return true
+	}
+	if u.IsDialogsStatus() {
+		// Its configured tenants and nothing else; groups are never
+		// consulted. The API's dialogs-status gate is what confines it to
+		// the one status read, this only answers the tenant question.
+		return u.DialogsStatusAllowsTeam(tenant)
 	}
 	if s, ok := u.AgentScope(); ok {
 		// A tenant-bound run admits its own tenant and nothing else; an
@@ -330,6 +348,9 @@ func (u *User) TenantScope() (tenants []string, all bool) {
 	}
 	if u.IsAdmin() {
 		return nil, true
+	}
+	if u.IsDialogsStatus() {
+		return append([]string{}, u.dialogsStatusTeams...), false
 	}
 	if s, ok := u.AgentScope(); ok {
 		if s.BoundTenant {
@@ -738,6 +759,9 @@ func usageWriterToken() string {
 	case token == strings.TrimSpace(os.Getenv(supportIncidentProducerTokenEnv)):
 		slog.Error("usage-writer token equals MCTL_SUPPORT_INCIDENT_PRODUCER_TOKEN; usage-writer principal disabled", "env", usageWriterTokenEnv)
 		return ""
+	case token == strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv)):
+		slog.Error("usage-writer token equals MCTL_DIALOGS_STATUS_TOKEN; usage-writer principal disabled", "env", usageWriterTokenEnv)
+		return ""
 	}
 	for _, env := range surfaceTokenEnv {
 		if strings.TrimSpace(os.Getenv(env)) == token {
@@ -803,6 +827,9 @@ func evidenceWriterToken() string {
 		return ""
 	case token == strings.TrimSpace(os.Getenv(supportIncidentProducerTokenEnv)):
 		slog.Error("evidence-writer token equals MCTL_SUPPORT_INCIDENT_PRODUCER_TOKEN; evidence-writer principal disabled", "env", evidenceWriterTokenEnv)
+		return ""
+	case token == strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv)):
+		slog.Error("evidence-writer token equals MCTL_DIALOGS_STATUS_TOKEN; evidence-writer principal disabled", "env", evidenceWriterTokenEnv)
 		return ""
 	}
 	for _, env := range surfaceTokenEnv {
@@ -882,7 +909,7 @@ func supportIncidentProducerToken() string {
 		slog.Error("support-incident-producer token too short; support-incident-producer principal disabled", "env", supportIncidentProducerTokenEnv, "min_length", minSurfaceTokenLen)
 		return ""
 	}
-	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv}
+	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv, dialogsStatusTokenEnv}
 	for _, env := range surfaceTokenEnv {
 		others = append(others, env)
 	}
@@ -978,7 +1005,7 @@ func registryPublisherToken() string {
 		slog.Error("registry-publisher token too short; registry-publisher principal disabled", "env", registryPublisherTokenEnv, "min_length", minSurfaceTokenLen)
 		return ""
 	}
-	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, supportIncidentProducerTokenEnv}
+	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, supportIncidentProducerTokenEnv, dialogsStatusTokenEnv}
 	for _, env := range surfaceTokenEnv {
 		others = append(others, env)
 	}
@@ -1026,6 +1053,7 @@ func surfaceTokens() map[string]string {
 	service := strings.TrimSpace(os.Getenv("MCTL_AGENT_SERVICE_TOKEN"))
 	publisher := strings.TrimSpace(os.Getenv(registryPublisherTokenEnv))
 	producer := strings.TrimSpace(os.Getenv(supportIncidentProducerTokenEnv))
+	dialogsStatus := strings.TrimSpace(os.Getenv(dialogsStatusTokenEnv))
 	byToken := map[string]string{}
 	refused := map[string]bool{}
 	for surface, env := range surfaceTokenEnv {
@@ -1044,6 +1072,9 @@ func surfaceTokens() map[string]string {
 			continue
 		case token == producer:
 			slog.Error("surface token equals MCTL_SUPPORT_INCIDENT_PRODUCER_TOKEN; surface principal disabled", "env", env)
+			continue
+		case token == dialogsStatus:
+			slog.Error("surface token equals MCTL_DIALOGS_STATUS_TOKEN; surface principal disabled", "env", env)
 			continue
 		}
 		if _, dup := byToken[token]; dup || refused[token] {
@@ -1115,6 +1146,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 	evidenceWriter := evidenceWriterToken()
 	registryPublisher := registryPublisherToken()
 	supportProducer := supportIncidentProducerToken()
+	dialogsStatusToken, dialogsStatusTeams := dialogsStatusConfig()
 	securityProviders := securityProviderTokens()
 	glovoWorker := glovoWorkerToken()
 	glovoFacade := glovoFacadeToken()
@@ -1132,7 +1164,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 	federationDisabled := federationKillSwitchOn(os.Getenv("MCTL_FEDERATION_DISABLED"))
 	registry := cfg.federationRegistry
 	if !federationDisabled && registry == nil {
-		registry = defaultFederationRegistry(bearerValidator, resolver, dex, oauth, surfaces, usageWriter, evidenceWriter, registryPublisher, supportProducer, securityProviders, glovoWorker, glovoFacade)
+		registry = defaultFederationRegistry(bearerValidator, resolver, dex, oauth, surfaces, usageWriter, evidenceWriter, registryPublisher, supportProducer, dialogsStatusToken, dialogsStatusTeams, securityProviders, glovoWorker, glovoFacade)
 	}
 
 	return func(next http.Handler) http.Handler {
@@ -1216,6 +1248,8 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 					user = rp
 				} else if sip := supportIncidentProducerUserFor(supportProducer, token); sip != nil {
 					user = sip
+				} else if ds := dialogsStatusUserFor(dialogsStatusToken, dialogsStatusTeams, token); ds != nil {
+					user = ds
 				} else if sp := securityProviderUserFor(securityProviders, token); sp != nil {
 					user = sp
 				} else if gw := glovoWorkerUserFor(glovoWorker, token); gw != nil {
@@ -1364,7 +1398,7 @@ func federationKillSwitchOn(v string) bool {
 // federation_config.go, with audience enforcement); this default is what
 // every existing caller of Middleware -- including every test in this
 // package -- exercises unchanged.
-func defaultFederationRegistry(validator *GitHubValidator, resolver TenantResolver, dex *DexVerifier, oauth *OAuthServer, surfaces map[string]string, usageWriter, evidenceWriter, registryPublisher, supportProducer string, securityProviders map[string]string, glovoWorker, glovoFacade string) *Registry {
+func defaultFederationRegistry(validator *GitHubValidator, resolver TenantResolver, dex *DexVerifier, oauth *OAuthServer, surfaces map[string]string, usageWriter, evidenceWriter, registryPublisher, supportProducer, dialogsStatusToken string, dialogsStatusTeams []string, securityProviders map[string]string, glovoWorker, glovoFacade string) *Registry {
 	bridgeProviders := bridgeProviderTokens()
 	static := []Provider{
 		newServiceTokenProvider(func() string { return strings.TrimSpace(os.Getenv("MCTL_AGENT_SERVICE_TOKEN")) }),
@@ -1373,6 +1407,7 @@ func defaultFederationRegistry(validator *GitHubValidator, resolver TenantResolv
 		newEvidenceWriterProvider(func() string { return evidenceWriter }),
 		newRegistryPublisherProvider(func() string { return registryPublisher }),
 		newSupportIncidentProducerProvider(func() string { return supportProducer }),
+		newDialogsStatusProvider(func() string { return dialogsStatusToken }, func() []string { return dialogsStatusTeams }),
 		newSecurityProviderProvider(func() map[string]string { return securityProviders }),
 		newBridgeProviderProvider(func() map[string]string { return bridgeProviders }),
 		newGlovoWorkerProvider(func() string { return glovoWorker }),
@@ -1456,6 +1491,11 @@ func userFromVerified(v *Verified) *User {
 		return NewRegistryPublisherUser()
 	case v.Identity.Provider == ProviderService && v.Identity.Subject == SupportIncidentProducerUserID:
 		return NewSupportIncidentProducerUser()
+	case v.Identity.Provider == ProviderService && v.Identity.Subject == DialogsStatusUserID:
+		// Bound to the tenants its provider validated at startup. Never
+		// empty in practice (the provider refuses without them); an empty
+		// list would admit no tenant at all.
+		return NewDialogsStatusUser(v.Claims.DialogsStatusTeams)
 	case v.Identity.Provider == ProviderService && strings.HasPrefix(v.Identity.Subject, SecurityProviderUserPrefix):
 		return NewSecurityProviderUser(strings.TrimPrefix(v.Identity.Subject, SecurityProviderUserPrefix))
 	case v.Identity.Provider == ProviderService && strings.HasPrefix(v.Identity.Subject, BridgeProviderUserPrefix):

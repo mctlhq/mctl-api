@@ -86,7 +86,7 @@ func glovoFacadeTokenChecked() (token, problem string) {
 		return "", "too_short"
 	}
 	others := []string{"MCTL_AGENT_SERVICE_TOKEN", usageWriterTokenEnv, evidenceWriterTokenEnv, registryPublisherTokenEnv,
-		supportIncidentProducerTokenEnv, securityProviderTokensEnv, bridgeProviderTokensEnv}
+		supportIncidentProducerTokenEnv, securityProviderTokensEnv, bridgeProviderTokensEnv, dialogsStatusTokenEnv}
 	for _, env := range surfaceTokenEnv {
 		others = append(others, env)
 	}

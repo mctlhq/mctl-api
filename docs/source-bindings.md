@@ -1,0 +1,55 @@
+# Source binding and private proposal storage
+
+Implementation for [mctl-agents #1174](https://github.com/mctlhq/mctl-agents/issues/1174), D2 and S2. The source host registry is closed. The API stores content in PostgreSQL alongside work-item grants. The default configuration mounts no new routes. No new MCP tools, Argo jobs or automatic migrations are included.
+
+## Rollout boundary
+
+Do not admit a bound workflow with this change alone. Agents must select the store from durable binding state, park on unknown, and stop using public checkout, approval and artifact paths before any such run. A binding or its tombstone always wins over a missing or unreadable lookup. Only a separate positive determination of never-bound permits public routing. S2 provides no public fallback. Provider authorization, private evidence, consumer parity and synthetic admission require separate work.
+
+In a separately approved migration, apply [the additive SQL](../internal/workitems/source_bindings.sql) as a migration owner in the work-items database with the intended schema first on a trusted search path. Grant the existing runtime role SELECT and INSERT only on source_public_routes, source_bindings, source_revocations, source_proposals, source_dispositions and source_archives. Use a different owner from the runtime. Deny public schema creation, DDL, trigger management, TRUNCATE, DELETE and UPDATE to the runtime. Validate backup protection, access logs, database error detail and retention privately before enabling. File bytes use JSON base64 encoding, which provides no encryption. The append-only triggers guard ordinary writes. The seal detects record drift. A privileged database administrator can replace both data and seals.
+
+After migration, set MCTL_SOURCE_SCHEMA_REQUIRED=true on every replica before enabling MCTL_SOURCE_POLICY_FILE. Keep the schema requirement in independent deployment configuration permanently, including rollback and recovery. Missing tables must block public approval even after disabling private routes. It names a trusted, read-only YAML file by absolute path. Symlinks must stay inside its parent directory. Replace it atomically and consistently on every replica. The file is read on each request and at both review steps. Do not store it in this repository. A missing or malformed file denies access. Use dedicated read-only credentials through MCTL_SOURCE_GITHUB_TOKEN_FILE and, for Forgejo, MCTL_SOURCE_FORGEJO_TOKEN_FILE. There is no fallback to GitOps credentials or an ambient proxy. Validate provider connectivity and API response shapes in an authorized environment before use. The test suite uses a fake transport.
+
+The top-level operator is a canonical principal ID of a direct human platform admin. Each element in entries has a source and run_ids. The latter is a separate explicit list of allowed run-token row IDs, never bearer secrets. An empty list grants no run access. The source contains issue_url, issue_repo_id, work_item_id, tenant, provider, host, owner, repo, repo_id, base_ref and reviewer. The reviewer is a canonical principal ID of a platform admin. Use one reviewed mapping per issue and work item. Before binding, check that the first Temporal attempt for this workflow has not already closed. A closed first attempt leaves the binding unusable, and revocation permanently reserves the issue. Run rotation changes only run_ids. An operator policy change cannot retarget a sealed binding. Later automated issuance must preserve these checks.
+
+## HTTP contract
+
+All paths below are relative to /api/v1. Use existing authentication. Responses have Cache-Control no-store. Keep request and response bodies out of logs, traces and third-party reporting.
+
+- POST /source-bindings/items/{item} takes no body or query. The operator selects an allowlisted work item. Its issue must be an existing GitHub issue under mctlhq. Resolve the branch through the fixed provider API, verify both repository identities before and after resolution and seal the full commit SHA. Only simple single-component branch names are supported. A second bind returns 409 source_binding_exists, including after revocation.
+- GET /source-bindings/items/{item} returns the operator's opaque ID for recovery. This also names a tombstone and never proves access. POST /source-bindings/{binding}/revoke takes no body and permanently tombstones the binding. Retry the same request after a lost response. Success preserves the original tombstone.
+- GET /work-items/{item}/executions/{execution}/source-binding returns the sealed source to the authorized run. Use the sealed SHA, never fetch a moving branch as a substitute. No provider credential is returned.
+- POST /work-items/{item}/executions/{execution}/proposals/{binding} is restricted to the allowlisted investigator. Send a JSON object containing base_version (zero for the first write), content_digest and files. Each file is a base64 string for exact UTF-8 bytes. Include requirements.md, design.md and tasks.md, with optional proposed-content.md. Empty and missing differ. The total decoded cap is 256 KiB and the request cap is 360 KiB. No arbitrary paths or extra fields. An accepted version cannot be superseded. A concurrent writer must re-read the head on conflict.
+- GET /work-items/{item}/executions/{execution}/proposals/{binding}/{version} takes a positive decimal or latest. The investigator can read history from the same execution only. Only the first Temporal attempt for this workflow and work item can resolve the binding, read versions or publish. Later executions are denied even when the store is empty. Token rotation within that first execution is supported. Any future handoff needs explicit authorization. An allowlisted implementer with implement scope can read accepted content only. A grant-pinned or generic service credential has no new route. The server checks the token row, expiry, revocation, scope, tenant, execution, workflow, work item and live binding. Only investigators can confirm absence. Treat only proposal_version_absent with access_confirmed true for an exact version as absence. A missing head, archived version, expired token, other 404, outage or malformed reply must park the caller.
+
+## Decision and recovery
+
+Use the existing control-worker grant path. Name the same work item, execution and artifact_hash, with action_kind mctl-agents-approve and target source:{binding_id}:{version}. The decision link carries an opaque private_grant. The reviewer must sign in with a second factor. The page escapes Unicode formatting controls and shows an exact ASCII-escaped representation alongside the readable text. No public GitOps review is requested. On confirmation the API rechecks authority, grant, version, execution and digest. The decision and version disposition commit together. Neither a public approval workflow nor an implementation is dispatched by this path.
+
+ArchiveSourceVersions is a retention hook for a separately authorized maintenance process. It hides superseded versions or revoked histories without erasing evidence. The newest active version stays readable. There is no scheduler in S2. Before any admission, the work-items database operator must own a reviewed schedule, cutoff, monitoring and recovery test for this hook. Until then superseded versions remain accessible to authorized investigators on active bindings. Revocation already denies normal reads. Physical deletion, encryption policy and backup expiry are separate operational decisions.
+
+Stop admission first for rollback. Revoke affected bindings, remove run permissions, unset MCTL_SOURCE_POLICY_FILE and keep the tables and tombstones. Never roll back to a client that interprets missing storage as unbound. Restore the binding, content and grants together. Verify row seals and digests and reconcile decisions before readmission.
+
+## Verification
+
+With TEST_DATABASE_URL pointing at a disposable PostgreSQL 16 database, run the following from the repository root. The tests create tables and clean test data.
+
+```sh
+go test -p 1 -count=1 -run '^TestSource' ./internal/workitems ./internal/api
+go test -p 1 ./...
+```
+
+The byte vector is shared with mctl-agents #1215. PostgreSQL fixtures cover immutable history, concurrent writers, stale decisions, rollback, archive and revocation. The HTTP fixtures exercise the existing fake IdP and local handlers without starting a DevLoop.
+
+
+## Recovery
+
+Keep routes disabled during restore. Restore the binding, revocation, proposal, disposition, archive and work-item tables to the same transaction boundary. Before re-enabling, verify the result against an independent backup inventory and validate all foreign keys against restored rows. If triggers were disabled during import, recheck existing rows even when the catalog marks constraints valid. Block all admission and signal traffic until those checks pass. The route checks cover selected inconsistencies in surviving evidence and cannot certify a damaged database. The API rejects visible gaps and mismatched decisions and grants. It cannot detect a consistent rollback of all evidence, including a missing tail without a surviving decision, or a lost tombstone with no surviving reference. Retain independent protected recovery records. Revocation remains available for a sealed binding even with inconsistent proposal history.
+
+History verification reads each stored version, including archived bytes, under the binding lock. It holds one version at a time. Latency and database traffic grow with total history size. Measure long histories and concurrent requests before enabling routes. Archive markers restrict access and do not reduce this cost.
+
+Public DevLoop grants and private bindings exclude each other by item, execution and workflow. Public approval creation and binding creation share a transaction lock. A tombstone still blocks public approval, including the legacy no-grant path. Finish existing public work separately. Do not bind a workflow with an existing public approval. Keep the legacy approver disabled during rollout.
+
+After migration public approval dispatch reserves the workflow and attached work items in source_public_routes before sending a signal. Failed or ambiguous deliveries keep that reservation. Drain pre-migration approvals and reconcile existing public workflow history before allowing private bindings. Historical legacy signals without a durable record cannot be inferred from the database.
+
+Use a dedicated work item for one Temporal workflow. Even closed attachments to another workflow or work item disqualify the pair. Future attachments must preserve that pair, including after revocation. Drain approvals before applying the migration. In an installation without this schema, signalling runs outside the database transaction and cannot leave a source reservation.
