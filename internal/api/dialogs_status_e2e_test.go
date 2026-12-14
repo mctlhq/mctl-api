@@ -133,8 +133,10 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 	})
 	t.Run("refused: another tenant through a qualified service name", func(t *testing.T) {
 		body := dialogsCall(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
-		if strings.Contains(body, "other-rev") {
-			t.Fatalf("path tricks read another tenant: %s", body)
+		// A complete tool error, not merely a body without other-rev: an
+		// empty or cut-off answer must not pass.
+		if !strings.Contains(body, `"id":3`) || !strings.Contains(body, `"isError":true`) || strings.Contains(body, "other-rev") {
+			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}
 	})
 	for _, c := range []struct {

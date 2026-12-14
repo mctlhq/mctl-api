@@ -160,14 +160,28 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 			t.Fatalf("a distinct token was refused: %+v", u)
 		}
 	})
-	t.Run("whitespace inside", func(t *testing.T) {
-		tok := "dialogs-status-token-01234567\n89abcdef"
-		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", tok)
-		if err := ValidateDialogsStatusEnv(); err == nil {
-			t.Fatal("boot accepted a token with a line break inside")
-		}
-		if u := authAs(t, "dialogs-status-token-0123456789abcdef"); u.IsDialogsStatus() {
-			t.Fatal("minted from a token with whitespace inside")
+	for name, tok := range map[string]string{
+		"line break": "dialogs-status-token-01234567\n89abcdef",
+		"space":      "dialogs-status-token-01234567 89abcdef",
+		"DEL":        "dialogs-status-token-01234567\x7f89abcdef",
+		"non-ASCII":  "dialogs-status-token-01234567\u00e989abcdef",
+	} {
+		t.Run(name+" inside", func(t *testing.T) {
+			t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", tok)
+			if err := ValidateDialogsStatusEnv(); err == nil {
+				t.Fatalf("boot accepted a token with a %s inside", name)
+			}
+			if u := authAs(t, tok); u.IsDialogsStatus() {
+				t.Fatalf("minted from a token with a %s inside", name)
+			}
+		})
+	}
+	t.Run("glovo worker path is not quoted", func(t *testing.T) {
+		pasted := filepath.Join(t.TempDir(), "Pasted-Secret-0123456789abcdefXYZ")
+		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", pasted)
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		if err := ValidateDialogsStatusEnv(); err == nil || strings.Contains(err.Error(), "Pasted-Secret") {
+			t.Fatalf("ValidateDialogsStatusEnv() = %v, want a refusal without the path", err)
 		}
 	})
 	t.Run("too short", func(t *testing.T) {

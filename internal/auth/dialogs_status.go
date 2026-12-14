@@ -22,7 +22,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"unicode"
 )
 
 // Dialogs-status principal: the voice-assistant integration (a Yandex
@@ -116,8 +115,8 @@ func ValidateDialogsStatusEnv() error {
 	if len(token) < minSurfaceTokenLen {
 		return fmt.Errorf("%s is shorter than %d characters", dialogsStatusTokenEnv, minSurfaceTokenLen)
 	}
-	if dialogsStatusTokenHasSpace(token) {
-		return fmt.Errorf("%s contains whitespace; a bearer token cannot", dialogsStatusTokenEnv)
+	if !dialogsStatusTokenPrintable(token) {
+		return fmt.Errorf("%s may contain only visible ASCII characters (no whitespace or control characters)", dialogsStatusTokenEnv)
 	}
 	env, err := dialogsStatusCollision(token)
 	if err != nil {
@@ -132,11 +131,17 @@ func ValidateDialogsStatusEnv() error {
 	return nil
 }
 
-// dialogsStatusTokenHasSpace reports whether the (trimmed) token has
-// whitespace inside, such as the line break of a multi-line Secret: no
-// Authorization header can carry it, so the principal could never be used.
-func dialogsStatusTokenHasSpace(token string) bool {
-	return strings.ContainsFunc(token, unicode.IsSpace)
+// dialogsStatusTokenPrintable reports whether every byte of the token is
+// visible ASCII (0x21-0x7e). Whitespace (the line break of a multi-line
+// Secret), control characters such as DEL, and non-ASCII bytes cannot be sent
+// in an Authorization header, so a token with them could never be used.
+func dialogsStatusTokenPrintable(token string) bool {
+	for i := 0; i < len(token); i++ {
+		if token[i] < 0x21 || token[i] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // dialogsStatusSingleTokenEnvs are the variables that each hold one token.
@@ -175,7 +180,9 @@ func dialogsStatusCollision(token string) (string, error) {
 	if path := strings.TrimSpace(os.Getenv(glovoWorkerTokenFileEnv)); path != "" {
 		raw, err := os.ReadFile(path) //nolint:gosec // operator-configured path
 		if err != nil {
-			return "", fmt.Errorf("cannot read %s to compare tokens: %w", glovoWorkerTokenFileEnv, err)
+			// Neither the path nor the os error (which repeats the path) is
+			// returned: a token pasted into the variable would reach the logs.
+			return "", fmt.Errorf("cannot read the file named in %s to compare tokens", glovoWorkerTokenFileEnv)
 		}
 		if strings.TrimSpace(string(raw)) == token {
 			return glovoWorkerTokenFileEnv, nil
@@ -206,8 +213,8 @@ func dialogsStatusConfig() (string, []string) {
 		slog.Error("dialogs-status token too short; dialogs-status principal disabled", "env", dialogsStatusTokenEnv, "min_length", minSurfaceTokenLen)
 		return "", nil
 	}
-	if dialogsStatusTokenHasSpace(token) {
-		slog.Error("dialogs-status token contains whitespace; dialogs-status principal disabled", "env", dialogsStatusTokenEnv)
+	if !dialogsStatusTokenPrintable(token) {
+		slog.Error("dialogs-status token has characters outside visible ASCII; dialogs-status principal disabled", "env", dialogsStatusTokenEnv)
 		return "", nil
 	}
 	env, err := dialogsStatusCollision(token)
