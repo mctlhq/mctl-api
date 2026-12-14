@@ -224,6 +224,11 @@ func readDialogsStatusTokenFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(raw) == 0 {
+		// An empty file (mid-rotation, or not yet written) holds nothing to
+		// compare against; refuse rather than pass unchecked.
+		return nil, errors.New("token file is empty")
+	}
 	if int64(len(raw)) != info.Size() {
 		// Grew or shrank while being read (a rotation): the comparison
 		// would be against a partial token.

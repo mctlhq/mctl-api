@@ -196,6 +196,17 @@ func TestDialogsStatusTokenThatCouldBeConfusedIsRefused(t *testing.T) {
 			t.Fatal("boot blocked on a FIFO")
 		}
 	})
+	t.Run("glovo worker file empty", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "worker")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", path)
+		t.Setenv("MCTL_DIALOGS_STATUS_TOKEN", dialogsStatusToken32)
+		if err := ValidateDialogsStatusEnv(); err == nil {
+			t.Fatal("boot accepted an empty Glovo worker token file without a comparison")
+		}
+	})
 	t.Run("glovo worker path is not quoted", func(t *testing.T) {
 		pasted := filepath.Join(t.TempDir(), "Pasted-Secret-0123456789abcdefXYZ")
 		t.Setenv("MCTL_GLOVO_WORKER_TOKEN_FILE", pasted)
@@ -281,5 +292,22 @@ func TestDialogsStatusTeamsAreCopied(t *testing.T) {
 	}
 	if (&User{ID: DialogsStatusUserID}).IsDialogsStatus() {
 		t.Fatal("the user id alone made a dialogs-status principal")
+	}
+}
+
+// No principal record or group can make the dialogs-status principal an
+// admin or widen its tenants.
+func TestDialogsStatusIsNeverAdmin(t *testing.T) {
+	u := NewDialogsStatusUser([]string{"labs"})
+	u.platformAdmin = true
+	u.Groups = []string{"admins", "other"}
+	if u.IsAdmin() {
+		t.Fatal("dialogs-status principal is an admin")
+	}
+	if u.HasTenantAccess("other") || !u.HasTenantAccess("labs") {
+		t.Fatal("dialogs-status tenant access widened")
+	}
+	if tenants, all := u.TenantScope(); all || len(tenants) != 1 || tenants[0] != "labs" {
+		t.Fatalf("TenantScope = %v, %v", tenants, all)
 	}
 }

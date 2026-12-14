@@ -188,8 +188,9 @@ type dialogsRPCReply struct {
 	ID      *int            `json:"id"`
 	Result  json.RawMessage `json:"result"`
 	Error   *struct {
-		Code    int    `json:"code"`
-		Message string `json:"message"`
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
 	} `json:"error"`
 }
 
@@ -322,7 +323,7 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 			reply, body := dialogsCall(t, backend.URL, c.tool, c.args)
 			// Hidden by the filter, so mcp-go answers "not found" as a
 			// JSON-RPC error: the handler never runs.
-			if reply.Error == nil || len(reply.Result) != 0 || !strings.Contains(reply.Error.Message, "not found") ||
+			if reply.Error == nil || len(reply.Result) != 0 || !strings.Contains(reply.Error.Message, "not found") || reply.Error.Data != nil ||
 				strings.Contains(body, "labs-rev") || strings.Contains(body, "other-rev") {
 				t.Fatalf("%s was not refused: %s", c.tool, body)
 			}

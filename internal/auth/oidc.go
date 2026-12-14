@@ -282,6 +282,11 @@ func (u *User) IsAdmin() bool {
 	if u == nil {
 		return false
 	}
+	// The dialogs-status principal is never an admin, whatever a principal
+	// record or a group says: it is confined to its tenants' status reads.
+	if u.dialogsStatus {
+		return false
+	}
 	if u.platformAdmin {
 		return true
 	}
