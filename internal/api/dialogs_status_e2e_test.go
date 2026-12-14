@@ -146,7 +146,8 @@ func parseDialogsReply(contentType, body string, id int) (json.RawMessage, error
 func dialogsPayload(contentType, body string) (string, error) {
 	payload := body
 	if strings.HasPrefix(contentType, "text/event-stream") {
-		normalized := strings.ReplaceAll(body, "\r\n", "\n")
+		// SSE ends a line at CRLF, LF or a bare CR.
+		normalized := strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n")
 		if !strings.HasSuffix(normalized, "\n\n") || strings.Contains(strings.TrimSuffix(normalized, "\n\n"), "\n\n") {
 			return "", fmt.Errorf("SSE reply is not exactly one terminated event: %q", body)
 		}
@@ -254,7 +255,10 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		t.Fatalf("notifications/initialized: %d %s", status, body)
 	}
 
-	_, contentType, body = dialogsMCPFull(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	status, contentType, body = dialogsMCPFull(t, backend.URL, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+	if status != http.StatusOK {
+		t.Fatalf("tools/list: HTTP %d %s", status, body)
+	}
 	var list struct {
 		Tools []struct {
 			Name string `json:"name"`
@@ -360,7 +364,7 @@ func TestDialogsStatus_RESTIsConfined(t *testing.T) {
 	}
 	for _, c := range refused {
 		code, body := do(c.method, c.path)
-		if code != http.StatusForbidden || !strings.Contains(body, "dialogs_status_route_not_allowed") {
+		if code != http.StatusForbidden || !json.Valid([]byte(body)) || !strings.Contains(body, "dialogs_status_route_not_allowed") {
 			t.Errorf("%s %s: %d %s, want 403 dialogs_status_route_not_allowed", c.method, c.path, code, body)
 		}
 	}
