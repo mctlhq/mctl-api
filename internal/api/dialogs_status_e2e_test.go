@@ -298,7 +298,10 @@ func dialogsNoDuplicateKeys(payload string) error {
 				if err != nil {
 					return err
 				}
+				// Case-folded: encoding/json matches struct fields without
+				// regard to case, so "Message" would overwrite "message".
 				key, _ := k.(string)
+				key = strings.ToLower(key)
 				if seen[key] {
 					return fmt.Errorf("member %q appears twice", key)
 				}
@@ -391,8 +394,9 @@ func TestDialogsStatus_EndToEndThroughMCP(t *testing.T) {
 		// A complete tool error, not merely a body without other-rev: an
 		// empty or cut-off answer must not pass.
 		_, _, canonical, body := dialogsCallResult(t, backend.URL, auth.DialogsStatusTool, map[string]any{"team": "labs", "service": "../../status/other/web"})
-		// The gate refused the escaped REST read; the tool reports exactly that.
-		want := "Failed to get status for labs/../../status/other/web: the dialogs-status principal may only call the MCP endpoint and read the status of its own tenants' services"
+		// The middleware refuses a service that is not a service name,
+		// without echoing it.
+		want := mctlmcp.DialogsStatusCodeDenied + ": the service is not a service name"
 		if canonical != dialogsRefusalResult(t, want) {
 			t.Fatalf("path tricks: want a tool error without another tenant's data, got %s", body)
 		}

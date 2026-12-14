@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"regexp"
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -71,6 +72,17 @@ func (s *Server) dialogsStatusMiddleware(next server.ToolHandlerFunc) server.Too
 			return mcplib.NewToolResultError(fmt.Sprintf(
 				"%s: the team is not one the dialogs-status principal may read", DialogsStatusCodeDenied)), nil
 		}
+		// The service must be a service name (a DNS label), so nothing else
+		// reaches the REST path, and like the team it is neither logged nor
+		// echoed when refused.
+		service, _ := req.GetArguments()["service"].(string)
+		if !dialogsStatusServicePattern.MatchString(service) {
+			slog.Warn("dialogs-status principal: service refused", "principal", user.ID, "tool", tool)
+			return mcplib.NewToolResultError(DialogsStatusCodeDenied + ": the service is not a service name"), nil
+		}
 		return next(ctx, req)
 	}
 }
+
+// dialogsStatusServicePattern is a DNS label, the shape of a service name.
+var dialogsStatusServicePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
