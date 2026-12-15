@@ -1728,15 +1728,55 @@ func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(aut
 // has (JSON null, {}, or a null client, redirect URI or PKCE challenge), is
 // a failed read, not a code: the token endpoint requires a redirect_uri and
 // a code_verifier, so a code without them was never one it could redeem.
+// The writer omits Resource for the default API resource and writes it once
+// otherwise, so a Resource that is present must be a single non-empty string:
+// a null would otherwise decode as the default, and of two the last would
+// silently win.
 func decodeCodeEntry(p []byte) (authCodeEntry, error) {
 	var e authCodeEntry
 	if err := decodeFlow(flowstore.KindCode, p, &e); err != nil {
 		return authCodeEntry{}, err
 	}
+	resource, err := storedResource(p)
+	if err != nil {
+		return authCodeEntry{}, fmt.Errorf("decode %s: %w", flowstore.KindCode, err)
+	}
+	if resource != nil && (e.Resource == "" || string(resource) == "null") {
+		return authCodeEntry{}, fmt.Errorf("decode %s: malformed resource", flowstore.KindCode)
+	}
 	if e.ClientID == "" || e.RedirectURI == "" || e.CodeChallenge == "" {
 		return authCodeEntry{}, fmt.Errorf("decode %s: entry lacks a client, redirect URI or PKCE challenge", flowstore.KindCode)
 	}
 	return e, nil
+}
+
+// storedResource returns the raw value of the Resource member of the JSON
+// object p, nil if it has none, and an error if it has more than one. Names
+// are matched as encoding/json matches them to a field, ignoring case. p must
+// already have decoded into a struct.
+func storedResource(p []byte) (json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(p))
+	if _, err := dec.Token(); err != nil { // the opening brace
+		return nil, err
+	}
+	var resource json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		if name, ok := key.(string); ok && strings.EqualFold(name, "Resource") {
+			if resource != nil {
+				return nil, errors.New("duplicate resource")
+			}
+			resource = value
+		}
+	}
+	return resource, nil
 }
 
 // flowStoreTimeout bounds one shared-store round trip on the sign-in path.
@@ -1852,10 +1892,9 @@ func (s *OAuthServer) exchangeCode(ctx context.Context, code, codeVerifier, clie
 			(len(requested) > 0 && wantResource != e.Resource) {
 			return nil
 		}
-		// A grant whose bound scope no longer matches its resource's policy
-		// is refused below whatever scope is asked for, so keeping the code
-		// would only invite a retry that cannot succeed.
-		if !s.codeScopeStillBound(e) {
+		// A grant that is refused below whatever scope is asked for is not
+		// kept: that would only invite a retry that cannot succeed.
+		if !s.codeGrantStillEligible(e, method) {
 			return nil
 		}
 		if err := s.CheckBridgeReadRequest(e.Resource, clientID, scopes); errors.Is(err, ErrInvalidScope) {
@@ -1926,14 +1965,32 @@ func (s *OAuthServer) exchangeCode(ctx context.Context, code, codeVerifier, clie
 	return accessToken, refreshToken, nil
 }
 
-// codeScopeStillBound reports whether the scope a code was issued with
-// still agrees with its resource's current Bridge policy.
-func (s *OAuthServer) codeScopeStillBound(e authCodeEntry) bool {
+// codeGrantStillEligible reports whether the grant behind a code could be
+// redeemed, by a client authenticating with method, if only the requested
+// scope were acceptable. The scope bound at consent must still agree with the
+// resource's Bridge policy, and a Bridge grant must also still pass that
+// policy's owner, client and authentication checks, the downstream principal
+// rule and the resource resolution the mint applies.
+func (s *OAuthServer) codeGrantStillEligible(e authCodeEntry, method string) bool {
 	bridge := e.Scope == BridgeReadScope
 	if e.Scope != "" && !bridge {
 		return false
 	}
-	return s.checkBridgeGrantBinding(e.Resource, bridge) == nil
+	if s.checkBridgeGrantBinding(e.Resource, bridge) != nil {
+		return false
+	}
+	if !bridge {
+		return true
+	}
+	// No scopes: the default, so only the grant itself is judged.
+	if s.checkBridgeReadGrant(e.Resource, e.PrincipalID, e.ClientID, method, nil) != nil {
+		return false
+	}
+	if _, err := s.checkDownstreamPrincipal(e.Resource, e.PrincipalID); err != nil {
+		return false
+	}
+	_, err := s.sessionAudience(e.Resource)
+	return err == nil
 }
 
 func (s *OAuthServer) checkMintPrincipal(pid string) error {
