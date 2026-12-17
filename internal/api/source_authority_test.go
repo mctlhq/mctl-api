@@ -120,9 +120,10 @@ func checkSourceAuthority(t *testing.T, h *Handlers, job workitems.SourceJob, ru
 			req := bytes.Repeat([]byte{1}, 48)
 			copy(req, id[:])
 			payload := req
-			if tc == "second-frame" {
+			switch tc {
+			case "second-frame":
 				payload = append(payload, bytes.Repeat([]byte{2}, 48)...)
-			} else if tc == "short" {
+			case "short":
 				payload = payload[:47]
 			}
 			_, writeErr := conn.Write(payload)
