@@ -88,9 +88,9 @@ func (s *Store) DispatchSourceSubmission(ctx context.Context, launch SourceLaunc
 // Return an empty name only for an absent claim. A wrong binding, grant,
 // namespace or run must never authorize a second dispatch.
 func sourceSubmissionName(ctx context.Context, tx pgx.Tx, l SourceLaunch, replay bool) (string, error) {
-	var name, binding, namespace, first string
-	err := tx.QueryRow(ctx, `SELECT workflow,binding_id,temporal_namespace,first_run::text
- FROM source_submissions WHERE execution_id=$1 AND scope=$2`, l.Execution, l.Scope).Scan(&name, &binding, &namespace, &first)
+	var name, binding, namespace, first, reserved string
+	err := tx.QueryRow(ctx, `SELECT workflow,binding_id,temporal_namespace,first_run::text,reserved_run::text
+ FROM source_submissions WHERE execution_id=$1 AND scope=$2`, l.Execution, l.Scope).Scan(&name, &binding, &namespace, &first, &reserved)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -99,6 +99,9 @@ func sourceSubmissionName(ctx context.Context, tx pgx.Tx, l SourceLaunch, replay
 	}
 	match := privateWorkflowName.FindStringSubmatch(name)
 	if len(match) != 2 || match[1] != l.Scope || binding != l.Binding || namespace != l.Namespace || first != l.FirstRun {
+		return "", ErrSourceForbidden
+	}
+	if l.Scope == "implement" && reserved != l.CurrentRun {
 		return "", ErrSourceForbidden
 	}
 	b, err := lockedSource(ctx, tx, binding)
@@ -155,20 +158,21 @@ func (s *Store) ReserveSourceSubmission(ctx context.Context, launch SourceLaunch
 		}
 		// Never bootstrap a second attempt from an orphaned job or a previous proposal.
 		name := "mctl-agents-private-" + launch.Scope + "-" + uuid.NewString()[:8]
-		tag, err := tx.Exec(ctx, `INSERT INTO source_submissions(execution_id,scope,binding_id,temporal_namespace,first_run,workflow)
- SELECT $1,$2,$3,$4,$5,$6
+		tag, err := tx.Exec(ctx, `INSERT INTO source_submissions(execution_id,scope,binding_id,temporal_namespace,first_run,workflow,reserved_run)
+ SELECT $1,$2,$3,$4,$5,$6,$7
  WHERE NOT EXISTS (SELECT 1 FROM source_jobs WHERE execution_id=$1 AND scope=$2)
  AND NOT EXISTS (SELECT 1 FROM source_job_tokens WHERE execution_id=$1 AND scope=$2)
- AND (($2='investigate' AND NOT EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1))
+ AND (($2='investigate' AND $5::uuid=$7::uuid AND NOT EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1))
  OR ($2='implement' AND EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1 AND scope='investigate'
  AND binding_id=$3 AND temporal_namespace=$4 AND first_run=$5)))
- ON CONFLICT (execution_id,scope) DO NOTHING`, launch.Execution, launch.Scope, launch.Binding, launch.Namespace, first, name)
+ ON CONFLICT (execution_id,scope) DO NOTHING`, launch.Execution, launch.Scope, launch.Binding, launch.Namespace, first, name, launch.CurrentRun)
 		if err != nil {
 			return ErrSourceUnknown
 		}
 		out.Create = tag.RowsAffected() == 1
 		err = tx.QueryRow(ctx, `SELECT workflow FROM source_submissions WHERE execution_id=$1 AND scope=$2
- AND binding_id=$3 AND temporal_namespace=$4 AND first_run=$5`, launch.Execution, launch.Scope, launch.Binding, launch.Namespace, first).Scan(&out.Workflow)
+ AND binding_id=$3 AND temporal_namespace=$4 AND first_run=$5 AND (scope='investigate' OR reserved_run=$6)`,
+			launch.Execution, launch.Scope, launch.Binding, launch.Namespace, first, launch.CurrentRun).Scan(&out.Workflow)
 		if err != nil {
 			return sourceAccessError(err)
 		}

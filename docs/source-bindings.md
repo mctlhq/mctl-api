@@ -6,7 +6,10 @@ Implementation for [mctl-agents #1174](https://github.com/mctlhq/mctl-agents/iss
 
 S3 requires source_submissions, source_jobs, source_job_tokens,
 source_run_grants and source_token_grants in the
-optional migration. Reapply the additive SQL before any private exchange.
+optional migration. Apply the additive SQL to a clean or S2-only database before any private exchange.
+The draft S3 submission table requires a non-null UUID reserved_run.
+An earlier draft lacks proof of the dispatch run and fails the migration.
+Never infer this field from the latest grant or backfill historical claims.
 The public route checks still recognize a six-table S2 deployment.
 Disable private routes during upgrades. Never enable a mixed set of API
 versions for private work. Existing manually minted tokens cannot access
@@ -93,7 +96,11 @@ claims must remain offline pending a reviewed recovery.
 
 The investigation claim and first grant commit together. Initial admission
 requires the current run to be the original run. The two roles share the
-same execution and grant chain. Implementation must present its active run.
+same execution and grant chain. Implementation reserves its exact active
+run, which may already be a verified successor. A later transition closes
+that implementation's access, including an initial delayed exchange, rotation
+and submission replay. The original reservation remains consumed. Do not
+move a running implementation to a new run.
 Each exchange links the new token row to that run in source_token_grants.
 A token for an earlier run cannot read or publish private content after the
 transition. Rotation must use the original Pod, the current policy and a
@@ -186,7 +193,7 @@ Revoking a token or removing policy entries does not free a reservation.
 Never transfer a reservation to a replacement Pod. A lost Pod requires
 operator recovery and investigation of the original proposal and intent.
 Restore the job records and token provenance together with the original
-source history. Grant lookup and rotation require at least one durable job
+source history. Grant lookup, content access and rotation require at least one durable job
 token link and a matching recorded run for every link. This includes older
 rotations before a successor receives its first token. Backups must cover
 them even after expired bearer rows are purged. Stop on incomplete

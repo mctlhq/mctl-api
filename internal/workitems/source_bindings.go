@@ -774,8 +774,9 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, writ
 	if err != nil {
 		return err
 	}
-	var ok bool
-	err = tx.QueryRow(ctx, `SELECT true FROM agent_run_tokens t JOIN work_item_executions e ON t.execution_id=e.id
+	job := SourceJob{Execution: r.Execution, Scope: r.Scope}
+	err = tx.QueryRow(ctx, `SELECT sub.workflow,a.workflow_uid::text,a.pod_uid::text
+ FROM agent_run_tokens t JOIN work_item_executions e ON t.execution_id=e.id
  JOIN source_token_grants g ON g.token_id=t.id AND g.execution_id=t.execution_id AND g.run_id=$8
  JOIN source_job_tokens j ON j.token_id=t.id AND j.execution_id=t.execution_id AND j.scope=t.scope AND j.item_id=t.work_item_id
  JOIN source_jobs a ON a.execution_id=j.execution_id AND a.scope=j.scope AND a.item_id=j.item_id AND a.workflow_uid=j.workflow_uid AND a.pod_uid=j.pod_uid
@@ -783,9 +784,15 @@ func (s *Store) authorizeRun(ctx context.Context, tx pgx.Tx, r ProposalRun, writ
  JOIN source_bindings bind ON bind.id=sub.binding_id AND bind.item_id=a.item_id
  JOIN work_items w ON w.id=e.work_item_id WHERE t.id=$5 AND t.execution_id=$1 AND t.work_item_id=$2
  AND e.work_item_id=$2 AND t.scope=$6 AND t.agent=$7 AND t.revoked_at IS NULL
- `+sourceLiveExecutionSQL+` FOR SHARE OF t,e,w`, r.Execution, r.Item, r.Spec.Tenant, r.Spec.workflow(), r.Token, r.Scope, agent, grant.Run).Scan(&ok)
+ AND sub.binding_id=$9 AND sub.temporal_namespace=$10 AND sub.first_run=$11
+ AND (sub.scope='investigate' OR sub.reserved_run=g.run_id)
+ `+sourceLiveExecutionSQL+` FOR SHARE OF t,e,w`, r.Execution, r.Item, r.Spec.Tenant, r.Spec.workflow(), r.Token, r.Scope,
+		agent, grant.Run, grant.binding, grant.Route.Namespace, grant.FirstRun).Scan(&job.Workflow, &job.WorkflowUID, &job.PodUID)
 	if err != nil {
 		return sourceAccessError(err)
+	}
+	if err := checkSourceJobHistory(ctx, tx, r.Spec, job); err != nil {
+		return err
 	}
 	return s.checkSourceDeadline(ctx, tx, r.Token)
 }

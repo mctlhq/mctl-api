@@ -26,11 +26,23 @@ CREATE TABLE IF NOT EXISTS source_submissions (
  binding_id text NOT NULL REFERENCES source_bindings(id),
  temporal_namespace text NOT NULL CHECK (temporal_namespace<>''),
  first_run uuid NOT NULL,
+ reserved_run uuid NOT NULL,
+ CHECK (scope <> 'investigate' OR reserved_run=first_run),
  workflow text UNIQUE NOT NULL CHECK (workflow ~ ('^mctl-agents-private-'||scope||'-[a-f0-9]{8}$')),
  claimed_at timestamptz NOT NULL DEFAULT now(),
  PRIMARY KEY(execution_id,scope),
  UNIQUE(binding_id,scope)
 );
+-- A pre-release claim has no proof of the run used for dispatch.
+-- Do not infer it from the current head or backfill any old rows.
+DO $$
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_attribute
+  WHERE attrelid='source_submissions'::regclass AND attname='reserved_run'
+  AND atttypid='uuid'::regtype AND attnotnull AND NOT attisdropped) THEN
+  RAISE EXCEPTION 'unverified source submission schema';
+ END IF;
+END $$;
 -- The admission survives token expiry and pod deletion. No bearer material.
 CREATE TABLE IF NOT EXISTS source_jobs (
  execution_id text NOT NULL,

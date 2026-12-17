@@ -121,12 +121,79 @@ func TestSourceRunGrantIncompleteRestore(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			if state == "incomplete-rotation" {
+				if b, err := f.s.ResolveSource(ctx, f.run); err != ErrSourceForbidden || b.ID != "" {
+					t.Errorf("surviving token resolved a partial admission: %v", err)
+				}
+				files := sourceFiles()
+				if v, err := f.s.WriteProposal(ctx, f.run, f.id, 0, files, proposalcontent.Digest(files)); err != ErrSourceForbidden || v.Files != nil {
+					t.Errorf("surviving token published after incomplete restore: %v", err)
+				}
+			}
 			if got, err := f.s.SourceRunForJob(ctx, f.spec, job, f.launch(job.Scope).FirstRun); err != ErrSourceForbidden || got != (SourceRunGrant{}) {
 				t.Fatalf("partial job granted access: %v", err)
 			}
 			in := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}
 			if row, secret, err := f.s.MintSourceRunToken(ctx, in, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
 				t.Fatalf("rotation covered up missing provenance: %v", err)
+			}
+		})
+	}
+}
+
+func TestSourceJobImplementationRunPin(t *testing.T) {
+	for _, tc := range []string{"late-exchange", "rotation", "reserved-on-successor"} {
+		t.Run(tc, func(t *testing.T) {
+			ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+			f := newSource(t)
+			p := f.write(t, 0)
+			in := approvalInput(f.s, f.id)
+			in.ActionKind, in.WorkItemID, in.ExecutionID = "mctl-agents-approve", f.run.Item, f.run.Execution
+			in.AllowSource = func(spec SourceSpec) bool { return spec == f.spec }
+			in.Target, in.ArtifactHash = SourceTarget(f.id, 1), p.Digest
+			a := createApproval(t, f.s, in)
+			decision := ActionDecisionInput{ID: a.ID, Decision: DecisionApprove, DecidedBy: "github:alice", DecidedByPrincipalID: "reviewer", ContextDigest: "strong"}
+			if _, err := f.s.DecideSourceProposal(ctx, decision, f.wf, a.Target, f.spec); err != nil {
+				t.Fatal(err)
+			}
+			launch := f.launch("implement")
+			next := uuid.NewString()
+			advance := func() {
+				t.Helper()
+				if err := f.s.AdvanceSourceRun(ctx, f.launch("investigate"), next); err != nil {
+					t.Fatal(err)
+				}
+				launch.CurrentRun = next
+			}
+			if tc == "reserved-on-successor" {
+				advance()
+			}
+			sub, err := f.s.ReserveSourceSubmission(ctx, launch)
+			if err != nil || !sub.Create {
+				t.Fatalf("reserve implementation: %v", err)
+			}
+			job := fixtureJob(launch.Execution, launch.Scope, sub.Workflow)
+			input := MintAgentRunTokenInput{Agent: "implementer", Scope: job.Scope, ExecutionID: job.Execution}
+			if tc != "late-exchange" {
+				row, _, err := f.s.MintSourceRunToken(ctx, input, f.spec, job)
+				if err != nil {
+					t.Fatal(err)
+				}
+				run := f.run
+				run.Token, run.Scope = row.ID, job.Scope
+				if got, err := f.s.ReadProposal(ctx, run, f.id, 1); err != nil || got.Digest != p.Digest {
+					t.Fatalf("authorized implementation read: %v", err)
+				}
+				if tc == "reserved-on-successor" {
+					return
+				}
+			}
+			advance()
+			if row, secret, err := f.s.MintSourceRunToken(ctx, input, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
+				t.Errorf("old implementation inherited successor authorization: %v", err)
+			}
+			if replay, err := f.s.ReserveSourceSubmission(ctx, launch); err != ErrSourceForbidden || replay != (SourceSubmission{}) {
+				t.Errorf("successor reused old implementation: %v", err)
 			}
 		})
 	}

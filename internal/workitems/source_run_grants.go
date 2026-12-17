@@ -54,7 +54,7 @@ func (g sourceGrantHead) matches(l SourceLaunch) bool {
 func currentSourceGrant(ctx context.Context, tx pgx.Tx, execution string) (sourceGrantHead, error) {
 	var head sourceGrantHead
 	err := tx.QueryRow(ctx, `SELECT temporal_namespace,first_run::text,binding_id FROM source_submissions
- WHERE execution_id=$1 AND scope='investigate'`, execution).Scan(&head.Route.Namespace, &head.FirstRun, &head.binding)
+ WHERE execution_id=$1 AND scope='investigate' AND reserved_run=first_run`, execution).Scan(&head.Route.Namespace, &head.FirstRun, &head.binding)
 	if err != nil {
 		return sourceGrantHead{}, sourceAccessError(err)
 	}

@@ -30,11 +30,11 @@ type SourceAuthority struct {
 // It owns raw and closes without diagnostics on any denial. No public route.
 func (h *Handlers) ServeSourceGrant(ctx context.Context, raw net.Conn, a SourceAuthority) bool {
 	defer func() { _ = raw.Close() }()
-	if !h.opts.SourceSchemaRequired || h.opts.WorkItems == nil || !a.Job.Valid() || a.Job.Scope != "investigate" {
+	if !h.opts.SourceSchemaRequired || h.opts.WorkItems == nil || !a.Job.Valid() || a.Job.Scope != "investigate" || !a.validKeys() {
 		return false
 	}
 	peer, err := x509.ParseCertificate(a.PeerDER)
-	if err != nil || peer.IsCA || len(a.Server.Certificate) == 0 || bytes.Equal(a.Server.Certificate[0], peer.Raw) {
+	if err != nil {
 		return false
 	}
 	roots := x509.NewCertPool()

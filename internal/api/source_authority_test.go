@@ -29,6 +29,11 @@ func sourceLeaf(t *testing.T, name string) tls.Certificate {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return sourceLeafWithKey(t, name, key)
+}
+
+func sourceLeafWithKey(t *testing.T, name string, key *ecdsa.PrivateKey) tls.Certificate {
+	t.Helper()
 	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
 	if err != nil {
@@ -47,7 +52,7 @@ func checkSourceAuthority(t *testing.T, h *Handlers, job workitems.SourceJob, ru
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
 	original := h.opts.SourcePolicyFile
-	for _, tc := range []string{"ok", "peer", "protocol", "job", "run", "zero", "policy", "disabled", "restored"} {
+	for _, tc := range []string{"ok", "peer", "shared-key", "protocol", "job", "run", "zero", "policy", "disabled", "restored"} {
 		t.Run(tc, func(t *testing.T) {
 			defer func() { h.opts.SourcePolicyFile = original; h.opts.SourceSchemaRequired = true }()
 			a := SourceAuthority{Job: job, Server: server, PeerDER: client.Certificate[0]}
@@ -56,6 +61,10 @@ func checkSourceAuthority(t *testing.T, h *Handlers, job workitems.SourceJob, ru
 			switch tc {
 			case "peer":
 				cfg.Certificates = []tls.Certificate{sourceLeaf(t, "client")}
+			case "shared-key":
+				other := sourceLeafWithKey(t, "client", server.PrivateKey.(*ecdsa.PrivateKey))
+				a.PeerDER = other.Certificate[0]
+				cfg.Certificates = []tls.Certificate{other}
 			case "protocol":
 				cfg.NextProtos = nil
 			case "job":
