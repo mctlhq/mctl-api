@@ -23,7 +23,7 @@ func (f verifySourceFunc) ConfirmSourceRun(_ context.Context, r temporalclient.S
 }
 
 func TestSourceLauncher(t *testing.T) {
-	for _, tc := range []string{"dispatch", "lost", "closed", "reload", "unpinned", "other-run", "disabled", "changed", "missing", "advance", "implement"} {
+	for _, tc := range []string{"dispatch", "lost", "closed", "reload", "unpinned", "other-run", "disabled", "changed", "missing", "advance", "implement", "wrong-namespace", "no-exchange", "revoked", "binding-revoked", "advanced"} {
 		t.Run(tc, func(t *testing.T) {
 			first := uuid.NewString()
 			suffix := "#run_" + first
@@ -37,6 +37,12 @@ func TestSourceLauncher(t *testing.T) {
 			ctx := t.Context()
 			h := e.h
 			h.opts.SourceSchemaRequired = tc != "disabled"
+			if tc != "no-exchange" {
+				h.opts.PrivateRunNamespace = PrivateRunNamespace
+			}
+			if tc == "wrong-namespace" {
+				h.opts.PrivateRunNamespace = "other"
+			}
 			h.opts.SourcePolicyFile = filepath.Join(t.TempDir(), "policy.yaml")
 			p := SourceLaunchPermit{Action: "dispatch", Binding: id, Execution: execution, Scope: "investigate", Namespace: "ns", First: first, Current: first, WorkflowType: "private", Queue: "queue"}
 			if tc == "implement" {
@@ -70,6 +76,23 @@ func TestSourceLauncher(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
+				if calls == 2 {
+					authorized := workitems.WithSourceRecheck(ctx, func() bool { return true })
+					l := workitems.SourceLaunch{Spec: spec, Binding: id, Execution: execution, Scope: p.Scope, Namespace: p.Namespace,
+						FirstRun: first, CurrentRun: first, WorkflowType: p.WorkflowType, TaskQueue: p.Queue}
+					var err error
+					switch tc {
+					case "revoked":
+						err = h.opts.WorkItems.RevokeSourceRun(authorized, l)
+					case "binding-revoked":
+						err = h.opts.WorkItems.RevokeSource(authorized, id, "operator")
+					case "advanced":
+						err = h.opts.WorkItems.AdvanceSourceRun(authorized, l, uuid.NewString())
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
 				return r.Current == first && r.Previous == "" && (tc != "closed" || calls != 2)
 			})
 			create := func(_ context.Context, req *unstructured.Unstructured) error {
@@ -84,6 +107,10 @@ func TestSourceLauncher(t *testing.T) {
 			}
 			name, err := h.launchSource(ctx, verify, spec.Item, p, create)
 			switch tc {
+			case "revoked", "binding-revoked", "advanced":
+				if name == "" || err != workitems.ErrSourceUnknown || creates != 0 || calls != 2 {
+					t.Fatalf("stale create %v calls=%d creates=%d", err, calls, creates)
+				}
 			case "dispatch", "advance", "lost", "closed", "reload":
 				want := 1
 				if tc == "closed" || tc == "reload" {
@@ -93,7 +120,11 @@ func TestSourceLauncher(t *testing.T) {
 					t.Fatalf("unexpected dispatch %v %d %d", err, calls, creates)
 				}
 				write()
-				again, err := h.launchSource(ctx, verify, spec.Item, p, create)
+				closed := verifySourceFunc(func(temporalclient.SourceRun) bool {
+					t.Fatal("reconciliation contacted Temporal after close")
+					return false
+				})
+				again, err := h.launchSource(ctx, closed, spec.Item, p, create)
 				if err != workitems.ErrSourceExists || name != again || creates != want {
 					t.Fatal("claim replayed")
 				}
@@ -119,6 +150,11 @@ func TestSourceLauncher(t *testing.T) {
 			}
 			if _, err = h.launchSource(ctx, verify, spec.Item, p, nil); err == nil || creates != 1 {
 				t.Fatal("stale successor")
+			}
+			p.Action, p.Next = "dispatch", ""
+			write()
+			if again, err := h.launchSource(ctx, verify, spec.Item, p, create); err != workitems.ErrSourceExists || again != name || creates != 1 {
+				t.Fatalf("failed to recover investigation name after advance: %v", err)
 			}
 		})
 	}

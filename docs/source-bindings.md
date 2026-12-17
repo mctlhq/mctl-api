@@ -57,18 +57,33 @@ queue. Use an independently secured Temporal connection. The local probe
 uses a disposable server on loopback and does not establish production
 transport security.
 
-DispatchSourceSubmission commits the reservation before any create. The
-launcher rechecks the running execution and the operator policy before
-calling the adapter. A failed second check leaves the reservation consumed.
+Private dispatch requires an initialized exchange in `argo-workflows`.
+A different `AGENT_RUN_EXCHANGE_NAMESPACE` leaves the public exchange
+unchanged and disables private dispatch before any reservation.
+
+DispatchSourceSubmission looks for an existing claim before contacting
+Temporal. For a new launch it checks the running execution, commits the
+reservation and checks Temporal again outside the transaction. Before
+calling the adapter, it rechecks the exact claim, grant, source, execution
+and policy while holding the execution and binding locks. A failed second
+check leaves the reservation consumed.
 Implementation additionally requires the accepted head for that execution.
 The generated Argo Workflow uses the fixed private cluster template for its
 scope, the original reserved name and only the execution ID parameter in
 the argo-workflows namespace. The create adapter must send this object once
-with retries disabled. Never use the generic operations submission route.
+with retries disabled and honor the supplied context. Lock acquisition,
+final checks and the create share a five-second budget. A revocation that
+commits first stops submission. A create already sent can complete even
+after a transport timeout. Keep checking admission before every access.
+Never use the generic operations submission route.
 
 A lost response, empty result, cancellation, failed create or process death
 does not free the claim. On replay ErrSourceExists and the name permit a
-read-only lookup. A missing or mismatched Workflow requires operator
+read-only lookup even when Temporal is closed or unavailable. The exact
+mounted permit and a valid binding and grant chain are still required.
+After Continue-As-New an investigation can recover its name with its
+original first-run dispatch permit. Implementation needs its current
+authorized run. Neither lookup creates a Workflow. A missing or mismatched Workflow requires operator
 recovery. Never recreate it, even after garbage collection. Restore the
 claim, job and token records together. The six S2 tables may stand alone,
 but partial S3 schemas fail closed. A legacy draft with job records and no
@@ -111,7 +126,7 @@ RevokeSourceRun appends a permanent tombstone for the whole execution,
 including a successor that wins a concurrent transition. Grant transitions,
 token issuance and source access serialize on the execution lock. Requests
 that already acquired the lock may finish before revocation commits. After
-commit, prior grants cannot mint tokens or authorize new reads or writes.
+commit, prior grants cannot dispatch, mint tokens or authorize new reads or writes.
 The original binding revocation remains available independently. Preserve
 every revision and token link during backup and recovery. Incomplete or
 older draft histories must remain offline. Restoring an entire database to
@@ -171,8 +186,11 @@ Revoking a token or removing policy entries does not free a reservation.
 Never transfer a reservation to a replacement Pod. A lost Pod requires
 operator recovery and investigation of the original proposal and intent.
 Restore the job records and token provenance together with the original
-source history. Backups must cover them even after expired bearer rows are
-purged. Stop on incomplete restoration. The tables cannot detect a full
+source history. Grant lookup and rotation require at least one durable job
+token link and a matching recorded run for every link. This includes older
+rotations before a successor receives its first token. Backups must cover
+them even after expired bearer rows are purged. Stop on incomplete
+restoration. The tables cannot detect a full
 rollback of all evidence.
 
 The launcher must use the reservation path, authenticate the Temporal run

@@ -209,20 +209,36 @@ func TestSourceSubmissionLostResponse(t *testing.T) {
 	launch := f.launch("investigate")
 	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
 	calls := 0
-	create := func(name string) error {
+	confirm := func() bool { return true }
+	create := func(ctx context.Context, name string) error {
 		calls++
+		if _, ok := ctx.Deadline(); !ok {
+			t.Fatal("unbounded create")
+		}
+		for _, key := range []string{"source-job:" + launch.Execution, "source:" + launch.Binding} {
+			var acquired bool
+			if err := f.s.pool.QueryRow(ctx, "SELECT pg_try_advisory_xact_lock(hashtext($1))", key).Scan(&acquired); err != nil || acquired {
+				t.Fatalf("revocation not serialized during create: %v", err)
+			}
+		}
 		var saved string
 		if err := f.s.pool.QueryRow(ctx, "SELECT workflow FROM source_submissions WHERE execution_id=$1 AND scope=$2", launch.Execution, launch.Scope).Scan(&saved); err != nil || saved != name {
 			t.Fatalf("create before commit: %v", err)
 		}
 		return context.DeadlineExceeded
 	}
-	name, err := f.s.DispatchSourceSubmission(ctx, launch, create)
+	name, err := f.s.DispatchSourceSubmission(ctx, launch, confirm, create)
 	if err != ErrSourceUnknown || name == "" {
 		t.Fatalf("lost create: %v", err)
 	}
-	again, err := f.s.DispatchSourceSubmission(ctx, launch, create)
+	again, err := f.s.DispatchSourceSubmission(ctx, launch, confirm, create)
 	if err != ErrSourceExists || again != name || calls != 1 {
 		t.Fatalf("duplicate create: calls=%d err=%v", calls, err)
+	}
+	if err := f.s.RevokeSourceRun(ctx, launch); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.s.DispatchSourceSubmission(ctx, launch, confirm, create); err == nil || got != "" || calls != 1 {
+		t.Fatal("revoked replay returned a name or created a workflow")
 	}
 }

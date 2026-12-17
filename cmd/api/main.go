@@ -1327,6 +1327,7 @@ func main() {
 	// (Kubernetes 1.30+); without them every exchange is refused with
 	// token_not_pod_bound.
 	var agentRunBinder mctlapi.AgentRunBinder
+	var privateRunNamespace string
 	if aud := os.Getenv("AGENT_RUN_EXCHANGE_AUDIENCE"); aud != "" {
 		sas := map[string]bool{}
 		for _, sa := range strings.Split(envOr("AGENT_RUN_EXCHANGE_SERVICE_ACCOUNTS", "mctl-agents-runner"), ",") {
@@ -1356,15 +1357,20 @@ func main() {
 			// token bound to no work item is all it needs.
 			"mctl-agents-shepherd": {Agent: "shepherd", Scope: auth.AgentScopeShepherd, AllowWithoutExecution: true},
 		}
-		if sas[mctlapi.PrivateRunAccount] && cfg.SourcePolicyFile != "" && cfg.SourceSchemaRequired == "true" {
+		exchangeNamespace := envOr("AGENT_RUN_EXCHANGE_NAMESPACE", mctlapi.PrivateRunNamespace)
+		privateExchange := exchangeNamespace == mctlapi.PrivateRunNamespace && sas[mctlapi.PrivateRunAccount] && cfg.SourcePolicyFile != "" && cfg.SourceSchemaRequired == "true"
+		if privateExchange {
 			templates[mctlapi.PrivateInvestigateTemplate] = k8s.AgentRunTemplate{Agent: "issue-investigator", Scope: auth.AgentScopeInvestigate}
 			templates[mctlapi.PrivateImplementTemplate] = k8s.AgentRunTemplate{Agent: "implementer", Scope: auth.AgentScopeImplement}
 		}
-		b, bErr := k8s.NewAgentRunBinder(aud, envOr("AGENT_RUN_EXCHANGE_NAMESPACE", "argo-workflows"), sas, templates)
+		b, bErr := k8s.NewAgentRunBinder(aud, exchangeNamespace, sas, templates)
 		if bErr != nil {
 			slog.Warn("agent run token exchange unavailable", "error", bErr)
 		} else {
 			agentRunBinder = b
+			if privateExchange {
+				privateRunNamespace = exchangeNamespace
+			}
 			slog.Info("agent run token exchange enabled", "audience", aud)
 		}
 	}
@@ -1693,6 +1699,7 @@ func main() {
 		IssueWorkItemTenant:         os.Getenv("ISSUE_WORK_ITEM_TENANT"),
 		SubmitCreatesExecution:      submitCreatesExecution,
 		AgentRunBinder:              agentRunBinder,
+		PrivateRunNamespace:         privateRunNamespace,
 		SurfaceIdentities:           surfaceIDs,
 		TenantResolver:              gitReader,
 		Principals:                  principalResolver,

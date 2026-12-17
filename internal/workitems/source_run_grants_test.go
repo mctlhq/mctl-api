@@ -95,6 +95,43 @@ func TestSourceRunGrantLifecycle(t *testing.T) {
 	}
 }
 
+func TestSourceRunGrantIncompleteRestore(t *testing.T) {
+	for _, state := range []string{"job-only", "missing-grant", "incomplete-rotation"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+			var f sourceFixture
+			var job SourceJob
+			var err error
+			if state == "incomplete-rotation" {
+				f = newSource(t)
+				job, err = f.s.SourceJobForToken(ctx, f.run.Token)
+			} else {
+				f = unadmittedSource(t)
+				job = fixtureJob(f.run.Execution, "investigate", f.reserve(t, "investigate"))
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_jobs(execution_id,scope,item_id,workflow_uid,pod_uid)
+ VALUES ($1,$2,$3,$4,$5)`, job.Execution, job.Scope, f.spec.Item, job.WorkflowUID, job.PodUID)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state != "job-only" {
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_job_tokens(token_id,execution_id,scope,item_id,workflow_uid,pod_uid)
+ VALUES ($1,$2,$3,$4,$5,$6)`, uuid.NewString(), job.Execution, job.Scope, f.spec.Item, job.WorkflowUID, job.PodUID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, err := f.s.SourceRunForJob(ctx, f.spec, job, f.launch(job.Scope).FirstRun); err != ErrSourceForbidden || got != (SourceRunGrant{}) {
+				t.Fatalf("partial job granted access: %v", err)
+			}
+			in := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}
+			if row, secret, err := f.s.MintSourceRunToken(ctx, in, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
+				t.Fatalf("rotation covered up missing provenance: %v", err)
+			}
+		})
+	}
+}
+
 func TestSourceRunGrantRace(t *testing.T) {
 	f := newSource(t)
 	l := f.launch("investigate")

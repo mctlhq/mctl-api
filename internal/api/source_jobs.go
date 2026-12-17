@@ -9,6 +9,7 @@ import (
 )
 
 const (
+	PrivateRunNamespace        = "argo-workflows"
 	PrivateRunAccount          = "mctl-agents-private-runner"
 	PrivateInvestigateTemplate = "mctl-agents-private-investigate"
 	PrivateImplementTemplate   = "mctl-agents-private-implement"
@@ -18,7 +19,7 @@ func privateExchangeJob(b *k8s.AgentRunBinding) (workitems.SourceJob, bool) {
 	job := workitems.SourceJob{Execution: b.ExecutionID, Scope: b.Scope, Workflow: b.Workflow, WorkflowUID: b.WorkflowUID, PodUID: b.PodUID}
 	allowed := b.Template == PrivateInvestigateTemplate && b.Agent == "issue-investigator" && b.Scope == "investigate" ||
 		b.Template == PrivateImplementTemplate && b.Agent == "implementer" && b.Scope == "implement"
-	return job, allowed && job.Valid() && b.ServiceAccount == PrivateRunAccount && b.GrantTarget == ""
+	return job, allowed && job.Valid() && b.Namespace == PrivateRunNamespace && b.ServiceAccount == PrivateRunAccount && b.GrantTarget == ""
 }
 
 func (h *Handlers) mintPrivateJob(r *http.Request, in workitems.MintAgentRunTokenInput, job workitems.SourceJob) (*workitems.AgentRunToken, string, error) {

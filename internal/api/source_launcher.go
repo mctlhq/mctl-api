@@ -41,7 +41,7 @@ func sourceWorkflow(name, template, execution string) (*unstructured.Unstructure
 	}
 	return &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "argoproj.io/v1alpha1", "kind": "Workflow",
-		"metadata": map[string]any{"name": name, "namespace": "argo-workflows"},
+		"metadata": map[string]any{"name": name, "namespace": PrivateRunNamespace},
 		"spec": map[string]any{
 			"workflowTemplateRef": map[string]any{"name": template, "clusterScope": true},
 			"arguments":           map[string]any{"parameters": []any{map[string]any{"name": "execution_id", "value": execution}}},
@@ -79,7 +79,7 @@ func (h *Handlers) launchSource(ctx context.Context, client sourceRunVerifier, i
 	template := PrivateInvestigateTemplate
 	switch p.Action {
 	case "dispatch":
-		if create == nil || p.Next != "" || (p.Scope != "investigate" && p.Scope != "implement") {
+		if h.opts.PrivateRunNamespace != PrivateRunNamespace || create == nil || p.Next != "" || (p.Scope != "investigate" && p.Scope != "implement") {
 			return "", deny
 		}
 		if p.Scope == "implement" {
@@ -107,18 +107,17 @@ func (h *Handlers) launchSource(ctx context.Context, client sourceRunVerifier, i
 		return err == nil && current.Operator == policy.Operator && ok && fresh.Spec == entry.Spec && fresh.Permit != nil && *fresh.Permit == p
 	}
 	// No Temporal network I/O while holding the execution lock.
-	if !client.ConfirmSourceRun(ctx, run) || !allowed() {
-		return "", deny
-	}
 	ctx = workitems.WithSourceRecheck(ctx, allowed)
+	confirm := func() bool {
+		return client.ConfirmSourceRun(ctx, run) && allowed() && ctx.Err() == nil
+	}
 	if p.Action == "advance" {
+		if !confirm() {
+			return "", deny
+		}
 		return "", h.opts.WorkItems.AdvanceSourceRun(ctx, launch, p.Next)
 	}
-	return h.opts.WorkItems.DispatchSourceSubmission(ctx, launch, func(name string) error {
-		// An uncertain result consumes the claim. Never send a second create.
-		if !client.ConfirmSourceRun(ctx, run) || !allowed() || ctx.Err() != nil {
-			return deny
-		}
+	return h.opts.WorkItems.DispatchSourceSubmission(ctx, launch, confirm, func(ctx context.Context, name string) error {
 		wf, err := sourceWorkflow(name, template, p.Execution)
 		if err != nil {
 			return err

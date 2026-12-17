@@ -182,11 +182,8 @@ func (s *Store) SourceRunForJob(ctx context.Context, spec SourceSpec, job Source
 		if g.Run != run {
 			return ErrSourceForbidden
 		}
-		var ok bool
-		if err := tx.QueryRow(ctx, `SELECT true FROM source_jobs j JOIN source_submissions sub USING(execution_id,scope)
- WHERE j.execution_id=$1 AND j.scope=$2 AND j.item_id=$3 AND sub.workflow=$4 AND j.workflow_uid=$5 AND j.pod_uid=$6`,
-			job.Execution, job.Scope, spec.Item, job.Workflow, job.WorkflowUID, job.PodUID).Scan(&ok); err != nil {
-			return sourceAccessError(err)
+		if err := checkSourceJobHistory(ctx, tx, spec, job); err != nil {
+			return err
 		}
 		b, err := lockedSource(ctx, tx, g.binding)
 		if err != nil {

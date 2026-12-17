@@ -53,12 +53,18 @@ func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInpu
 			return ErrSourceForbidden
 		}
 		run.Token = row.ID
-		_, err = tx.Exec(ctx, `INSERT INTO source_jobs(execution_id,scope,item_id,workflow_uid,pod_uid) SELECT $1,$2,$3,$4,$5
+		admission, err := tx.Exec(ctx, `INSERT INTO source_jobs(execution_id,scope,item_id,workflow_uid,pod_uid) SELECT $1,$2,$3,$4,$5
  WHERE NOT EXISTS (SELECT 1 FROM source_job_tokens WHERE execution_id=$1 AND scope=$2)
  AND ($2 <> 'investigate' OR NOT EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1))
  ON CONFLICT DO NOTHING`, job.Execution, job.Scope, spec.Item, job.WorkflowUID, job.PodUID)
 		if err != nil {
 			return ErrSourceUnknown
+		}
+		if admission.RowsAffected() == 0 {
+			// Rotation cannot repair a partially restored admission.
+			if err := checkSourceJobHistory(ctx, tx, spec, job); err != nil {
+				return err
+			}
 		}
 		tag, err := tx.Exec(ctx, `INSERT INTO source_job_tokens(token_id,execution_id,scope,item_id,workflow_uid,pod_uid)
  SELECT $1,execution_id,scope,item_id,workflow_uid,pod_uid FROM source_jobs
@@ -92,6 +98,24 @@ func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInpu
 		return nil, "", sourceError(err)
 	}
 	return row, secret, nil
+}
+
+// Each admission includes at least one durable token link. Check every
+// rotation against its original run. Bearer rows may already be purged and
+// a valid successor may still be waiting for its first token.
+func checkSourceJobHistory(ctx context.Context, tx pgx.Tx, spec SourceSpec, job SourceJob) error {
+	var complete bool
+	err := tx.QueryRow(ctx, `SELECT true FROM source_jobs j JOIN source_submissions sub USING(execution_id,scope)
+ JOIN source_job_tokens t USING(execution_id,scope,item_id,workflow_uid,pod_uid)
+ LEFT JOIN source_token_grants g ON g.token_id=t.token_id AND g.execution_id=t.execution_id
+ LEFT JOIN source_run_grants r ON r.execution_id=g.execution_id AND r.run_id=g.run_id
+ WHERE j.execution_id=$1 AND j.scope=$2 AND j.item_id=$3 AND sub.workflow=$4 AND j.workflow_uid=$5 AND j.pod_uid=$6
+ GROUP BY j.execution_id HAVING bool_and(r.run_id IS NOT NULL)`,
+		job.Execution, job.Scope, spec.Item, job.Workflow, job.WorkflowUID, job.PodUID).Scan(&complete)
+	if err != nil {
+		return sourceAccessError(err)
+	}
+	return nil
 }
 
 // SourceJobForToken is only used for operator policy matching. It grants

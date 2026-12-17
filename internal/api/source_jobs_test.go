@@ -97,6 +97,9 @@ func TestSourcePrivateExchange(t *testing.T) {
 	b.ServiceAccount = "mctl-agents-runner"
 	check(http.StatusForbidden)
 	b.ServiceAccount = PrivateRunAccount
+	b.Namespace = "other"
+	check(http.StatusForbidden)
+	b.Namespace = PrivateRunNamespace
 	b.Template = "mctl-agents-investigate"
 	check(http.StatusForbidden)
 	b.Template = PrivateInvestigateTemplate

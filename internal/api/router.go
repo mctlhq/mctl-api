@@ -373,6 +373,9 @@ type Options struct {
 	// for POST /api/v1/agent-run-tokens/exchange (mctlhq/mctl-agents#737).
 	// Optional: nil makes that route 503.
 	AgentRunBinder AgentRunBinder
+	// PrivateRunNamespace is set only when the private exchange is ready.
+	// A missing or mismatched namespace disables private dispatch.
+	PrivateRunNamespace string
 	// Evidence is the durable execution-evidence store (mctl-api#409, Tier B
 	// of evidence.mctl.ai/v1alpha1). Optional — nil makes every
 	// /api/v1/evidence* route (and GET /api/v1/work-items/{id}/evidence)
