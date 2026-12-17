@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mctl.ai/schemas/orchstatus/v1alpha1/projection.schema.json",
+  "title": "Orchestrator status projection v1alpha1",
+  "description": "Mirror of the F1 publisher contract assumed by mctl-api#1337, pending F1 confirmation of source_read.version_before/version_after. health.state is healthy, unavailable or unknown. task.state, thread_state and reason_code are bounded tokens because the proposal does not list closed sets. sha256(text)==digest is enforced by the Go decoder, not by this schema. A publisher complete flag is not a field.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["epoch", "seq", "observed_at", "source_read", "health", "tasks", "results"],
+  "properties": {
+    "epoch": { "type": "integer", "minimum": 0 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "observed_at": { "type": "string", "format": "date-time" },
+    "source_read": { "$ref": "#/$defs/sourceRead" },
+    "health": { "$ref": "#/$defs/health" },
+    "tasks": {
+      "type": "array",
+      "maxItems": 500,
+      "items": { "$ref": "#/$defs/task" }
+    },
+    "results": {
+      "type": "array",
+      "maxItems": 50,
+      "items": { "$ref": "#/$defs/result" }
+    }
+  },
+  "$defs": {
+    "principal": {
+      "type": "string",
+      "pattern": "^prn_[0-9A-HJKMNP-TV-Z]{26}$",
+      "description": "Canonical principal id, the same shape as auth.ValidPrincipalID."
+    },
+    "token": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{1,64}$"
+    },
+    "taskId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$"
+    },
+    "sourceRead": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version_before", "version_after"],
+      "properties": {
+        "id": { "$ref": "#/$defs/taskId" },
+        "version_before": { "type": "integer", "minimum": 0 },
+        "version_after": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "health": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "thread_state"],
+      "properties": {
+        "state": { "enum": ["healthy", "unavailable", "unknown"] },
+        "thread_state": { "$ref": "#/$defs/token" }
+      }
+    },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "owner_principal", "state", "reason_code", "terminal", "needs_operator"],
+      "properties": {
+        "task_id": { "$ref": "#/$defs/taskId" },
+        "owner_principal": { "$ref": "#/$defs/principal" },
+        "state": { "$ref": "#/$defs/token" },
+        "reason_code": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{0,64}$"
+        },
+        "terminal": { "type": "boolean" },
+        "needs_operator": { "type": "boolean" }
+      }
+    },
+    "result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task_id", "owner_principal", "release_marker_read", "released", "truncated"],
+      "properties": {
+        "task_id": { "$ref": "#/$defs/taskId" },
+        "owner_principal": { "$ref": "#/$defs/principal" },
+        "release_marker_read": { "type": "boolean" },
+        "released": { "type": "boolean" },
+        "released_at": { "type": "string", "format": "date-time" },
+        "text": { "type": "string", "maxLength": 16384 },
+        "truncated": { "type": "boolean" },
+        "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": ["released"],
+            "properties": { "released": { "const": true } }
+          },
+          "then": { "required": ["released_at", "text", "digest"] }
+        },
+        {
+          "if": {
+            "required": ["released"],
+            "properties": { "released": { "const": false } }
+          },
+          "then": {
+            "properties": {
+              "text": { "maxLength": 0 },
+              "digest": { "maxLength": 0 }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

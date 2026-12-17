@@ -1,0 +1,26 @@
+{
+  "epoch": 1,
+  "seq": 4,
+  "observed_at": "2026-12-16T12:00:00Z",
+  "source_read": {"id": "read-1", "version_before": 7, "version_after": 7},
+  "health": {"state": "healthy", "thread_state": "idle"},
+  "tasks": [
+    {
+      "task_id": "t-1001",
+      "owner_principal": "prn_0123456789ABCDEFGHJKMNPQRS",
+      "state": "running",
+      "reason_code": "",
+      "terminal": false,
+      "needs_operator": false
+    },
+    {
+      "task_id": "t-1001",
+      "owner_principal": "prn_0123456789ABCDEFGHJKMNPQRT",
+      "state": "running",
+      "reason_code": "",
+      "terminal": false,
+      "needs_operator": false
+    }
+  ],
+  "results": []
+}
