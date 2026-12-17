@@ -142,7 +142,7 @@ func TestSourceRunGrantIncompleteRestore(t *testing.T) {
 }
 
 func TestSourceJobImplementationRunPin(t *testing.T) {
-	for _, tc := range []string{"late-exchange", "rotation", "reserved-on-successor", "incomplete-investigation", "incomplete-implementation"} {
+	for _, tc := range []string{"late-exchange", "rotation", "reserved-on-successor", "incomplete-investigation", "incomplete-implementation", "orphan-implementation"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := WithSourceRecheck(t.Context(), func() bool { return true })
 			f := newSource(t)
@@ -174,6 +174,19 @@ func TestSourceJobImplementationRunPin(t *testing.T) {
 			}
 			job := fixtureJob(launch.Execution, launch.Scope, sub.Workflow)
 			input := MintAgentRunTokenInput{Agent: "implementer", Scope: job.Scope, ExecutionID: job.Execution}
+			if tc == "orphan-implementation" {
+				// Simulate a surviving bearer without its job and token links.
+				if _, _, err = f.s.MintAgentRunToken(ctx, input); err != nil {
+					t.Fatal(err)
+				}
+				if row, secret, err := f.s.MintSourceRunToken(ctx, input, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
+					t.Errorf("replacement admitted after partial restore: %v", err)
+				}
+				if err := f.s.RevokeSourceRun(ctx, f.launch("investigate")); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
 			if tc != "late-exchange" {
 				row, _, err := f.s.MintSourceRunToken(ctx, input, f.spec, job)
 				if err != nil {
