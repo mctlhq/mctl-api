@@ -165,13 +165,22 @@ stop serving the route on retirement. Keep this key material separate
 from the worker and job channels.
 
 Require mutually authenticated TLS 1.3 and ALPN `mctl-source-grant/1`.
-The request contains exactly a 16-byte run UUID in network order followed
-by a fresh 32-byte nonce. The API checks the mounted job policy and reads
+Both leaf certificates must permit digital signatures. Each connection
+accepts one fixed-size frame consisting of a 16-byte run UUID in network
+order and a fresh 32-byte nonce. A short frame fails. The server responds
+after 48 bytes without waiting for EOF. It discards trailing bytes on close
+and never interprets them as another request or includes them in the hash.
+The API checks the mounted job policy and reads
 the current grant with policy rechecks. Success returns SHA-256 of the
 request, an unsigned four-byte big-endian length and at most 8192 bytes
 of UTF-8 SourceRunGrant JSON. All other outcomes close the connection
 without application diagnostics. The caller must match the route and run
 against its own configuration. Never reuse a successful lookup.
+
+Before granting access or advancing a run, validate all admitted jobs in
+both roles under the execution lock. If any job lacks a token or any token
+lacks its run link, park the execution. Never use rotation to repair it.
+Revocation remains available against the verified run chain.
 
 ### Authorize the exact job
 

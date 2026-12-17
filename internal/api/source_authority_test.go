@@ -34,12 +34,29 @@ func sourceLeaf(t *testing.T, name string) tls.Certificate {
 
 func sourceLeafWithKey(t *testing.T, name string, key *ecdsa.PrivateKey) tls.Certificate {
 	t.Helper()
-	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature}
+	return sourceLeafWithUsage(t, name, key, x509.KeyUsageDigitalSignature)
+}
+
+func sourceLeafWithUsage(t *testing.T, name string, key *ecdsa.PrivateKey, usage x509.KeyUsage) tls.Certificate {
+	t.Helper()
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, DNSNames: []string{name}, NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour), KeyUsage: usage}
 	der, err := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func TestSourceListenerSigningKeys(t *testing.T) {
+	server, peer := sourceLeaf(t, "server"), sourceLeaf(t, "client")
+	for _, usage := range []x509.KeyUsage{0, x509.KeyUsageKeyEncipherment, x509.KeyUsageKeyAgreement} {
+		badServer := sourceLeafWithUsage(t, "server", server.PrivateKey.(*ecdsa.PrivateKey), usage)
+		badPeer := sourceLeafWithUsage(t, "client", peer.PrivateKey.(*ecdsa.PrivateKey), usage)
+		if (SourceAuthority{Server: badServer, PeerDER: peer.Certificate[0]}).validKeys() ||
+			(SourceAuthority{Server: server, PeerDER: badPeer.Certificate[0]}).validKeys() {
+			t.Errorf("non-signing authority accepted: %v", usage)
+		}
+	}
 }
 
 func checkSourceAuthority(t *testing.T, h *Handlers, job workitems.SourceJob, run uuid.UUID) {
@@ -52,7 +69,7 @@ func checkSourceAuthority(t *testing.T, h *Handlers, job workitems.SourceJob, ru
 	roots := x509.NewCertPool()
 	roots.AddCert(leaf)
 	original := h.opts.SourcePolicyFile
-	for _, tc := range []string{"ok", "peer", "shared-key", "protocol", "job", "run", "zero", "policy", "disabled", "restored"} {
+	for _, tc := range []string{"ok", "peer", "shared-key", "protocol", "job", "run", "zero", "policy", "disabled", "restored", "short", "second-frame"} {
 		t.Run(tc, func(t *testing.T) {
 			defer func() { h.opts.SourcePolicyFile = original; h.opts.SourceSchemaRequired = true }()
 			a := SourceAuthority{Job: job, Server: server, PeerDER: client.Certificate[0]}
@@ -102,13 +119,24 @@ func checkSourceAuthority(t *testing.T, h *Handlers, job workitems.SourceJob, ru
 			conn := tls.Client(right, cfg)
 			req := bytes.Repeat([]byte{1}, 48)
 			copy(req, id[:])
-			_, writeErr := conn.Write(req)
+			payload := req
+			if tc == "second-frame" {
+				payload = append(payload, bytes.Repeat([]byte{2}, 48)...)
+			} else if tc == "short" {
+				payload = payload[:47]
+			}
+			_, writeErr := conn.Write(payload)
+			if tc == "short" {
+				if err := conn.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			data, readErr := io.ReadAll(conn)
 			ok := <-done
 			if errors.Is(writeErr, os.ErrDeadlineExceeded) || errors.Is(readErr, os.ErrDeadlineExceeded) {
 				t.Fatal("lookup timed out")
 			}
-			if tc != "ok" && tc != "restored" {
+			if tc != "ok" && tc != "restored" && tc != "second-frame" {
 				if ok || len(data) != 0 {
 					t.Fatal("denial exposed grant")
 				}

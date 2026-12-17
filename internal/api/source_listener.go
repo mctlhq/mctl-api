@@ -55,7 +55,7 @@ func (a SourceAuthority) validKeys() bool {
 		{a.PeerDER, x509.ExtKeyUsageClientAuth},
 	} {
 		leaf, err := x509.ParseCertificate(pair.der)
-		if err != nil || leaf.IsCA || bytes.Equal(key, leaf.RawSubjectPublicKeyInfo) != (pair.usage == x509.ExtKeyUsageServerAuth) {
+		if err != nil || leaf.IsCA || leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 || bytes.Equal(key, leaf.RawSubjectPublicKeyInfo) != (pair.usage == x509.ExtKeyUsageServerAuth) {
 			return false
 		}
 		roots := x509.NewCertPool()

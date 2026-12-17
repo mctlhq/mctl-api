@@ -142,7 +142,7 @@ func TestSourceRunGrantIncompleteRestore(t *testing.T) {
 }
 
 func TestSourceJobImplementationRunPin(t *testing.T) {
-	for _, tc := range []string{"late-exchange", "rotation", "reserved-on-successor"} {
+	for _, tc := range []string{"late-exchange", "rotation", "reserved-on-successor", "incomplete-investigation", "incomplete-implementation"} {
 		t.Run(tc, func(t *testing.T) {
 			ctx := WithSourceRecheck(t.Context(), func() bool { return true })
 			f := newSource(t)
@@ -185,6 +185,34 @@ func TestSourceJobImplementationRunPin(t *testing.T) {
 					t.Fatalf("authorized implementation read: %v", err)
 				}
 				if tc == "reserved-on-successor" {
+					return
+				}
+				if tc == "incomplete-investigation" || tc == "incomplete-implementation" {
+					partial := job
+					if tc == "incomplete-investigation" {
+						partial, err = f.s.SourceJobForToken(ctx, f.run.Token)
+						if err != nil {
+							t.Fatal(err)
+						}
+					}
+					if _, err = f.s.pool.Exec(ctx, `INSERT INTO source_job_tokens(token_id,execution_id,scope,item_id,workflow_uid,pod_uid)
+ VALUES ($1,$2,$3,$4,$5,$6)`, uuid.NewString(), partial.Execution, partial.Scope, f.spec.Item, partial.WorkflowUID, partial.PodUID); err != nil {
+						t.Fatal(err)
+					}
+					for _, role := range []ProposalRun{f.run, run} {
+						if got, err := f.s.ReadProposal(ctx, role, f.id, 1); err != ErrSourceForbidden || got.Files != nil {
+							t.Errorf("cross-role partial history authorized %s: %v", role.Scope, err)
+						}
+					}
+					if row, secret, err := f.s.MintSourceRunToken(ctx, input, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
+						t.Errorf("partial history allowed implementation rotation: %v", err)
+					}
+					if err := f.s.AdvanceSourceRun(ctx, f.launch("investigate"), next); err != ErrSourceForbidden {
+						t.Errorf("partial history advanced grant: %v", err)
+					}
+					if err := f.s.RevokeSourceRun(ctx, f.launch("investigate")); err != nil {
+						t.Fatalf("partial admission prevented revocation: %v", err)
+					}
 					return
 				}
 			}

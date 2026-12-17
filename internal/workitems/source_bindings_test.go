@@ -473,9 +473,17 @@ func TestSourceIncompleteRestore(t *testing.T) {
 				f.write(t, 0)
 				_, err = f.s.pool.Exec(ctx, "INSERT INTO source_archives(binding_id,version) VALUES($1,1)", f.id)
 			case "archive-gap":
-				f.write(t, 0)
-				f.write(t, 1)
-				f.write(t, 2)
+				// A time-based cutoff can legitimately skip a version if the
+				// database clock steps backwards. Give all three versions the
+				// same transaction timestamp so no cutoff could hide only v2.
+				_, err = f.s.pool.Exec(ctx, `INSERT INTO source_proposals(binding_id,version,execution_id,digest,files)
+ VALUES ($1,1,$2,$3,$4),($1,2,$2,$3,$4),($1,3,$2,$3,$4)`, f.id, f.run.Execution, digest, files)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := f.s.ReadProposal(ctx, f.run, f.id, 0); err != nil || got.Version != 3 {
+					t.Fatalf("invalid history before archival: %v", err)
+				}
 				base = 3
 				_, err = f.s.pool.Exec(ctx, "INSERT INTO source_archives(binding_id,version) VALUES($1,2)", f.id)
 			case "bad-history":

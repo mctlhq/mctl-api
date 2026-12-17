@@ -52,6 +52,38 @@ func (g sourceGrantHead) matches(l SourceLaunch) bool {
 // The caller holds the execution lock. Validate the entire bounded history
 // so gaps, forks, a tombstone or a mismatched original claim park the job.
 func currentSourceGrant(ctx context.Context, tx pgx.Tx, execution string) (sourceGrantHead, error) {
+	head, err := sourceGrantChain(ctx, tx, execution)
+	if err != nil {
+		return sourceGrantHead{}, err
+	}
+	if err := checkSourceAdmissions(ctx, tx, execution); err != nil {
+		return sourceGrantHead{}, err
+	}
+	return head, nil
+}
+
+// An execution may have no admitted pods yet. Once a job exists, every
+// rotation in either role must still have its original run link.
+func checkSourceAdmissions(ctx context.Context, tx pgx.Tx, execution string) error {
+	var incomplete bool
+	err := tx.QueryRow(ctx, `SELECT EXISTS (
+ SELECT 1 FROM source_jobs j
+ JOIN source_submissions s USING(execution_id,scope)
+ LEFT JOIN source_job_tokens t USING(execution_id,scope,item_id,workflow_uid,pod_uid)
+ LEFT JOIN source_token_grants g ON g.token_id=t.token_id AND g.execution_id=t.execution_id
+ WHERE j.execution_id=$1 AND (g.run_id IS NULL OR
+ (j.scope='implement' AND g.run_id IS DISTINCT FROM s.reserved_run)))`, execution).Scan(&incomplete)
+	if err != nil {
+		return sourceAccessError(err)
+	}
+	if incomplete {
+		return ErrSourceForbidden
+	}
+	return nil
+}
+
+// Revocation must remain possible even when admission history is incomplete.
+func sourceGrantChain(ctx context.Context, tx pgx.Tx, execution string) (sourceGrantHead, error) {
 	var head sourceGrantHead
 	err := tx.QueryRow(ctx, `SELECT temporal_namespace,first_run::text,binding_id FROM source_submissions
  WHERE execution_id=$1 AND scope='investigate' AND reserved_run=first_run`, execution).Scan(&head.Route.Namespace, &head.FirstRun, &head.binding)
@@ -120,7 +152,7 @@ func (s *Store) changeSourceRun(ctx context.Context, l SourceLaunch, next string
 		return ErrSourceForbidden
 	}
 	return sourceError(s.withTx(ctx, "source-job:"+l.Execution, func(tx pgx.Tx) error {
-		g, err := currentSourceGrant(ctx, tx, l.Execution)
+		g, err := sourceGrantChain(ctx, tx, l.Execution)
 		if err != nil {
 			return err
 		}
@@ -139,6 +171,9 @@ func (s *Store) changeSourceRun(ctx context.Context, l SourceLaunch, next string
 			return ErrSourceForbidden
 		}
 		if next != "" {
+			if err := checkSourceAdmissions(ctx, tx, l.Execution); err != nil {
+				return err
+			}
 			if g.revision >= 17 {
 				return ErrSourceForbidden
 			}

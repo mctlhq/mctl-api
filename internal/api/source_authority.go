@@ -27,6 +27,8 @@ type SourceAuthority struct {
 }
 
 // ServeSourceGrant serves one lookup on an already accepted connection.
+// Only the first 48 bytes form a request. A truncated frame is denied.
+// Trailing bytes are discarded on close and never start another lookup.
 // It owns raw and closes without diagnostics on any denial. No public route.
 func (h *Handlers) ServeSourceGrant(ctx context.Context, raw net.Conn, a SourceAuthority) bool {
 	defer func() { _ = raw.Close() }()
