@@ -176,7 +176,7 @@ func TestSourceJobImplementationRunPin(t *testing.T) {
 			input := MintAgentRunTokenInput{Agent: "implementer", Scope: job.Scope, ExecutionID: job.Execution}
 			if tc == "orphan-implementation" {
 				// Simulate a surviving bearer without its job and token links.
-				if _, _, err = f.s.MintAgentRunToken(ctx, input); err != nil {
+				if _, _, err = f.s.mintAgentRunToken(ctx, f.s.pool, input); err != nil {
 					t.Fatal(err)
 				}
 				if row, secret, err := f.s.MintSourceRunToken(ctx, input, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
@@ -405,14 +405,10 @@ func TestSourceOrdinaryTokenDoesNotDisableJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	in := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}
-	direct, _, err := f.s.MintAgentRunToken(ctx, in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	denied := f.run
-	denied.Token = direct.ID
-	if _, err = f.s.ResolveSource(ctx, denied); err != ErrSourceForbidden {
-		t.Errorf("ordinary token accepted: %v", err)
+	for _, generic := range []MintAgentRunTokenInput{in, {Agent: "implementer", Scope: "implement", ExecutionID: job.Execution}} {
+		if row, secret, err := f.s.MintAgentRunToken(ctx, generic); err != ErrSourceForbidden || row != nil || secret != "" {
+			t.Errorf("generic mint accepted for %s: %v", generic.Scope, err)
+		}
 	}
 	if _, err = f.s.ResolveSource(ctx, f.run); err != nil {
 		t.Errorf("ordinary token disabled job: %v", err)
@@ -422,5 +418,34 @@ func TestSourceOrdinaryTokenDoesNotDisableJob(t *testing.T) {
 	}
 	if err = f.s.AdvanceSourceRun(ctx, f.launch("investigate"), uuid.NewString()); err != nil {
 		t.Errorf("advance failed: %v", err)
+	}
+}
+
+func TestSourceLateFirstInvestigationExchange(t *testing.T) {
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	f := unadmittedSource(t)
+	job := fixtureJob(f.run.Execution, "investigate", f.reserve(t, "investigate"))
+	if err := f.s.AdvanceSourceRun(ctx, f.launch("investigate"), uuid.NewString()); err != nil {
+		t.Fatal(err)
+	}
+	in := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}
+	if row, secret, err := f.s.MintSourceRunToken(ctx, in, f.spec, job); err != ErrSourceForbidden || row != nil || secret != "" {
+		t.Errorf("late first exchange accepted: %v", err)
+	}
+}
+
+func TestSourceLostRotationLinks(t *testing.T) {
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	f := newSource(t)
+	in := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: "investigate", ExecutionID: f.run.Execution}
+	// Fixture only: restore just the bearer while an older rotation remains intact.
+	if _, _, err := f.s.mintAgentRunToken(ctx, f.s.pool, in); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.s.ResolveSource(ctx, f.run); err != ErrSourceForbidden {
+		t.Errorf("partial rotation accepted: %v", err)
+	}
+	if err := f.s.RevokeSourceRun(ctx, f.launch("investigate")); err != nil {
+		t.Fatal(err)
 	}
 }

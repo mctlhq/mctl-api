@@ -65,6 +65,10 @@ func (s *Store) MintSourceRunToken(ctx context.Context, in MintAgentRunTokenInpu
 		if err != nil {
 			return ErrSourceUnknown
 		}
+		if admission.RowsAffected() == 1 && job.Scope == "investigate" && grant.Run != grant.FirstRun {
+			// Only an already admitted pod can rotate across a continuation.
+			return ErrSourceForbidden
+		}
 		if admission.RowsAffected() == 0 {
 			// Rotation cannot repair a partially restored admission.
 			if err := checkSourceJobHistory(ctx, tx, spec, job); err != nil {

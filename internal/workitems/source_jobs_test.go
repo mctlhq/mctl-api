@@ -60,7 +60,8 @@ func TestSourceJobRotation(t *testing.T) {
 	if _, err = f.s.ResolveSource(ctx, r); err != nil {
 		t.Fatal(err)
 	}
-	direct, _, err := f.s.MintAgentRunToken(ctx, in)
+	// Even a surviving generic row without job provenance must never grant access.
+	direct, _, err := f.s.mintAgentRunToken(ctx, f.s.pool, in)
 	if err != nil {
 		t.Fatal(err)
 	}

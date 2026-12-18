@@ -127,7 +127,36 @@ type MintAgentRunTokenInput struct {
 // once; it is never recoverable afterwards. WorkItemID is taken from the
 // execution, never from the caller.
 func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput) (*AgentRunToken, string, error) {
-	return s.mintAgentRunToken(ctx, s.pool, in)
+	if in.ExecutionID == "" || (in.Scope != "investigate" && in.Scope != "implement") {
+		return s.mintAgentRunToken(ctx, s.pool, in)
+	}
+	// Serialize generic issuance with private reservation. An ordinary row
+	// for a reserved execution would be indistinguishable from a restored
+	// bearer whose private admission links have disappeared.
+	var row *AgentRunToken
+	var secret string
+	err := s.withTx(ctx, "source-job:"+in.ExecutionID, func(tx pgx.Tx) error {
+		var installed bool
+		if err := tx.QueryRow(ctx, "SELECT to_regclass('source_submissions') IS NOT NULL").Scan(&installed); err != nil {
+			return ErrSourceUnknown
+		}
+		if installed {
+			var reserved bool
+			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1)", in.ExecutionID).Scan(&reserved); err != nil {
+				return ErrSourceUnknown
+			}
+			if reserved {
+				return ErrSourceForbidden
+			}
+		}
+		var err error
+		row, secret, err = s.mintAgentRunToken(ctx, tx, in)
+		return err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return row, secret, nil
 }
 
 type tokenDB interface {

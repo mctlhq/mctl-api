@@ -134,6 +134,8 @@ func issuerOf(user *auth.User) agentRunIssuer {
 // and typed code.
 func agentRunTokenErrorCode(err error) (code string, status int) {
 	switch {
+	case errors.Is(err, workitems.ErrSourceForbidden):
+		return artCodeExchangeRefused, http.StatusForbidden
 	case errors.Is(err, workitems.ErrNotFound):
 		return artCodeExecutionNotFound, http.StatusNotFound
 	case errors.Is(err, workitems.ErrExecutionTerminal):

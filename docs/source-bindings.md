@@ -182,6 +182,15 @@ both roles under the execution lock. If any job lacks a token or any token
 lacks its run link, park the execution. Never use rotation to repair it.
 Revocation remains available against the verified run chain.
 
+Once an execution has a private reservation, ordinary issuance for either
+investigate or implement returns 403. It shares the reservation lock so
+a generic bearer cannot be inserted between admission checks. A surviving
+bearer without a complete link is ambiguous even when older rotations
+are intact. Investigators must make their first exchange on the first run.
+Only an already admitted pod can rotate on an authorized successor.
+A pre-existing generic bearer prevents a new private reservation. Resolve
+the conflict through operator review before any dispatch.
+
 ### Authorize the exact job
 
 A trusted launcher must obtain the immutable Argo Workflow and Pod UIDs

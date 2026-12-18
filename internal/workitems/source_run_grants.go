@@ -85,8 +85,8 @@ func checkSourceAdmissions(ctx context.Context, tx pgx.Tx, execution string) err
  OR EXISTS (
  SELECT 1 FROM agent_run_tokens a
  WHERE a.execution_id=$1 AND a.scope IN ('investigate','implement')
- AND NOT EXISTS (SELECT 1 FROM source_jobs j
- WHERE j.execution_id=a.execution_id AND j.scope=a.scope))`, execution).Scan(&incomplete)
+ AND NOT EXISTS (SELECT 1 FROM source_job_tokens t
+ WHERE t.token_id=a.id AND t.execution_id=a.execution_id AND t.scope=a.scope AND t.item_id=a.work_item_id))`, execution).Scan(&incomplete)
 	if err != nil {
 		return sourceAccessError(err)
 	}
