@@ -63,7 +63,9 @@ func currentSourceGrant(ctx context.Context, tx pgx.Tx, execution string) (sourc
 }
 
 // An execution may have no admitted pods yet. Once a job exists, every
-// rotation in either role must still have its original run link.
+// rotation in either role must still have its original run link. A reserved
+// successor must survive even before its pod is admitted. An ordinary
+// bearer cannot replace a missing job or invalidate an intact one.
 func checkSourceAdmissions(ctx context.Context, tx pgx.Tx, execution string) error {
 	var incomplete bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
@@ -74,10 +76,17 @@ func checkSourceAdmissions(ctx context.Context, tx pgx.Tx, execution string) err
  WHERE j.execution_id=$1 AND (g.run_id IS NULL OR
  (j.scope='implement' AND g.run_id IS DISTINCT FROM s.reserved_run)))
  OR EXISTS (
+ SELECT 1 FROM source_submissions s
+ JOIN source_submissions root ON root.execution_id=s.execution_id AND root.scope='investigate'
+ LEFT JOIN source_run_grants r ON r.execution_id=s.execution_id AND r.run_id=s.reserved_run
+ WHERE s.execution_id=$1 AND s.scope='implement'
+ AND (r.run_id IS NULL OR s.binding_id<>root.binding_id OR s.first_run<>root.first_run
+ OR s.temporal_namespace<>root.temporal_namespace))
+ OR EXISTS (
  SELECT 1 FROM agent_run_tokens a
  WHERE a.execution_id=$1 AND a.scope IN ('investigate','implement')
- AND NOT EXISTS (SELECT 1 FROM source_job_tokens t
- WHERE t.token_id=a.id AND t.execution_id=a.execution_id AND t.scope=a.scope AND t.item_id=a.work_item_id))`, execution).Scan(&incomplete)
+ AND NOT EXISTS (SELECT 1 FROM source_jobs j
+ WHERE j.execution_id=a.execution_id AND j.scope=a.scope))`, execution).Scan(&incomplete)
 	if err != nil {
 		return sourceAccessError(err)
 	}

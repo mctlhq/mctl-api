@@ -376,3 +376,51 @@ func TestSourceRunGrantRevokeBeforeWriteLock(t *testing.T) {
 		t.Fatalf("stale write persisted: %d %v", count, err)
 	}
 }
+
+func TestSourceMissingReservedSuccessor(t *testing.T) {
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	f := newSource(t)
+	l := f.launch("investigate")
+	_, err := f.s.pool.Exec(ctx, `INSERT INTO source_submissions(execution_id,scope,binding_id,temporal_namespace,first_run,workflow,reserved_run)
+ VALUES($1,'implement',$2,$3,$4,$5,$6)`, l.Execution, l.Binding, l.Namespace, l.FirstRun, "mctl-agents-private-implement-"+uuid.NewString()[:8], uuid.NewString())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.s.ResolveSource(ctx, f.run); err != ErrSourceForbidden {
+		t.Errorf("restored predecessor admitted: %v", err)
+	}
+	if err = f.s.AdvanceSourceRun(ctx, l, uuid.NewString()); err != ErrSourceForbidden {
+		t.Errorf("advanced incomplete history: %v", err)
+	}
+	if err = f.s.RevokeSourceRun(ctx, l); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSourceOrdinaryTokenDoesNotDisableJob(t *testing.T) {
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	f := newSource(t)
+	job, err := f.s.SourceJobForToken(ctx, f.run.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}
+	direct, _, err := f.s.MintAgentRunToken(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied := f.run
+	denied.Token = direct.ID
+	if _, err = f.s.ResolveSource(ctx, denied); err != ErrSourceForbidden {
+		t.Errorf("ordinary token accepted: %v", err)
+	}
+	if _, err = f.s.ResolveSource(ctx, f.run); err != nil {
+		t.Errorf("ordinary token disabled job: %v", err)
+	}
+	if _, _, err = f.s.MintSourceRunToken(ctx, in, f.spec, job); err != nil {
+		t.Errorf("rotation failed: %v", err)
+	}
+	if err = f.s.AdvanceSourceRun(ctx, f.launch("investigate"), uuid.NewString()); err != nil {
+		t.Errorf("advance failed: %v", err)
+	}
+}
