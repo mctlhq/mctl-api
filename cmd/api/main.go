@@ -1453,6 +1453,12 @@ func main() {
 	if tpErr != nil {
 		slog.Warn("TRUSTED_PROXY_CIDRS parse failed; X-Forwarded-For will not be trusted", "error", tpErr)
 	}
+	trustedEdge, teErr := mctlapi.ParseTrustedProxyCIDRs(cfg.TrustedEdgeCIDRs)
+	if teErr != nil {
+		slog.Warn("TRUSTED_EDGE_CIDRS parse failed; Cf-Connecting-Ip will not be trusted", "error", teErr)
+	}
+	trustedProxyHosts := mctlapi.NewProxyHosts(context.Background(), cfg.TrustedProxyHosts)
+	go trustedProxyHosts.Run(context.Background())
 
 	var draining atomic.Bool
 
@@ -1730,6 +1736,8 @@ func main() {
 		GitHubEventNotify:           githubEventNotify(githubEventRelay),
 		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
 		TrustedProxyCIDRs:           trustedProxies,
+		TrustedProxyHosts:           trustedProxyHosts,
+		TrustedEdgeCIDRs:            trustedEdge,
 	}
 	connect.apply(&options)
 	router := mctlapi.NewRouter(options)
@@ -2051,6 +2059,8 @@ type config struct {
 	EventsValkeyPassword     string
 	OAuthRegistrationToken   string
 	TrustedProxyCIDRs        string
+	TrustedProxyHosts        string
+	TrustedEdgeCIDRs         string
 	// The commerce dispatch signing key (COMMERCE_DISPATCH_KEY_ID,
 	// COMMERCE_DISPATCH_SIGNING_KEY) and the COMMERCE_DISABLED kill switch.
 	// A key that is set but unusable refuses the boot (validate).
@@ -2251,6 +2261,8 @@ func loadConfig() config {
 		EventsValkeyPassword:                os.Getenv("EVENTS_VALKEY_PASSWORD"),
 		OAuthRegistrationToken:              os.Getenv("OAUTH_REGISTRATION_TOKEN"),
 		TrustedProxyCIDRs:                   os.Getenv("TRUSTED_PROXY_CIDRS"),
+		TrustedProxyHosts:                   os.Getenv("TRUSTED_PROXY_HOSTS"),
+		TrustedEdgeCIDRs:                    os.Getenv("TRUSTED_EDGE_CIDRS"),
 		CommerceDispatchKeyID:               os.Getenv("COMMERCE_DISPATCH_KEY_ID"),
 		CommerceDispatchSigningKey:          os.Getenv("COMMERCE_DISPATCH_SIGNING_KEY"),
 		CommerceDisabled:                    killSwitchOn(os.Getenv("COMMERCE_DISABLED")),

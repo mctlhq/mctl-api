@@ -504,8 +504,15 @@ type Options struct {
 	// <token> on POST /oauth/register (RFC 7591 initial access token).
 	OAuthRegistrationToken string
 	// TrustedProxyCIDRs are Traefik (or other ingress) source ranges. X-Forwarded-For
-	// is used for audit client IP only when RemoteAddr is in this list.
+	// is used for the client IP only when RemoteAddr is in this list or is one
+	// of TrustedProxyHosts.
 	TrustedProxyCIDRs []*net.IPNet
+	// TrustedProxyHosts follows the addresses of the ingress by DNS name, for
+	// an ingress whose pod addresses change. Nil trusts only the CIDRs.
+	TrustedProxyHosts *ProxyHosts
+	// TrustedEdgeCIDRs are the CDN's ranges. Cf-Connecting-Ip is used only for
+	// a request the ingress received from one of them. Empty never reads it.
+	TrustedEdgeCIDRs []*net.IPNet
 }
 
 // Handlers holds all API handler dependencies.
@@ -617,7 +624,7 @@ func NewRouter(opts Options) http.Handler {
 	// from an attacker-supplied header and now has no consumer here.
 	r.Use(middleware.RequestID)
 	r.Use(tracingMiddleware())
-	r.Use(clientMetaMiddleware(opts.TrustedProxyCIDRs))
+	r.Use(clientMetaMiddleware(opts.proxyTrust()))
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders())
 	r.Use(corsMiddleware(opts.AllowedOrigins))
@@ -787,6 +794,9 @@ func NewRouter(opts Options) http.Handler {
 		if opts.AuthMiddleware != nil {
 			r.Use(opts.AuthMiddleware)
 		}
+		// Ahead of every gate, so that a request a gate refuses is recorded
+		// too.
+		r.Use(accessLog(listenerAPI))
 		// A Glovo-audience token reaches no route in this slice. A
 		// support-audience token reaches only the routes mctl-support
 		// relays. Both gates run first, so no other gate sees it on a route it may not
@@ -889,6 +899,8 @@ func NewRouter(opts Options) http.Handler {
 		// global limiter, so a request it refuses costs no checkout read. A
 		// no-op unless TENANT_AUTHZ_MODE=shadow.
 		r.Use(h.tenantAuthzShadow)
+		// After every gate that substitutes a relayed or delegated human.
+		r.Use(accessLogSubject)
 
 		r.Route("/api/v1", func(r chi.Router) {
 			// Auth endpoints.

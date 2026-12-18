@@ -29,6 +29,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/glovo"
 	"github.com/mctlhq/mctl-api/internal/glovo/scope"
 )
@@ -160,7 +161,9 @@ func newMCPServer(cfg Config) (*server.MCPServer, error) {
 	}
 	cfg.ApprovalPageBaseURL = origin
 	s := &service{cfg: cfg, limiter: &limiter{per: cfg.CallsPerMinute, now: cfg.Now, seen: map[string]*window{}}}
-	mcpSrv := server.NewMCPServer("mctl-glovo-basket", "1.0.0", server.WithToolCapabilities(false), server.WithRecovery())
+	mcpSrv := server.NewMCPServer("mctl-glovo-basket", "1.0.0", server.WithToolCapabilities(false),
+		// First, so outermost: a recovered panic is recorded as an error.
+		server.WithToolHandlerMiddleware(accesslog.ToolMiddleware("mctl-glovo-basket")), server.WithRecovery())
 	s.register(mcpSrv)
 	return mcpSrv, nil
 }
