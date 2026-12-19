@@ -66,15 +66,38 @@ func currentSourceGrant(ctx context.Context, tx pgx.Tx, execution string) (sourc
 // rotation in either role must still have its original run link. A reserved
 // successor must survive even before its pod is admitted. An ordinary
 // bearer cannot replace a missing job or invalidate an intact one.
+//
+// Surviving records also prove that others once existed, and their loss
+// parks the execution: a proposal or an implementation reservation requires
+// the investigation job, and that job requires its first-run exchange.
+// Token, job and submission links must resolve in both directions.
 func checkSourceAdmissions(ctx context.Context, tx pgx.Tx, execution string) error {
 	var incomplete bool
 	err := tx.QueryRow(ctx, `SELECT EXISTS (
  SELECT 1 FROM source_jobs j
- JOIN source_submissions s USING(execution_id,scope)
+ LEFT JOIN source_submissions s USING(execution_id,scope)
  LEFT JOIN source_job_tokens t USING(execution_id,scope,item_id,workflow_uid,pod_uid)
  LEFT JOIN source_token_grants g ON g.token_id=t.token_id AND g.execution_id=t.execution_id
- WHERE j.execution_id=$1 AND (g.run_id IS NULL OR
+ WHERE j.execution_id=$1 AND (s.execution_id IS NULL OR g.run_id IS NULL OR
  (j.scope='implement' AND g.run_id IS DISTINCT FROM s.reserved_run)))
+ OR EXISTS (
+ SELECT 1 FROM source_jobs j
+ JOIN source_submissions s USING(execution_id,scope)
+ WHERE j.execution_id=$1 AND j.scope='investigate'
+ AND NOT EXISTS (SELECT 1 FROM source_job_tokens t
+ JOIN source_token_grants g ON g.token_id=t.token_id AND g.execution_id=t.execution_id
+ WHERE t.execution_id=j.execution_id AND t.scope=j.scope AND g.run_id=s.first_run))
+ OR EXISTS (
+ SELECT 1 FROM source_job_tokens t WHERE t.execution_id=$1
+ AND NOT EXISTS (SELECT 1 FROM source_jobs j WHERE j.execution_id=t.execution_id AND j.scope=t.scope
+ AND j.item_id=t.item_id AND j.workflow_uid=t.workflow_uid AND j.pod_uid=t.pod_uid))
+ OR EXISTS (
+ SELECT 1 FROM source_token_grants g WHERE g.execution_id=$1
+ AND NOT EXISTS (SELECT 1 FROM source_job_tokens t
+ WHERE t.token_id=g.token_id AND t.execution_id=g.execution_id))
+ OR (NOT EXISTS (SELECT 1 FROM source_jobs WHERE execution_id=$1 AND scope='investigate')
+ AND (EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1 AND scope='implement')
+ OR EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1)))
  OR EXISTS (
  SELECT 1 FROM source_submissions s
  JOIN source_submissions root ON root.execution_id=s.execution_id AND root.scope='investigate'

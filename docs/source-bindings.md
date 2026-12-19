@@ -180,10 +180,17 @@ against its own configuration. Never reuse a successful lookup.
 Before granting access or advancing a run, validate all admitted jobs in
 both roles under the execution lock. If any job lacks a token or any token
 lacks its run link, park the execution. Never use rotation to repair it.
+The same applies when surviving records imply lost ones. A proposal or an
+implementation reservation requires the investigation job, that job requires
+a token link on the first run, and no job, token link or run link may be
+left without the record it belongs to. These checks cannot detect the loss
+of one rotation when another link on the same run survives together with no
+reference to the lost one.
 Revocation remains available against the verified run chain.
 
-Once an execution has a private reservation, ordinary issuance for either
-investigate or implement returns 403. It shares the reservation lock so
+Once any private record names an execution, ordinary issuance for either
+investigate or implement returns 403. A partially installed source schema
+fails that issuance as unknown rather than permitting it. It shares the reservation lock so
 a generic bearer cannot be inserted between admission checks. A surviving
 bearer without a complete link is ambiguous even when older rotations
 are intact. Investigators must make their first exchange on the first run.

@@ -136,18 +136,8 @@ func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput
 	var row *AgentRunToken
 	var secret string
 	err := s.withTx(ctx, "source-job:"+in.ExecutionID, func(tx pgx.Tx) error {
-		var installed bool
-		if err := tx.QueryRow(ctx, "SELECT to_regclass('source_submissions') IS NOT NULL").Scan(&installed); err != nil {
-			return ErrSourceUnknown
-		}
-		if installed {
-			var reserved bool
-			if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1)", in.ExecutionID).Scan(&reserved); err != nil {
-				return ErrSourceUnknown
-			}
-			if reserved {
-				return ErrSourceForbidden
-			}
+		if err := s.refusePrivateExecution(ctx, tx, in.ExecutionID); err != nil {
+			return err
 		}
 		var err error
 		row, secret, err = s.mintAgentRunToken(ctx, tx, in)
@@ -157,6 +147,38 @@ func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput
 		return nil, "", err
 	}
 	return row, secret, nil
+}
+
+// refusePrivateExecution fails when any private record names the execution.
+// A missing table is absence only on a schema sourceSchema accepts: a partial
+// one is unknown. Each table is evidence on its own, because a partial
+// restore can lose the reservation and keep the rest.
+func (s *Store) refusePrivateExecution(ctx context.Context, tx pgx.Tx, execution string) error {
+	installed, err := sourceSchema(ctx, tx, s.requireSourceSchema)
+	if err != nil || !installed {
+		return err
+	}
+	var private bool
+	// An S2-only schema has proposals and none of the job tables.
+	if err := tx.QueryRow(ctx, "SELECT to_regclass('source_submissions') IS NOT NULL").Scan(&private); err != nil {
+		return ErrSourceUnknown
+	}
+	query := "SELECT EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1)"
+	if private {
+		query += ` OR EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_jobs WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_job_tokens WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_run_grants WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_token_grants WHERE execution_id=$1)`
+	}
+	var recorded bool
+	if err := tx.QueryRow(ctx, query, execution).Scan(&recorded); err != nil {
+		return ErrSourceUnknown
+	}
+	if recorded {
+		return ErrSourceForbidden
+	}
+	return nil
 }
 
 type tokenDB interface {
