@@ -110,8 +110,10 @@ type AgentRunTemplate struct {
 
 // AgentRunBinding is a verified agent pod's run.
 type AgentRunBinding struct {
-	Agent string
-	Scope string
+	PodUID      string
+	WorkflowUID string
+	Agent       string
+	Scope       string
 	// ExecutionID is "" for a run its template admits without one.
 	ExecutionID    string
 	Namespace      string
@@ -282,6 +284,7 @@ func (b *AgentRunBinder) Bind(ctx context.Context, token string) (*AgentRunBindi
 	return &AgentRunBinding{
 		Agent: tmpl.Agent, Scope: scope, ExecutionID: execID, GrantTarget: grantTarget,
 		Namespace: ns, ServiceAccount: sa, Pod: podName, Workflow: wfName, Template: tmplName,
+		PodUID: podUID, WorkflowUID: string(wf.GetUID()),
 		Deadline: workflowDeadline(wf),
 	}, nil
 }

@@ -260,10 +260,11 @@ func TestAgentApprovals_AKeyConflictDoesNotNameAnotherRunsRequest(t *testing.T) 
 // grant: one any other principal made for the execution is not it.
 func TestAgentApprovals_OnlyTheServicesGrantIsTheRuns(t *testing.T) {
 	e := newWorkItemsEnv(t)
-	run := e.agentRun(e.tenant+"-exec", "art_run_a")
+	dl := e.startDevLoopRun("service-grant")
+	run := auth.NewAgentUser("implementer", auth.AgentRun{Agent: "implementer", ExecutionID: dl.execID, WorkItemID: dl.itemID, RunID: "art_run_a", Scope: agentTestScope})
 	in := workitems.ActionApprovalInput{
 		ActionIntent: workitems.ActionIntent{
-			ExecutionID: e.tenant + "-exec", ActionKind: devLoopApprovalKind, Target: "mctl-api/issue-1-x",
+			ExecutionID: dl.execID, WorkItemID: dl.itemID, ActionKind: devLoopApprovalKind, Target: "mctl-api/issue-1-x",
 			ArgsDigest: "sha256:args", PolicyRuleID: "dev-loop.human-approval", PolicyVersion: "v1",
 			ArtifactHash: testContentDigest,
 		},

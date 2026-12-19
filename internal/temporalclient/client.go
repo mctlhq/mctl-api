@@ -85,7 +85,8 @@ var proposalSlugPattern = regexp.MustCompile(`^issue-([0-9]+)-`)
 // Client wraps the Temporal SDK client with just the operations mctl-api
 // needs: start a DevLoopWorkflow, signal its approval.
 type Client struct {
-	temporal client.Client
+	temporal  client.Client
+	namespace string
 }
 
 // New connects to the Temporal frontend. Mirrors the other optional-store
@@ -97,7 +98,7 @@ func New(hostPort, namespace string) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("temporalclient: dial %s (namespace %s): %w", hostPort, namespace, err)
 	}
-	return &Client{temporal: c}, nil
+	return &Client{temporal: c, namespace: namespace}, nil
 }
 
 func (c *Client) Close() {
