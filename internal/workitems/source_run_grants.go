@@ -93,8 +93,10 @@ func checkSourceAdmissions(ctx context.Context, tx pgx.Tx, execution string) err
  AND j.item_id=t.item_id AND j.workflow_uid=t.workflow_uid AND j.pod_uid=t.pod_uid))
  OR EXISTS (
  SELECT 1 FROM source_token_grants g WHERE g.execution_id=$1
- AND NOT EXISTS (SELECT 1 FROM source_job_tokens t
- WHERE t.token_id=g.token_id AND t.execution_id=g.execution_id))
+ AND (NOT EXISTS (SELECT 1 FROM source_job_tokens t
+ WHERE t.token_id=g.token_id AND t.execution_id=g.execution_id)
+ OR NOT EXISTS (SELECT 1 FROM source_run_grants r
+ WHERE r.execution_id=g.execution_id AND r.run_id=g.run_id)))
  OR (NOT EXISTS (SELECT 1 FROM source_jobs WHERE execution_id=$1 AND scope='investigate')
  AND (EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1 AND scope='implement')
  OR EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1)))

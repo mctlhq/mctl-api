@@ -203,3 +203,27 @@ func TestSourceOrdinaryMintOnDamagedSchema(t *testing.T) {
 		refused(t, f, ErrSourceForbidden)
 	})
 }
+
+// A restore can drop the newest grant yet keep the token links that name it.
+func TestSourceDanglingRunLink(t *testing.T) {
+	ctx := WithSourceRecheck(t.Context(), func() bool { return true })
+	f := newSource(t)
+	job, err := f.s.SourceJobForToken(ctx, f.run.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := uuid.NewString()
+	if err = f.s.AdvanceSourceRun(ctx, f.launch("investigate"), next); err != nil {
+		t.Fatal(err)
+	}
+	row, _, err := f.s.MintSourceRunToken(ctx, MintAgentRunTokenInput{Agent: "issue-investigator", Scope: job.Scope, ExecutionID: job.Execution}, f.spec, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.run.Token = row.ID
+	if _, err = f.s.ResolveSource(ctx, f.run); err != nil {
+		t.Fatalf("intact successor: %v", err)
+	}
+	f.loseRows(t, "DELETE FROM source_run_grants WHERE execution_id=$1 AND run_id=$2", job.Execution, next)
+	f.parked(t, f.run, job, f.launch("investigate").FirstRun)
+}

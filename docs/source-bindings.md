@@ -183,7 +183,8 @@ lacks its run link, park the execution. Never use rotation to repair it.
 The same applies when surviving records imply lost ones. A proposal or an
 implementation reservation requires the investigation job, that job requires
 a token link on the first run, and no job, token link or run link may be
-left without the record it belongs to. These checks cannot detect the loss
+left without the record it belongs to, and every token link must name a run
+row that still exists in the grant chain. These checks cannot detect the loss
 of one rotation when another link on the same run survives together with no
 reference to the lost one.
 Revocation remains available against the verified run chain.
