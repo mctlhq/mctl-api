@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // EnableOwnerHistory must be called before RefreshLoop on a dedicated,
@@ -188,4 +189,37 @@ func (r *Reader) checkMainline(ctx context.Context, next string) bool {
 	}
 	r.lastSync.Store(0)
 	return true
+}
+
+// OwnerRevision observes one checkout and its freshness under the same lock.
+func (r *Reader) OwnerRevision() (string, time.Time, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	rev, err := r.revisionLocked()
+	if err != nil || !r.fullHistory || r.historyBroken {
+		return "", time.Time{}, errHistory
+	}
+	return rev, r.LastSync(), nil
+}
+
+func (r *Reader) beginOwnerFetch() error {
+	if err := r.suspendGeneration(); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(r.localPath, ".git", "FETCH_HEAD")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		r.breakHistory()
+		return errHistory
+	}
+	return nil
+}
+
+// Only an empty or absent fresh FETCH_HEAD proves no tip was recorded.
+// Any partial write or inspection failure leaves the generation suspended.
+func (r *Reader) recoverOwnerFetch() error {
+	st, err := os.Lstat(filepath.Join(r.localPath, ".git", "FETCH_HEAD"))
+	if errors.Is(err, os.ErrNotExist) || (err == nil && st.Mode().IsRegular() && st.Size() == 0) {
+		return r.resumeGeneration()
+	}
+	r.breakHistory()
+	return errHistory
 }

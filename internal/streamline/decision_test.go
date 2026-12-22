@@ -33,6 +33,7 @@ type directory struct {
 	sync      time.Time
 	rev       int
 	change    bool
+	refreshed bool
 }
 
 func (d *directory) ActiveHumanIdentities(_ context.Context, pid, provider, iss string) ([]principals.ExternalIdentity, error) {
@@ -47,13 +48,15 @@ func (d *directory) MemberRolesForPrincipal(tenant, pid string) ([][]string, err
 	}
 	return d.roles, nil
 }
-func (d *directory) LastSync() time.Time { return d.sync }
-func (d *directory) Revision() (string, error) {
+func (d *directory) OwnerRevision() (string, time.Time, error) {
 	d.rev++
 	if d.change && d.rev > 1 {
-		return "new", nil
+		return "new", d.sync, nil
 	}
-	return "old", nil
+	if d.refreshed && d.rev > 1 {
+		return "old", d.sync.Add(time.Second), nil
+	}
+	return "old", d.sync, nil
 }
 
 func (d *directory) OwnerSince(context.Context, string, string, string) (string, error) {
@@ -106,6 +109,7 @@ func TestDeny(t *testing.T) {
 		"no owner":              func(d *directory, _ *Enrollment) { d.roles = [][]string{{"member"}} },
 		"ambiguous":             func(d *directory, _ *Enrollment) { d.roles = append(d.roles, d.roles[0]) },
 		"stale":                 func(d *directory, _ *Enrollment) { d.sync = d.sync.Add(-time.Minute) },
+		"concurrent refresh":    func(d *directory, _ *Enrollment) { d.refreshed = true },
 		"revision":              func(d *directory, _ *Enrollment) { d.change = true },
 		"unlinked":              func(d *directory, _ *Enrollment) { d.ids[0].RevokedAt = &d.sync },
 		"duplicate":             func(d *directory, _ *Enrollment) { d.ids = append(d.ids, d.ids[0]) },

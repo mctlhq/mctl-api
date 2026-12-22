@@ -533,12 +533,12 @@ func (r *Reader) refresh(ctx context.Context) error {
 		}
 		slog.Info("gitops repo cloned successfully")
 	} else {
-		if r.fullHistory && r.suspendGeneration() != nil {
+		if r.fullHistory && r.beginOwnerFetch() != nil {
 			return errHistory
 		}
 		if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), append(append([]string{"fetch"}, depth...), cloneURL, r.branch)...); err != nil {
-			// No successful fetch. Keep the previous snapshot subject to its original deadline.
-			if r.fullHistory && r.resumeGeneration() != nil {
+			// A failed command may already have observed a new tip.
+			if r.fullHistory && r.recoverOwnerFetch() != nil {
 				return errHistory
 			}
 			return fmt.Errorf("git fetch failed: %w", err)

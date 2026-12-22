@@ -192,3 +192,36 @@ func TestOwnerSince(t *testing.T) {
 	}
 	check("")
 }
+
+func TestOwnerFetchFailure(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Reader{localPath: dir, fullHistory: true, head: "initial"}
+	if err := r.newHistoryGeneration(); err != nil {
+		t.Fatal(err)
+	}
+	r.lastSync.Store(1)
+	for _, tip := range []string{"", "partial"} {
+		if err := r.beginOwnerFetch(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".git", "FETCH_HEAD"), []byte(tip), 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := r.recoverOwnerFetch()
+		if tip == "" {
+			rev, syncAt, e := r.OwnerRevision()
+			if err != nil || e != nil || rev != "initial" || syncAt.UnixNano() != 1 {
+				t.Fatal("network failure changed freshness")
+			}
+		} else if err == nil || !r.LastSync().IsZero() {
+			t.Fatal("partial fetch revived grants")
+		}
+	}
+	restarted := &Reader{localPath: dir, fullHistory: true}
+	if restarted.beginOwnerFetch() == nil {
+		t.Fatal("reused an interrupted generation")
+	}
+}

@@ -86,8 +86,7 @@ type Directory interface {
 }
 type Memberships interface {
 	OwnerSince(context.Context, string, string, string) (string, error)
-	LastSync() time.Time
-	Revision() (string, error)
+	OwnerRevision() (string, time.Time, error)
 	MemberRolesForPrincipal(string, string) ([][]string, error)
 }
 
@@ -128,11 +127,11 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 	if devices[chatGPT].Key == devices[claude].Key {
 		return Decision{}, ErrDenied
 	}
-	rev, err := g.Memberships.Revision()
+	rev, synced, err := g.Memberships.OwnerRevision()
 	if err != nil || rev == "" {
 		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
-	synced := g.Memberships.LastSync()
+
 	if synced.IsZero() || synced.After(start) {
 		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
@@ -166,9 +165,9 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 		return Decision{}, ErrDenied
 	}
 	link := id.ID
-	endRev, err := g.Memberships.Revision()
+	endRev, endSync, err := g.Memberships.OwnerRevision()
 	end := g.clock()
-	if err != nil || endRev != rev || g.Memberships.LastSync().Before(synced) || ctx.Err() != nil || end.Before(start) || end.Unix() >= deadline {
+	if err != nil || endRev != rev || !endSync.Equal(synced) || ctx.Err() != nil || end.Before(start) || end.Unix() >= deadline {
 		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
 	raw, err := json.Marshal([]string{e.Principal, e.Tenant, e.Installation, e.Generation, e.Permission, e.Binding, link, tenure, id.AuthorityGeneration})
