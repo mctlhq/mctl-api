@@ -225,3 +225,24 @@ func TestOwnerFetchFailure(t *testing.T) {
 		t.Fatal("reused an interrupted generation")
 	}
 }
+
+func TestOwnerLookupDuringRefresh(t *testing.T) {
+	r := &Reader{fullHistory: true, head: "tip"}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	done := make(chan bool, 1)
+	ctx := t.Context()
+	go func() {
+		_, _, revErr := r.OwnerRevision()
+		_, tenureErr := r.OwnerSince(ctx, "tip", "labs", "prn_00000000000000000000000001")
+		done <- revErr == errHistory && tenureErr == errHistory
+	}()
+	select {
+	case unavailable := <-done:
+		if !unavailable {
+			t.Fatal("busy checkout must fail closed")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("decision blocked by refresh")
+	}
+}

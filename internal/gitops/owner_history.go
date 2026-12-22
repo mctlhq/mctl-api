@@ -41,7 +41,9 @@ var errHistory = errors.New("owner history unavailable")
 // OwnerSince returns the first mainline commit of the current uninterrupted
 // owner tenure. Side branches do not grant or revoke deployed membership.
 func (r *Reader) OwnerSince(ctx context.Context, rev, tenant, principal string) (string, error) {
-	r.mu.RLock()
+	if !r.mu.TryRLock() {
+		return "", errHistory
+	}
 	defer r.mu.RUnlock()
 	snapshot := r.ownerSnapshot
 	if !r.fullHistory || r.historyBroken || ctx.Err() != nil || rev == "" || r.head != rev || snapshot.rev != rev || snapshot.tenant != tenant || snapshot.principal != principal || snapshot.since == "" {
@@ -193,7 +195,9 @@ func (r *Reader) checkMainline(ctx context.Context, next string) bool {
 
 // OwnerRevision observes one checkout and its freshness under the same lock.
 func (r *Reader) OwnerRevision() (string, time.Time, error) {
-	r.mu.RLock()
+	if !r.mu.TryRLock() {
+		return "", time.Time{}, errHistory
+	}
 	defer r.mu.RUnlock()
 	rev, err := r.revisionLocked()
 	if err != nil || !r.fullHistory || r.historyBroken {

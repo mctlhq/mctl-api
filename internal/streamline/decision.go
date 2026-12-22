@@ -87,7 +87,7 @@ type Directory interface {
 type Memberships interface {
 	OwnerSince(context.Context, string, string, string) (string, error)
 	OwnerRevision() (string, time.Time, error)
-	MemberRolesForPrincipal(string, string) ([][]string, error)
+	LoadedMemberRolesForPrincipal(string, string) ([][]string, error)
 }
 
 var _ Directory = (*principals.AuthorityDirectory)(nil)
@@ -140,7 +140,7 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 	if deadline <= start.Unix() {
 		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
-	roles, err := g.Memberships.MemberRolesForPrincipal(e.Tenant, e.Principal)
+	roles, err := g.Memberships.LoadedMemberRolesForPrincipal(e.Tenant, e.Principal)
 	if err != nil {
 		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}

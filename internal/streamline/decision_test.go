@@ -42,7 +42,7 @@ func (d *directory) ActiveHumanIdentities(_ context.Context, pid, provider, iss 
 	}
 	return d.ids, nil
 }
-func (d *directory) MemberRolesForPrincipal(tenant, pid string) ([][]string, error) {
+func (d *directory) LoadedMemberRolesForPrincipal(tenant, pid string) ([][]string, error) {
 	if tenant != "labs" || pid != d.principal.ID {
 		return nil, ErrDenied
 	}
