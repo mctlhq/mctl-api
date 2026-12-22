@@ -44,7 +44,7 @@ func runAuthority(mode string) error {
 		return directory.Migrate(initCtx)
 	case "--streamline-authority":
 		history := gitops.NewReader("https://github.com/mctlhq/mctl-gitops.git", "main", "/streamline-history/checkout", nil, "", "")
-		history.EnableOwnerHistory()
+		history.EnableOwnerHistory(func() (string, string) { return streamline.EnrollmentScope("/streamline-authority") })
 		go history.RefreshLoop(ctx, 30*time.Second)
 		gate := streamline.Gate{Directory: directory, Memberships: history}
 		return gate.ServePrivate(ctx, "/streamline-authority")

@@ -80,6 +80,9 @@ func gitCredentialArgs(repoURL, token string) (args []string, env []string, err 
 // It clones the repo locally and refreshes periodically.
 type Reader struct {
 	fullHistory    bool
+	ownerScope     func() (string, string)
+	ownerSnapshot  ownerSnapshot
+	historyBroken  bool
 	repoURL        string
 	branch         string
 	localPath      string
@@ -508,6 +511,7 @@ func (r *Reader) refresh(ctx context.Context) error {
 	if r.fullHistory {
 		depth = nil
 	}
+	observed := time.Now()
 	gitDir := filepath.Join(r.localPath, ".git")
 	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
 		slog.Info("cloning gitops repo", "url", r.repoURL, "branch", r.branch, "path", r.localPath)
@@ -549,7 +553,18 @@ func (r *Reader) refresh(ctx context.Context) error {
 		}
 	}
 
+	if r.fullHistory {
+		head, err := r.gitOutput(ctx, nil, "rev-parse", "HEAD")
+		if err != nil {
+			r.lastSync.Store(0)
+			return errHistory
+		}
+		r.prepareOwner(ctx, strings.TrimSpace(string(head)))
+	}
 	synced := time.Now()
+	if r.fullHistory {
+		synced = observed
+	}
 	r.lastSync.Store(synced.UnixNano())
 	// The principal snapshot of this sync becomes visible with it, while
 	// the write lock is still held: no request sees the new lastSync

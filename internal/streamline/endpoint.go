@@ -130,3 +130,18 @@ func (g Gate) ServePrivate(ctx context.Context, dir string) error {
 	}
 	return ErrDenied
 }
+
+// EnrollmentScope selects the single subject to prepare during Git refresh.
+// Each decision still reads the current projection and checks its exact scope.
+func EnrollmentScope(dir string) (string, string) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", ""
+	}
+	defer func() { _ = root.Close() }()
+	e, err := loadEnrollment(root)
+	if err != nil {
+		return "", ""
+	}
+	return e.Tenant, e.Principal
+}

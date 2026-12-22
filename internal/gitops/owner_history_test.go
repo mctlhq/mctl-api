@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOwnerSince(t *testing.T) {
@@ -38,7 +39,8 @@ func TestOwnerSince(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	root := t.TempDir()
 	r := &Reader{localPath: root}
-	r.EnableOwnerHistory()
+	const pid = "prn_00000000000000000000000001"
+	r.EnableOwnerHistory(func() (string, string) { return "labs", pid })
 	git := func(args ...string) string {
 		cmd := exec.CommandContext(t.Context(), "git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture", "-c", "commit.gpgsign=false")
 		cmd.Dir = root
@@ -57,7 +59,7 @@ func TestOwnerSince(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		t.Fatal(err)
 	}
-	const pid = "prn_00000000000000000000000001"
+
 	write := func(role, other string) {
 		if err := os.WriteFile(path, []byte("tenant:\n  name: labs\n  members:\n    - principalId: "+pid+"\n      role: "+role+"\n    - userId: other\n      role: "+other+"\n"), 0600); err != nil {
 			t.Fatal(err)
@@ -67,6 +69,7 @@ func TestOwnerSince(t *testing.T) {
 		r.head = git("rev-parse", "HEAD")
 	}
 	check := func(want string) {
+		r.prepareOwner(t.Context(), r.head)
 		got, err := r.OwnerSince(t.Context(), r.head, "labs", pid)
 		if (want != "" && !strings.HasSuffix(got, "/"+want)) || (want == "" && got != "") || (err != nil) != (want == "") {
 			t.Fatalf("got %q %v want %q", got, err, want)
@@ -74,6 +77,26 @@ func TestOwnerSince(t *testing.T) {
 	}
 	write("owner", "member")
 	first := r.head
+	t.Run("refresh timestamp and cached lookup", func(t *testing.T) {
+		cache := &Reader{repoURL: root, branch: git("branch", "--show-current"), localPath: filepath.Join(t.TempDir(), "checkout")}
+		var preparing time.Time
+		cache.EnableOwnerHistory(func() (string, string) { preparing = time.Now(); return "labs", pid })
+		for i := 0; i < 2; i++ {
+			if err := cache.refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if cache.LastSync().IsZero() || cache.LastSync().After(preparing) {
+				t.Fatal("history walk extended freshness")
+			}
+		}
+		t.Setenv("PATH", t.TempDir())
+		if _, err := cache.OwnerSince(t.Context(), first, "labs", pid); err != nil {
+			t.Fatal("lookup required git")
+		}
+		if _, err := cache.OwnerSince(t.Context(), first, "other", pid); err == nil {
+			t.Fatal("cross-tenant lookup")
+		}
+	})
 	check(first)
 	write("owner", "owner")
 	check(first)
@@ -81,20 +104,19 @@ func TestOwnerSince(t *testing.T) {
 		write("owner", "other"+strconv.Itoa(i))
 	}
 	check(first)
-	r.lastSync.Store(1)
-	if r.checkMainline(t.Context(), first) || !r.LastSync().IsZero() {
-		t.Fatal("rollback accepted")
-	}
 	tree := git("rev-parse", "HEAD^{tree}")
 	bad := git("commit-tree", tree, "-m", "reparent", "-p", first, "-p", r.head)
 	good := git("commit-tree", tree, "-m", "child", "-p", r.head)
-	if r.continuesMainline(t.Context(), bad) || !r.continuesMainline(t.Context(), good) {
+	badOK, badErr := r.continuesMainline(t.Context(), bad)
+	goodOK, goodErr := r.continuesMainline(t.Context(), good)
+	if badOK || badErr != nil || !goodOK || goodErr != nil {
 		t.Fatal("wrong parent")
 	}
 	old, err := r.OwnerSince(t.Context(), r.head, "labs", pid)
 	if err != nil || r.newHistoryGeneration() != nil {
 		t.Fatal("history setup")
 	}
+	r.prepareOwner(t.Context(), r.head)
 	fresh, err := r.OwnerSince(t.Context(), r.head, "labs", pid)
 	if err != nil || old == fresh {
 		t.Fatal("lost checkout restored grants")
@@ -122,6 +144,19 @@ func TestOwnerSince(t *testing.T) {
 		write("owner", "owner")
 		check(r.head)
 	}
+	r.lastSync.Store(1)
+	if r.checkMainline(t.Context(), first) || !r.LastSync().IsZero() || r.checkMainline(t.Context(), r.head) {
+		t.Fatal("rollback accepted")
+	}
+	check("")
+	// The invalidation survives a restart and a return to the previous tip.
+	r = &Reader{localPath: root, head: r.head}
+	r.EnableOwnerHistory(func() (string, string) { return "labs", pid })
+	check("")
+	if err := r.newHistoryGeneration(); err != nil {
+		t.Fatal(err)
+	}
+	check(r.head)
 	if err := os.WriteFile(filepath.Join(root, ".git", "shallow"), []byte(r.head+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}

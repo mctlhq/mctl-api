@@ -26,7 +26,14 @@ import (
 
 // EnableOwnerHistory must be called before RefreshLoop on a dedicated,
 // initially empty checkout. Never infer continuity from a shallow boundary.
-func (r *Reader) EnableOwnerHistory() { r.fullHistory = true }
+func (r *Reader) EnableOwnerHistory(scope func() (string, string)) {
+	r.fullHistory = true
+	r.ownerScope = scope
+}
+
+type ownerSnapshot struct {
+	rev, tenant, principal, generation, newest, since string
+}
 
 var errHistory = errors.New("owner history unavailable")
 
@@ -35,15 +42,40 @@ var errHistory = errors.New("owner history unavailable")
 func (r *Reader) OwnerSince(ctx context.Context, rev, tenant, principal string) (string, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if !r.fullHistory || r.head != rev || rev == "" || !tenantNamePattern.MatchString(tenant) || !ValidPrincipalID(principal) {
+	snapshot := r.ownerSnapshot
+	if !r.fullHistory || r.historyBroken || ctx.Err() != nil || rev == "" || r.head != rev || snapshot.rev != rev || snapshot.tenant != tenant || snapshot.principal != principal || snapshot.since == "" {
 		return "", errHistory
+	}
+	return snapshot.generation + "/" + snapshot.since, nil
+}
+
+// Build under the refresh write lock, outside the decision deadline.
+// Only reuse a verified prefix when the exact path-change commit is reached
+// on the first-parent chain in the same checkout and for the same subject.
+func (r *Reader) prepareOwner(ctx context.Context, rev string) {
+	previous := r.ownerSnapshot
+	r.ownerSnapshot = ownerSnapshot{}
+	if r.ownerScope == nil || r.historyBroken || rev == "" {
+		return
+	}
+	tenant, principal := r.ownerScope()
+	if !tenantNamePattern.MatchString(tenant) || !ValidPrincipalID(principal) {
+		return
+	}
+	generation, err := os.ReadFile(filepath.Join(r.localPath, ".git", "owner-generation"))
+	if err != nil || len(generation) != 26 || strings.Trim(string(generation), "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
+		return
+	}
+	next := ownerSnapshot{rev: rev, tenant: tenant, principal: principal, generation: string(generation)}
+	if previous.tenant != tenant || previous.principal != principal || previous.generation != next.generation {
+		previous = ownerSnapshot{}
 	}
 	git := func(args ...string) ([]byte, error) {
 		return r.gitOutput(ctx, nil, append([]string{"--no-replace-objects"}, args...)...)
 	}
 	shallow, err := git("rev-parse", "--is-shallow-repository")
 	if err != nil || strings.TrimSpace(string(shallow)) != "false" {
-		return "", errHistory
+		return
 	}
 	path := "platform-gitops/tenants/" + tenant + "/values.yaml"
 	since := ""
@@ -51,12 +83,19 @@ pages:
 	for offset := 0; ; offset += 64 {
 		raw, err := git("log", "--first-parent", "--format=%H", "-n", "64", "--skip="+strconv.Itoa(offset), rev, "--", path)
 		if err != nil {
-			return "", errHistory
+			return
 		}
 		commits := strings.Fields(string(raw))
 		for _, c := range commits {
 			if len(c) != 40 || strings.Trim(c, "0123456789abcdef") != "" {
-				return "", errHistory
+				return
+			}
+			if next.newest == "" {
+				next.newest = c
+			}
+			if previous.newest == c && previous.since != "" {
+				since = previous.since
+				break pages
 			}
 			data, err := git("show", c+":"+path)
 			if err != nil {
@@ -64,14 +103,14 @@ pages:
 				// missing objects and other errors before using this boundary.
 				tree, e := git("ls-tree", c, "--", path)
 				if e != nil || len(tree) != 0 {
-					return "", errHistory
+					return
 				}
 				break pages
 			}
 			t, err := parseTenant(data, tenant, path)
 			if err != nil || t.PrincipalKeysErr() != nil {
 				// Unknown history cannot establish a new owner tenure.
-				return "", errHistory
+				return
 			}
 			roles, owns := t.memberRolesFor(tenant, matchPrincipal(principal))
 			if !owns || len(roles) != 1 || len(roles[0]) != 1 || roles[0][0] != "owner" {
@@ -84,13 +123,10 @@ pages:
 		}
 	}
 	if since == "" || ctx.Err() != nil {
-		return "", errHistory
+		return
 	}
-	generation, err := os.ReadFile(filepath.Join(r.localPath, ".git", "owner-generation"))
-	if err != nil || len(generation) != 26 || strings.Trim(string(generation), "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567") != "" {
-		return "", errHistory
-	}
-	return string(generation) + "/" + since, nil
+	next.since = since
+	r.ownerSnapshot = next
 }
 
 // Each new checkout starts a new authorization generation. An incomplete
@@ -101,28 +137,44 @@ func (r *Reader) newHistoryGeneration() error {
 
 // Refuse a rewrite even when the previous tip is a secondary merge parent.
 // Bound a catch-up to 4096 first-parent steps per operator recovery window.
-func (r *Reader) continuesMainline(ctx context.Context, next string) bool {
+func (r *Reader) continuesMainline(ctx context.Context, next string) (bool, error) {
 	old, err := r.gitOutput(ctx, nil, "--no-replace-objects", "rev-parse", "HEAD")
 	if err != nil {
-		return false
+		return false, errHistory
 	}
 	commits, err := r.gitOutput(ctx, nil, "--no-replace-objects", "rev-list", "--first-parent", "--max-count=4097", next)
 	if err != nil {
-		return false
+		return false, errHistory
 	}
 	for _, c := range strings.Fields(string(commits)) {
 		if len(c) == 40 && c == strings.TrimSpace(string(old)) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
-// Invalidate the last successful sync immediately on a broken chain.
+// Move the generation out of service BEFORE checking continuity. A crash,
+// failed restore or confirmed rewrite leaves no usable generation on restart.
+// Only a fresh checkout can recover an interrupted generation with a new ID.
 func (r *Reader) checkMainline(ctx context.Context, next string) bool {
-	if r.continuesMainline(ctx, next) {
-		return true
+	path := filepath.Join(r.localPath, ".git", "owner-generation")
+	pending := path + ".checking"
+	if !r.historyBroken && os.Rename(path, pending) == nil {
+		ok, err := r.continuesMainline(ctx, next)
+		if ok || err != nil {
+			if os.Rename(pending, path) == nil {
+				if ok {
+					return true
+				}
+				r.lastSync.Store(0)
+				r.ownerSnapshot = ownerSnapshot{}
+				return false
+			}
+		}
 	}
+	r.historyBroken = true
 	r.lastSync.Store(0)
+	r.ownerSnapshot = ownerSnapshot{}
 	return false
 }
