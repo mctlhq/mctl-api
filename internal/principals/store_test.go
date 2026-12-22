@@ -647,3 +647,46 @@ func TestActiveHumanIdentities(t *testing.T) {
 	}
 	check(0)
 }
+
+func TestAuthorityGenerations(t *testing.T) {
+	s := newStoreForTest(t)
+	ctx := t.Context()
+	id := auth.Identity{Provider: "zitadel", Issuer: "https://issuer.example", Subject: "verified", Kind: auth.KindHuman}
+	p, err := s.Provision(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := &AuthorityDirectory{pool: s.pool}
+	err = dir.Migrate(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() string {
+		rows, err := dir.ActiveHumanIdentities(ctx, p.ID, id.Provider, id.Issuer)
+		if err != nil || len(rows) != 1 || rows[0].AuthorityGeneration == "" {
+			t.Fatal("missing generation", err)
+		}
+		return rows[0].AuthorityGeneration
+	}
+	exec := func(q string) {
+		if _, err := s.pool.Exec(ctx, q, p.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := get()
+	exec("UPDATE external_identities SET verified_at=now() WHERE principal_id=$1")
+	if err = dir.Migrate(ctx); err != nil || first != get() {
+		t.Fatal("verification or restart broke grant", err)
+	}
+	exec("UPDATE principals SET status='disabled' WHERE id=$1")
+	exec("UPDATE principals SET status='active' WHERE id=$1")
+	next := get()
+	if next == first {
+		t.Fatal("reactivation recovered stale grant")
+	}
+	exec("UPDATE external_identities SET revoked_at=now() WHERE principal_id=$1")
+	exec("UPDATE external_identities SET revoked_at=NULL WHERE principal_id=$1")
+	if get() == next {
+		t.Fatal("relink recovered stale grant")
+	}
+}

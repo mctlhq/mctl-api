@@ -79,6 +79,7 @@ func gitCredentialArgs(repoURL, token string) (args []string, env []string, err 
 // Reader provides read access to the GitOps mono-repo state.
 // It clones the repo locally and refreshes periodically.
 type Reader struct {
+	fullHistory    bool
 	repoURL        string
 	branch         string
 	localPath      string
@@ -503,22 +504,39 @@ func (r *Reader) refresh(ctx context.Context) error {
 		}()
 	}
 
+	depth := []string{"--depth=1"}
+	if r.fullHistory {
+		depth = nil
+	}
 	gitDir := filepath.Join(r.localPath, ".git")
 	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
 		slog.Info("cloning gitops repo", "url", r.repoURL, "branch", r.branch, "path", r.localPath)
 		cloneCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 		defer cancel()
-		cloneArgs := append(append([]string{}, credArgs...), "clone", "--depth=1", "--branch="+r.branch, "--single-branch", cloneURL, r.localPath)
+		cloneArgs := append(append([]string{}, credArgs...), "clone")
+		cloneArgs = append(cloneArgs, depth...)
+		cloneArgs = append(cloneArgs, "--branch="+r.branch, "--single-branch", cloneURL, r.localPath)
 		cmd := exec.CommandContext(cloneCtx, "git", cloneArgs...) //nolint:gosec // args are from trusted config
 		cmd.WaitDelay = gitWaitDelay
 		cmd.Env = append(append(os.Environ(), sshEnv...), credEnv...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("git clone failed: %w\n%s", err, r.redactTokenLocked(bytes.TrimSpace(out)))
 		}
+		if r.fullHistory {
+			if err := r.newHistoryGeneration(); err != nil {
+				return err
+			}
+		}
 		slog.Info("gitops repo cloned successfully")
 	} else {
-		if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), "fetch", "--depth=1", cloneURL, r.branch); err != nil {
+		if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), append(append([]string{"fetch"}, depth...), cloneURL, r.branch)...); err != nil {
 			return fmt.Errorf("git fetch failed: %w", err)
+		}
+		if r.fullHistory {
+			// Do not let a rollback to a prior tenure silently restore grants.
+			if !r.checkMainline(ctx, "FETCH_HEAD") {
+				return errHistory
+			}
 		}
 		if err := r.runGit(ctx, sshEnv, "reset", "--hard", "FETCH_HEAD"); err != nil {
 			return fmt.Errorf("git reset failed: %w", err)
@@ -1146,6 +1164,10 @@ func (r *Reader) readTenant(name string) (*Tenant, error) {
 		return nil, fmt.Errorf("reading %s: %w", valuesPath, err)
 	}
 
+	return parseTenant(data, name, valuesPath)
+}
+
+func parseTenant(data []byte, name, valuesPath string) (*Tenant, error) {
 	var raw struct {
 		Tenant struct {
 			Name         string `yaml:"name"`

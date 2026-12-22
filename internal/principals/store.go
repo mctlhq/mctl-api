@@ -66,14 +66,15 @@ type Principal struct {
 
 // ExternalIdentity is one identity a principal proved.
 type ExternalIdentity struct {
-	ID          string     `json:"id"`
-	PrincipalID string     `json:"principal_id"`
-	Provider    string     `json:"provider"`
-	Issuer      string     `json:"issuer"`
-	Subject     string     `json:"subject"`
-	Display     string     `json:"display"`
-	VerifiedAt  time.Time  `json:"verified_at"`
-	RevokedAt   *time.Time `json:"revoked_at,omitempty"`
+	AuthorityGeneration string     `json:"-"`
+	ID                  string     `json:"id"`
+	PrincipalID         string     `json:"principal_id"`
+	Provider            string     `json:"provider"`
+	Issuer              string     `json:"issuer"`
+	Subject             string     `json:"subject"`
+	Display             string     `json:"display"`
+	VerifiedAt          time.Time  `json:"verified_at"`
+	RevokedAt           *time.Time `json:"revoked_at,omitempty"`
 }
 
 const schema = `
