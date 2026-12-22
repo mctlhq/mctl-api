@@ -82,6 +82,7 @@ func gitCredentialArgs(repoURL, token string) (args []string, env []string, err 
 type Reader struct {
 	fullHistory    bool
 	pendingTip     string
+	retryDiscovery bool
 	ownerScope     func() (string, string)
 	ownerSnapshot  ownerSnapshot
 	historyBroken  bool

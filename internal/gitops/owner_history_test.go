@@ -79,6 +79,8 @@ func TestOwnerSince(t *testing.T) {
 	first := r.head
 	t.Run("refresh timestamp and cached lookup", func(t *testing.T) {
 		cache := &Reader{repoURL: root, branch: git("branch", "--show-current"), localPath: filepath.Join(t.TempDir(), "checkout")}
+		git("branch", "decoy/refs/heads/"+cache.branch, first)
+		git("tag", "other/refs/heads/"+cache.branch, first)
 		var preparing time.Time
 		cache.EnableOwnerHistory(func() (string, string) { preparing = time.Now(); return "labs", pid })
 		for i := 0; i < 2; i++ {
@@ -94,6 +96,9 @@ func TestOwnerSince(t *testing.T) {
 		retryTip := git("commit-tree", git("rev-parse", "HEAD^{tree}"), "-m", "retry", "-p", first)
 		git("branch", "retry", retryTip)
 		cache.branch = "retry"
+		if err := cache.suspendGeneration(); err != nil {
+			t.Fatal(err)
+		}
 		line := retryTip + "\trefs/heads/" + cache.branch
 		if _, err := cache.fetchObservedTip(t.Context(), nil, nil, filepath.Join(t.TempDir(), "missing"), line); err == nil || cache.pendingTip != retryTip {
 			t.Fatal("missing remote did not suspend tip")
@@ -217,8 +222,12 @@ func TestOwnerFetchFailure(t *testing.T) {
 	r.lastSync.Store(1)
 	remote := filepath.Join(t.TempDir(), "unreachable")
 	tip := strings.Repeat("a", 40) + "\trefs/heads/main"
-	if _, err := r.fetchOwnerTip(t.Context(), nil, nil, remote); err == nil || r.LastSync().UnixNano() != 1 {
-		t.Fatal("failed discovery changed freshness")
+	if _, err := r.fetchOwnerTip(t.Context(), nil, nil, remote); err == nil || !r.LastSync().IsZero() || !r.retryDiscovery {
+		t.Fatal("failed discovery left a usable snapshot")
+	}
+	restartedDuringDiscovery := &Reader{localPath: dir, fullHistory: true}
+	if restartedDuringDiscovery.suspendGeneration() == nil {
+		t.Fatal("generation usable after interrupted discovery")
 	}
 	for i := 0; i < 2; i++ {
 		if _, err := r.fetchObservedTip(t.Context(), nil, nil, remote, tip); err == nil || !r.LastSync().IsZero() || r.historyBroken || r.pendingTip == "" {

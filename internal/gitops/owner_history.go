@@ -214,29 +214,47 @@ func (r *Reader) fetchOwnerTip(ctx context.Context, auth, env []string, remote s
 	if r.historyBroken {
 		return "", errHistory
 	}
+	// Fence before Git can observe any remote state. Only this live
+	// reader can retry an empty discovery or a pinned transfer. A restart
+	// cannot reuse the suspended generation, even before stdout is parsed.
+	if !r.retryDiscovery && r.pendingTip == "" && r.suspendGeneration() != nil {
+		return "", errHistory
+	}
+	r.retryDiscovery = false
+	r.lastSync.Store(0)
 	ref := "refs/heads/" + r.branch
 	raw, err := r.gitOutputWith(ctx, auth, env, "ls-remote", "--exit-code", "--refs", remote, ref)
 	if err != nil {
 		var exit *exec.ExitError
-		if (errors.As(err, &exit) && exit.ExitCode() == 2) || strings.Contains(string(raw), ref) {
-			if r.pendingTip == "" {
-				_ = r.suspendGeneration()
-			}
+		if (errors.As(err, &exit) && exit.ExitCode() == 2) || len(raw) != 0 {
 			r.breakHistory()
+		} else {
+			r.retryDiscovery = true
 		}
 		return "", errHistory
 	}
-	return r.fetchObservedTip(ctx, auth, env, remote, strings.TrimSpace(string(raw)))
+	// ls-remote patterns match ref tails. Select exactly one full branch
+	// name so an unrelated branch or tag cannot shadow the tracked ref.
+	line := ""
+	for _, entry := range strings.Split(string(raw), "\n") {
+		_, name, ok := strings.Cut(entry, "\t")
+		if !ok || name != ref {
+			continue
+		}
+		if line != "" {
+			r.breakHistory()
+			return "", errHistory
+		}
+		line = entry
+	}
+	return r.fetchObservedTip(ctx, auth, env, remote, line)
 }
 
 func (r *Reader) fetchObservedTip(ctx context.Context, auth, env []string, remote, line string) (string, error) {
 	if r.historyBroken {
 		return "", errHistory
 	}
-	if r.pendingTip == "" && r.suspendGeneration() != nil {
-		return "", errHistory
-	}
-	r.lastSync.Store(0)
+	r.retryDiscovery = false
 	tip, ref, ok := strings.Cut(line, "\t")
 	if !ok || ref != "refs/heads/"+r.branch || len(tip) != 40 || strings.Trim(tip, "0123456789abcdef") != "" || (r.pendingTip != "" && r.pendingTip != tip) {
 		r.breakHistory()
