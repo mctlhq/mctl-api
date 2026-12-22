@@ -70,7 +70,8 @@ pages:
 			}
 			t, err := parseTenant(data, tenant, path)
 			if err != nil || t.PrincipalKeysErr() != nil {
-				break pages
+				// Unknown history cannot establish a new owner tenure.
+				return "", errHistory
 			}
 			roles, owns := t.memberRolesFor(tenant, matchPrincipal(principal))
 			if !owns || len(roles) != 1 || len(roles[0]) != 1 || roles[0][0] != "owner" {

@@ -109,6 +109,19 @@ func TestOwnerSince(t *testing.T) {
 	}
 	write("owner", "owner")
 	check(r.head)
+	for _, invalid := range []string{"tenant: [", "tenant:\n  name: labs\n  members:\n    - principalId: invalid\n      role: owner\n"} {
+		if err := os.WriteFile(path, []byte(invalid), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", ".")
+		git("commit", "-m", "unverifiable owner history")
+		write("owner", "owner")
+		check("")
+		// Only an explicit, valid interruption can establish a new tenure.
+		write("member", "owner")
+		write("owner", "owner")
+		check(r.head)
+	}
 	if err := os.WriteFile(filepath.Join(root, ".git", "shallow"), []byte(r.head+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
