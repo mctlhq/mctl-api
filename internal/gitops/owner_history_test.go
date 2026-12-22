@@ -89,11 +89,23 @@ func TestOwnerSince(t *testing.T) {
 				t.Fatal("history walk extended freshness")
 			}
 		}
+		// Use an object absent from the clone. Git can satisfy a fetch
+		// for an existing SHA without contacting the remote.
+		retryTip := git("commit-tree", git("rev-parse", "HEAD^{tree}"), "-m", "retry", "-p", first)
+		git("branch", "retry", retryTip)
+		cache.branch = "retry"
+		line := retryTip + "\trefs/heads/" + cache.branch
+		if _, err := cache.fetchObservedTip(t.Context(), nil, nil, filepath.Join(t.TempDir(), "missing"), line); err == nil || cache.pendingTip != retryTip {
+			t.Fatal("missing remote did not suspend tip")
+		}
+		if err := cache.refresh(t.Context()); err != nil || cache.pendingTip != "" || cache.LastSync().IsZero() {
+			t.Fatalf("same tip retry failed: %v", err)
+		}
 		t.Setenv("PATH", t.TempDir())
-		if _, err := cache.OwnerSince(t.Context(), first, "labs", pid); err != nil {
+		if _, err := cache.OwnerSince(t.Context(), retryTip, "labs", pid); err != nil {
 			t.Fatal("lookup required git")
 		}
-		if _, err := cache.OwnerSince(t.Context(), first, "other", pid); err == nil {
+		if _, err := cache.OwnerSince(t.Context(), retryTip, "other", pid); err == nil {
 			t.Fatal("cross-tenant lookup")
 		}
 	})
@@ -198,30 +210,26 @@ func TestOwnerFetchFailure(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, ".git"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	r := &Reader{localPath: dir, fullHistory: true, head: "initial"}
+	r := &Reader{localPath: dir, fullHistory: true, head: "initial", branch: "main"}
 	if err := r.newHistoryGeneration(); err != nil {
 		t.Fatal(err)
 	}
 	r.lastSync.Store(1)
-	for _, tip := range []string{"", "partial"} {
-		if err := r.beginOwnerFetch(); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, ".git", "FETCH_HEAD"), []byte(tip), 0600); err != nil {
-			t.Fatal(err)
-		}
-		err := r.recoverOwnerFetch()
-		if tip == "" {
-			rev, syncAt, e := r.OwnerRevision()
-			if err != nil || e != nil || rev != "initial" || syncAt.UnixNano() != 1 {
-				t.Fatal("network failure changed freshness")
-			}
-		} else if err == nil || !r.LastSync().IsZero() {
-			t.Fatal("partial fetch revived grants")
+	remote := filepath.Join(t.TempDir(), "unreachable")
+	tip := strings.Repeat("a", 40) + "\trefs/heads/main"
+	if _, err := r.fetchOwnerTip(t.Context(), nil, nil, remote); err == nil || r.LastSync().UnixNano() != 1 {
+		t.Fatal("failed discovery changed freshness")
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := r.fetchObservedTip(t.Context(), nil, nil, remote, tip); err == nil || !r.LastSync().IsZero() || r.historyBroken || r.pendingTip == "" {
+			t.Fatal("failed transfer forgot observed tip")
 		}
 	}
+	if _, err := r.fetchObservedTip(t.Context(), nil, nil, remote, strings.Repeat("b", 40)+"\trefs/heads/main"); err == nil || !r.historyBroken {
+		t.Fatal("replaced pending tip")
+	}
 	restarted := &Reader{localPath: dir, fullHistory: true}
-	if restarted.beginOwnerFetch() == nil {
+	if restarted.suspendGeneration() == nil {
 		t.Fatal("reused an interrupted generation")
 	}
 }

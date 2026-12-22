@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/url"
@@ -80,6 +81,7 @@ func gitCredentialArgs(repoURL, token string) (args []string, env []string, err 
 // It clones the repo locally and refreshes periodically.
 type Reader struct {
 	fullHistory    bool
+	pendingTip     string
 	ownerScope     func() (string, string)
 	ownerSnapshot  ownerSnapshot
 	historyBroken  bool
@@ -533,26 +535,24 @@ func (r *Reader) refresh(ctx context.Context) error {
 		}
 		slog.Info("gitops repo cloned successfully")
 	} else {
-		if r.fullHistory && r.beginOwnerFetch() != nil {
-			return errHistory
-		}
-		if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), append(append([]string{"fetch"}, depth...), cloneURL, r.branch)...); err != nil {
-			// A failed command may already have observed a new tip.
-			if r.fullHistory && r.recoverOwnerFetch() != nil {
+		target := "FETCH_HEAD"
+		env := append(append([]string{}, sshEnv...), credEnv...)
+		if r.fullHistory {
+			tip, err := r.fetchOwnerTip(ctx, credArgs, env, cloneURL)
+			if err != nil {
+				return err
+			}
+			target = tip
+			if !r.checkMainline(ctx, target) {
 				return errHistory
 			}
+		} else if _, err := r.gitOutputWith(ctx, credArgs, env, append(append([]string{"fetch"}, depth...), cloneURL, r.branch)...); err != nil {
 			return fmt.Errorf("git fetch failed: %w", err)
 		}
-		if r.fullHistory {
-			// Do not let a rollback to a prior tenure silently restore grants.
-			if !r.checkMainline(ctx, "FETCH_HEAD") {
-				return errHistory
-			}
-		}
-		if err := r.runGit(ctx, sshEnv, "reset", "--hard", "FETCH_HEAD"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "reset", "--hard", target); err != nil {
 			return fmt.Errorf("git reset failed: %w", err)
 		}
-		if err := r.runGit(ctx, sshEnv, "checkout", "-B", r.branch, "FETCH_HEAD"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "checkout", "-B", r.branch, target); err != nil {
 			return fmt.Errorf("git checkout failed: %w", err)
 		}
 		if err := r.runGit(ctx, sshEnv, "clean", "-fd"); err != nil {
@@ -725,7 +725,15 @@ func (r *Reader) gitOutputWith(ctx context.Context, preArgs, extraEnv []string, 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // args are from trusted config
 	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = append(os.Environ(), extraEnv...)
-	out, err := cmd.CombinedOutput()
+	var out []byte
+	var err error
+	if r.fullHistory && len(args) > 0 && args[0] == "ls-remote" {
+		// Only stdout is branch data. A transport warning is not a tip.
+		cmd.Stderr = io.Discard
+		out, err = cmd.Output()
+	} else {
+		out, err = cmd.CombinedOutput()
+	}
 	// Redact the slice itself, not just the error string built from it.
 	// Redacting only inside fmt.Errorf makes the guarantee depend on every
 	// caller agreeing to ignore the []byte on the error path — true of both

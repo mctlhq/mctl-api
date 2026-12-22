@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -206,24 +207,45 @@ func (r *Reader) OwnerRevision() (string, time.Time, error) {
 	return rev, r.LastSync(), nil
 }
 
-func (r *Reader) beginOwnerFetch() error {
-	if err := r.suspendGeneration(); err != nil {
-		return err
+// Discover a single branch tip separately. A failed object transfer must
+// never forget a tip, even if Git has not written FETCH_HEAD. Retry only
+// the same object, with the generation suspended until checkout completes.
+func (r *Reader) fetchOwnerTip(ctx context.Context, auth, env []string, remote string) (string, error) {
+	if r.historyBroken {
+		return "", errHistory
 	}
-	if err := os.Remove(filepath.Join(r.localPath, ".git", "FETCH_HEAD")); err != nil && !errors.Is(err, os.ErrNotExist) {
-		r.breakHistory()
-		return errHistory
+	ref := "refs/heads/" + r.branch
+	raw, err := r.gitOutputWith(ctx, auth, env, "ls-remote", "--exit-code", "--refs", remote, ref)
+	if err != nil {
+		var exit *exec.ExitError
+		if (errors.As(err, &exit) && exit.ExitCode() == 2) || strings.Contains(string(raw), ref) {
+			if r.pendingTip == "" {
+				_ = r.suspendGeneration()
+			}
+			r.breakHistory()
+		}
+		return "", errHistory
 	}
-	return nil
+	return r.fetchObservedTip(ctx, auth, env, remote, strings.TrimSpace(string(raw)))
 }
 
-// Only an empty or absent fresh FETCH_HEAD proves no tip was recorded.
-// Any partial write or inspection failure leaves the generation suspended.
-func (r *Reader) recoverOwnerFetch() error {
-	st, err := os.Lstat(filepath.Join(r.localPath, ".git", "FETCH_HEAD"))
-	if errors.Is(err, os.ErrNotExist) || (err == nil && st.Mode().IsRegular() && st.Size() == 0) {
-		return r.resumeGeneration()
+func (r *Reader) fetchObservedTip(ctx context.Context, auth, env []string, remote, line string) (string, error) {
+	if r.historyBroken {
+		return "", errHistory
 	}
-	r.breakHistory()
-	return errHistory
+	if r.pendingTip == "" && r.suspendGeneration() != nil {
+		return "", errHistory
+	}
+	r.lastSync.Store(0)
+	tip, ref, ok := strings.Cut(line, "\t")
+	if !ok || ref != "refs/heads/"+r.branch || len(tip) != 40 || strings.Trim(tip, "0123456789abcdef") != "" || (r.pendingTip != "" && r.pendingTip != tip) {
+		r.breakHistory()
+		return "", errHistory
+	}
+	r.pendingTip = tip
+	if _, err := r.gitOutputWith(ctx, auth, env, "fetch", "--no-tags", "--no-write-fetch-head", remote, tip); err != nil {
+		return "", errHistory
+	}
+	r.pendingTip = ""
+	return tip, nil
 }
