@@ -98,6 +98,36 @@ func TestOwnerSince(t *testing.T) {
 		}
 	})
 	check(first)
+	t.Run("failed reset followed by rollback", func(t *testing.T) {
+		branch := git("branch", "--show-current")
+		dir := filepath.Join(t.TempDir(), "checkout")
+		open := func() *Reader {
+			cache := &Reader{repoURL: root, branch: branch, localPath: dir}
+			cache.EnableOwnerHistory(func() (string, string) { return "labs", pid })
+			return cache
+		}
+		cache := open()
+		if err := cache.refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		write("member", "owner")
+		lock := filepath.Join(dir, ".git", "index.lock")
+		if err := os.WriteFile(lock, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.refresh(t.Context()); err == nil || !strings.Contains(err.Error(), "reset failed") || !cache.LastSync().IsZero() {
+			t.Fatalf("failed reset was not fenced: %v", err)
+		}
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+		git("reset", "--hard", first)
+		r.head = first
+		restarted := open()
+		if err := restarted.refresh(t.Context()); err == nil || !restarted.LastSync().IsZero() {
+			t.Fatal("old generation survived rollback")
+		}
+	})
 	write("owner", "owner")
 	check(first)
 	for i := 0; i < 65; i++ {
@@ -145,7 +175,7 @@ func TestOwnerSince(t *testing.T) {
 		check(r.head)
 	}
 	r.lastSync.Store(1)
-	if r.checkMainline(t.Context(), first) || !r.LastSync().IsZero() || r.checkMainline(t.Context(), r.head) {
+	if r.suspendGeneration() != nil || r.checkMainline(t.Context(), first) || !r.LastSync().IsZero() || r.checkMainline(t.Context(), r.head) {
 		t.Fatal("rollback accepted")
 	}
 	check("")

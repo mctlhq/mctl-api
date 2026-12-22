@@ -154,27 +154,38 @@ func (r *Reader) continuesMainline(ctx context.Context, next string) (bool, erro
 	return false, nil
 }
 
-// Move the generation out of service BEFORE checking continuity. A crash,
-// failed restore or confirmed rewrite leaves no usable generation on restart.
-// Only a fresh checkout can recover an interrupted generation with a new ID.
-func (r *Reader) checkMainline(ctx context.Context, next string) bool {
+// Suspend the generation before fetch. An interrupted successful fetch,
+// rewrite, or failed checkout must not be forgotten after a restart.
+func (r *Reader) suspendGeneration() error {
 	path := filepath.Join(r.localPath, ".git", "owner-generation")
-	pending := path + ".checking"
-	if !r.historyBroken && os.Rename(path, pending) == nil {
-		ok, err := r.continuesMainline(ctx, next)
-		if ok || err != nil {
-			if os.Rename(pending, path) == nil {
-				if ok {
-					return true
-				}
-				r.lastSync.Store(0)
-				r.ownerSnapshot = ownerSnapshot{}
-				return false
-			}
-		}
+	if r.historyBroken || os.Rename(path, path+".checking") != nil {
+		r.breakHistory()
+		return errHistory
 	}
+	return nil
+}
+
+func (r *Reader) resumeGeneration() error {
+	path := filepath.Join(r.localPath, ".git", "owner-generation")
+	if r.historyBroken || os.Rename(path+".checking", path) != nil {
+		r.breakHistory()
+		return errHistory
+	}
+	return nil
+}
+
+func (r *Reader) breakHistory() {
 	r.historyBroken = true
 	r.lastSync.Store(0)
 	r.ownerSnapshot = ownerSnapshot{}
-	return false
+}
+
+func (r *Reader) checkMainline(ctx context.Context, next string) bool {
+	ok, err := r.continuesMainline(ctx, next)
+	if !ok || err != nil || r.historyBroken {
+		r.breakHistory()
+		return false
+	}
+	r.lastSync.Store(0)
+	return true
 }
