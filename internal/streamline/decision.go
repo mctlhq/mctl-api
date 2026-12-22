@@ -24,6 +24,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/gitops"
 	"github.com/mctlhq/mctl-api/internal/principals"
 )
@@ -149,7 +150,8 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 		return Decision{}, ErrDenied
 	}
 	var link string
-	for _, id := range ids {
+	for i := range ids {
+		id := &ids[i]
 		if id.RevokedAt != nil || id.Provider != "zitadel" || id.Issuer != issuer {
 			continue
 		}
@@ -163,7 +165,7 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 		return Decision{}, ErrDenied
 	}
 	p, err := g.Directory.Get(ctx, e.Principal)
-	if err != nil || p == nil || p.ID != e.Principal || p.Kind != "human" || p.Status != principals.StatusActive {
+	if err != nil || p == nil || p.ID != e.Principal || p.Kind != auth.KindHuman || p.Status != principals.StatusActive {
 		return Decision{}, ErrDenied
 	}
 	endRev, err := g.Memberships.Revision()
