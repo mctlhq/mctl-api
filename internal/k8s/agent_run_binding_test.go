@@ -116,7 +116,7 @@ func TestAgentRunBinder_BindsARunningInvestigatePod(t *testing.T) {
 		t.Fatalf("Bind: %v", err)
 	}
 	if got.Agent != "issue-investigator" || got.Scope != "investigate" || got.ExecutionID != "we_run1" ||
-		got.Pod != testPod || got.Workflow != testWF || got.ServiceAccount != testSA {
+		got.PodUID != testPodUID || got.WorkflowUID != testWFUID || got.Pod != testPod || got.Workflow != testWF || got.ServiceAccount != testSA {
 		t.Errorf("binding = %+v", got)
 	}
 	if want := time.Date(2026, 10, 22, 12, 0, 0, 0, time.UTC); !got.Deadline.Equal(want) {
