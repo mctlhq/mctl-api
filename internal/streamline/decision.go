@@ -24,7 +24,6 @@ import (
 	"errors"
 	"time"
 
-	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/gitops"
 	"github.com/mctlhq/mctl-api/internal/principals"
 )
@@ -48,7 +47,7 @@ type Device struct {
 type Enrollment struct {
 	Principal, Tenant, Installation, Generation string
 	ClientID, Binding, Permission               string
-	CanConnect                                  bool
+	CanConnect, InstallationActive              bool
 	Until                                       time.Time
 	Devices                                     map[string]Device
 }
@@ -82,8 +81,7 @@ type Decision struct {
 }
 
 type Directory interface {
-	Get(context.Context, string) (*principals.Principal, error)
-	Identities(context.Context, string) ([]principals.ExternalIdentity, error)
+	ActiveHumanIdentities(context.Context, string, string, string) ([]principals.ExternalIdentity, error)
 }
 type Memberships interface {
 	LastSync() time.Time
@@ -113,7 +111,7 @@ func fingerprint(s string) string {
 
 func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 	start := g.clock()
-	if g.Directory == nil || g.Memberships == nil || ctx.Err() != nil || !e.CanConnect || e.Tenant != "labs" || !gitops.ValidPrincipalID(e.Principal) ||
+	if g.Directory == nil || g.Memberships == nil || ctx.Err() != nil || !e.InstallationActive || !e.CanConnect || e.Tenant != "labs" || !gitops.ValidPrincipalID(e.Principal) ||
 		e.Generation == "" || e.Installation == "" || e.Binding == "" || e.ClientID == "" || (e.Permission != "bridge:read" && e.Permission != "bridge:full") ||
 		!start.Before(e.Until) || e.Until.After(start.Add(365*24*time.Hour)) || len(e.Devices) == 0 || len(e.Devices) > 2 {
 		return Decision{}, ErrDenied
@@ -145,29 +143,17 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 	if err != nil || len(roles) != 1 || len(roles[0]) != 1 || roles[0][0] != "owner" {
 		return Decision{}, ErrDenied
 	}
-	ids, err := g.Directory.Identities(ctx, e.Principal)
-	if err != nil {
+	ids, err := g.Directory.ActiveHumanIdentities(ctx, e.Principal, "zitadel", issuer)
+	if err != nil || len(ids) != 1 {
 		return Decision{}, ErrDenied
 	}
-	var link string
-	for i := range ids {
-		id := &ids[i]
-		if id.RevokedAt != nil || id.Provider != "zitadel" || id.Issuer != issuer {
-			continue
-		}
-		if link != "" || id.ID == "" || id.Subject == "" || id.PrincipalID != e.Principal || id.VerifiedAt.IsZero() || id.VerifiedAt.After(start) ||
-			fingerprint(issuer+"\n"+e.ClientID+"\n"+id.Subject) != e.Binding {
-			return Decision{}, ErrDenied
-		}
-		link = id.ID
-	}
-	if link == "" {
+	id := &ids[0]
+	if id.RevokedAt != nil || id.Provider != "zitadel" || id.Issuer != issuer ||
+		id.ID == "" || id.Subject == "" || id.PrincipalID != e.Principal || id.VerifiedAt.IsZero() || id.VerifiedAt.After(start) ||
+		fingerprint(issuer+"\n"+e.ClientID+"\n"+id.Subject) != e.Binding {
 		return Decision{}, ErrDenied
 	}
-	p, err := g.Directory.Get(ctx, e.Principal)
-	if err != nil || p == nil || p.ID != e.Principal || p.Kind != auth.KindHuman || p.Status != principals.StatusActive {
-		return Decision{}, ErrDenied
-	}
+	link := id.ID
 	endRev, err := g.Memberships.Revision()
 	end := g.clock()
 	if err != nil || endRev != rev || ctx.Err() != nil || end.Before(start) || end.Unix() >= deadline {

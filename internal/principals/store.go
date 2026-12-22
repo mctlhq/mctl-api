@@ -335,6 +335,19 @@ func (s *Store) Get(ctx context.Context, id string) (*Principal, error) {
 	return scanPrincipal(s.pool.QueryRow(ctx, `SELECT `+principalColumns+` FROM principals p WHERE p.id=$1`, id))
 }
 
+// ActiveHumanIdentities reads at most two matches to detect ambiguity. It checks link eligibility and principal state in the
+// same SQL snapshot. An empty result must not authorize a connection.
+func (s *Store) ActiveHumanIdentities(ctx context.Context, principalID, provider, issuer string) ([]ExternalIdentity, error) {
+	rows, err := s.pool.Query(ctx, `SELECT x.id, x.principal_id, x.provider, x.issuer, x.subject, x.display, x.verified_at, x.revoked_at
+ FROM external_identities x JOIN principals p ON p.id=x.principal_id
+ WHERE x.principal_id=$1 AND x.provider=$2 AND x.issuer=$3 AND x.revoked_at IS NULL
+ AND p.status=$4 AND p.kind=$5 LIMIT 2`, principalID, provider, issuer, StatusActive, auth.KindHuman)
+	if err != nil {
+		return nil, err
+	}
+	return scanIdentities(rows)
+}
+
 // Identities lists a principal's external identities, oldest first.
 func (s *Store) Identities(ctx context.Context, principalID string) ([]ExternalIdentity, error) {
 	rows, err := s.pool.Query(ctx, `SELECT id, principal_id, provider, issuer, subject, display, verified_at, revoked_at
@@ -342,6 +355,10 @@ func (s *Store) Identities(ctx context.Context, principalID string) ([]ExternalI
 	if err != nil {
 		return nil, err
 	}
+	return scanIdentities(rows)
+}
+
+func scanIdentities(rows pgx.Rows) ([]ExternalIdentity, error) {
 	defer rows.Close()
 	out := []ExternalIdentity{}
 	for rows.Next() {

@@ -34,10 +34,10 @@ type directory struct {
 	change    bool
 }
 
-func (d *directory) Get(context.Context, string) (*principals.Principal, error) {
-	return &d.principal, nil
-}
-func (d *directory) Identities(context.Context, string) ([]principals.ExternalIdentity, error) {
+func (d *directory) ActiveHumanIdentities(_ context.Context, pid, provider, iss string) ([]principals.ExternalIdentity, error) {
+	if d.principal.ID != pid || d.principal.Status != "active" || d.principal.Kind != "human" || provider != "zitadel" || iss != issuer {
+		return nil, nil
+	}
 	return d.ids, nil
 }
 func (d *directory) MemberRolesForPrincipal(tenant, pid string) ([][]string, error) {
@@ -61,7 +61,7 @@ func fixture() (Gate, *directory, Enrollment) {
 	d := &directory{principal: principals.Principal{ID: pid, Kind: "human", Status: "active"},
 		ids:   []principals.ExternalIdentity{{ID: "identity1", PrincipalID: pid, Issuer: issuer, Provider: "zitadel", VerifiedAt: now.Add(-time.Hour), Subject: "private-subject"}},
 		roles: [][]string{{"owner"}}, sync: now.Add(-time.Minute)}
-	e := Enrollment{Principal: pid, Tenant: "labs", Installation: "home", Generation: "policy1", ClientID: "pilot", Binding: fingerprint(issuer + "\npilot\nprivate-subject"), Permission: "bridge:full", CanConnect: true, Until: now.Add(time.Hour),
+	e := Enrollment{Principal: pid, Tenant: "labs", Installation: "home", Generation: "policy1", ClientID: "pilot", Binding: fingerprint(issuer + "\npilot\nprivate-subject"), Permission: "bridge:full", CanConnect: true, InstallationActive: true, Until: now.Add(time.Hour),
 		Devices: map[string]Device{chatGPT: {Key: [32]byte{1}, Generation: "g1"}, claude: {Key: [32]byte{2}, Generation: "g2"}}}
 	return Gate{Directory: d, Memberships: d, now: func() time.Time { return now }}, d, e
 }
@@ -95,21 +95,22 @@ func TestDecision(t *testing.T) {
 
 func TestDeny(t *testing.T) {
 	for name, mutate := range map[string]func(*directory, *Enrollment){
-		"wrong tenant":         func(_ *directory, e *Enrollment) { e.Tenant = "other" },
-		"missing installation": func(_ *directory, e *Enrollment) { e.Installation = "" },
-		"role alone":           func(_ *directory, e *Enrollment) { e.CanConnect = false },
-		"no owner":             func(d *directory, _ *Enrollment) { d.roles = [][]string{{"member"}} },
-		"ambiguous":            func(d *directory, _ *Enrollment) { d.roles = append(d.roles, d.roles[0]) },
-		"stale":                func(d *directory, _ *Enrollment) { d.sync = d.sync.Add(-time.Minute) },
-		"revision":             func(d *directory, _ *Enrollment) { d.change = true },
-		"unlinked":             func(d *directory, _ *Enrollment) { d.ids[0].RevokedAt = &d.sync },
-		"duplicate":            func(d *directory, _ *Enrollment) { d.ids = append(d.ids, d.ids[0]) },
-		"subject":              func(d *directory, _ *Enrollment) { d.ids[0].Subject = "other" },
-		"disabled":             func(d *directory, _ *Enrollment) { d.principal.Status = "disabled" },
-		"service":              func(d *directory, _ *Enrollment) { d.principal.Kind = "service" },
-		"expired":              func(d *directory, e *Enrollment) { e.Until = d.sync },
-		"shared key":           func(_ *directory, e *Enrollment) { e.Devices[claude] = e.Devices[chatGPT] },
-		"missing generation":   func(_ *directory, e *Enrollment) { e.Generation = "" },
+		"wrong tenant":          func(_ *directory, e *Enrollment) { e.Tenant = "other" },
+		"inactive installation": func(_ *directory, e *Enrollment) { e.InstallationActive = false },
+		"missing installation":  func(_ *directory, e *Enrollment) { e.Installation = "" },
+		"role alone":            func(_ *directory, e *Enrollment) { e.CanConnect = false },
+		"no owner":              func(d *directory, _ *Enrollment) { d.roles = [][]string{{"member"}} },
+		"ambiguous":             func(d *directory, _ *Enrollment) { d.roles = append(d.roles, d.roles[0]) },
+		"stale":                 func(d *directory, _ *Enrollment) { d.sync = d.sync.Add(-time.Minute) },
+		"revision":              func(d *directory, _ *Enrollment) { d.change = true },
+		"unlinked":              func(d *directory, _ *Enrollment) { d.ids[0].RevokedAt = &d.sync },
+		"duplicate":             func(d *directory, _ *Enrollment) { d.ids = append(d.ids, d.ids[0]) },
+		"subject":               func(d *directory, _ *Enrollment) { d.ids[0].Subject = "other" },
+		"disabled":              func(d *directory, _ *Enrollment) { d.principal.Status = "disabled" },
+		"service":               func(d *directory, _ *Enrollment) { d.principal.Kind = "service" },
+		"expired":               func(d *directory, e *Enrollment) { e.Until = d.sync },
+		"shared key":            func(_ *directory, e *Enrollment) { e.Devices[claude] = e.Devices[chatGPT] },
+		"missing generation":    func(_ *directory, e *Enrollment) { e.Generation = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			g, d, e := fixture()

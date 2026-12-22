@@ -618,3 +618,32 @@ func TestPrincipalSurfaceLinkMirrorsToItsPrincipal(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveHumanIdentities(t *testing.T) {
+	s := newStoreForTest(t)
+	ctx := t.Context()
+	id := auth.Identity{Provider: "zitadel", Issuer: "https://issuer.example", Subject: "verified", Kind: auth.KindHuman}
+	p, err := s.Provision(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(want int) {
+		t.Helper()
+		rows, err := s.ActiveHumanIdentities(ctx, p.ID, id.Provider, id.Issuer)
+		if err != nil || len(rows) != want {
+			t.Fatalf("identities %d want %d: %v", len(rows), want, err)
+		}
+	}
+	check(1)
+	if err = s.SetStatus(ctx, p.ID, StatusDisabled); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+	if _, err = s.pool.Exec(ctx, "UPDATE external_identities SET revoked_at=now() WHERE principal_id=$1", p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.SetStatus(ctx, p.ID, StatusActive); err != nil {
+		t.Fatal(err)
+	}
+	check(0)
+}
