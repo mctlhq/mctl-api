@@ -2090,3 +2090,36 @@ func TestRefreshKeepsNonEmptyDirectoryThatIsNotACheckout(t *testing.T) {
 		t.Fatalf(".git was created: %v", err)
 	}
 }
+
+// The unborn branch git init picks must not stand in the way of the configured
+// one: with a default of master, refs/heads/master blocks master/release.
+func TestRefreshBranchUnderGitDefaultBranchName(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "init.defaultBranch")
+	t.Setenv("GIT_CONFIG_VALUE_0", "master")
+
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	runGit(t, root, "init", "--bare", remote)
+	runGit(t, root, "clone", remote, work)
+	runGit(t, work, "checkout", "-b", "master/release")
+	runGit(t, work, "config", "user.email", "test@example.com")
+	runGit(t, work, "config", "user.name", "Test User")
+	writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+	commitAll(t, work, "release content")
+	runGit(t, work, "push", "origin", "refs/heads/master/release")
+
+	r := &Reader{repoURL: remote, branch: "master/release", localPath: filepath.Join(root, "cache")}
+	for _, sync := range []string{"first", "second"} {
+		if err := r.refresh(context.Background()); err != nil {
+			t.Fatalf("%s refresh: %v", sync, err)
+		}
+	}
+	if _, err := r.GetTenant("alpha"); err != nil {
+		t.Fatalf("GetTenant(alpha): %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, r.localPath, "symbolic-ref", "HEAD")); got != "refs/heads/master/release" {
+		t.Fatalf("HEAD = %q", got)
+	}
+}

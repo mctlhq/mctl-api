@@ -587,7 +587,9 @@ func (r *Reader) initCheckout(ctx context.Context, sshEnv []string) (discard fun
 			slog.Error("could not remove the incomplete gitops checkout", "path", r.localPath, "error", err)
 		}
 	}
-	err = r.runGit(ctx, sshEnv, "init", "--quiet")
+	// The unborn branch is the configured one: git's own default could be a
+	// prefix of it (master for master/release), which blocks the checkout.
+	err = r.runGit(ctx, sshEnv, "init", "--quiet", "--initial-branch="+r.branch)
 	if err == nil {
 		err = r.runGit(ctx, sshEnv, "remote", "add", "origin", r.repoURL)
 	}
