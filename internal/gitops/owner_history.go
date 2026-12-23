@@ -139,6 +139,46 @@ func (r *Reader) newHistoryGeneration() error {
 	return os.WriteFile(filepath.Join(r.localPath, ".git", "owner-generation"), []byte(rand.Text()), 0600)
 }
 
+// A checkout with neither file never received a generation: its clone was
+// killed or rejected. No grant can depend on it, so it is safe to discard. A
+// suspended generation keeps the latch.
+func (r *Reader) neverAdopted() (bool, error) {
+	path := filepath.Join(r.localPath, ".git", "owner-generation")
+	for _, p := range []string{path, path + ".checking"} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// Empty the checkout but keep the directory: it may be a volume mount.
+func (r *Reader) emptyCheckout() error {
+	entries, err := os.ReadDir(r.localPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.Join(errHistory, err)
+	}
+	for _, e := range entries {
+		if err := os.RemoveAll(filepath.Join(r.localPath, e.Name())); err != nil {
+			return errors.Join(errHistory, err)
+		}
+	}
+	return nil
+}
+
+// clone --branch falls back to a tag of the same name and detaches HEAD, so
+// check what was checked out before issuing a generation.
+func (r *Reader) requireClonedBranch(ctx context.Context) error {
+	head, err := r.gitOutput(ctx, nil, "symbolic-ref", "--quiet", "HEAD")
+	if err == nil && strings.TrimSpace(string(head)) == "refs/heads/"+r.branch {
+		return nil
+	}
+	return errHistory
+}
+
 // Refuse a rewrite even when the previous tip is a secondary merge parent.
 // Bound a catch-up to 4096 first-parent steps per operator recovery window.
 func (r *Reader) continuesMainline(ctx context.Context, next string) (bool, error) {

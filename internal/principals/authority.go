@@ -46,6 +46,38 @@ CREATE TRIGGER identity_authority_change BEFORE UPDATE ON external_identities FO
  WHEN ((OLD.id,OLD.principal_id,OLD.provider,OLD.issuer,OLD.subject,OLD.revoked_at)
  IS DISTINCT FROM (NEW.id,NEW.principal_id,NEW.provider,NEW.issuer,NEW.subject,NEW.revoked_at))
  EXECUTE FUNCTION rotate_authority_generation();
+-- A grant requires exactly one live identity per principal, provider and
+-- issuer. Adding or removing a sibling must change the others' generation,
+-- or removing it again would restore the earlier grant. Only the provider the
+-- gate reads is covered: rotating sibling surface links would let two
+-- concurrent revocations deadlock.
+CREATE OR REPLACE FUNCTION rotate_sibling_authority_generation() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ -- Nested: OLD is unassigned on INSERT and NEW on DELETE.
+ IF TG_OP <> 'INSERT' THEN
+  IF OLD.provider = 'zitadel' THEN
+   UPDATE external_identities SET authority_generation = gen_random_uuid()
+   WHERE principal_id = OLD.principal_id AND provider = OLD.provider AND issuer = OLD.issuer AND id <> OLD.id;
+  END IF;
+ END IF;
+ IF TG_OP <> 'DELETE' THEN
+  IF NEW.provider = 'zitadel' THEN
+   UPDATE external_identities SET authority_generation = gen_random_uuid()
+   WHERE principal_id = NEW.principal_id AND provider = NEW.provider AND issuer = NEW.issuer AND id <> NEW.id;
+  END IF;
+ END IF;
+ RETURN NULL;
+END
+$$;
+DROP TRIGGER IF EXISTS identity_sibling_membership ON external_identities;
+CREATE TRIGGER identity_sibling_membership AFTER INSERT OR DELETE ON external_identities FOR EACH ROW
+ EXECUTE FUNCTION rotate_sibling_authority_generation();
+-- The WHEN clause also stops the sibling update above from recursing.
+DROP TRIGGER IF EXISTS identity_sibling_change ON external_identities;
+CREATE TRIGGER identity_sibling_change AFTER UPDATE ON external_identities FOR EACH ROW
+ WHEN ((OLD.id,OLD.principal_id,OLD.provider,OLD.issuer,OLD.subject,OLD.revoked_at)
+ IS DISTINCT FROM (NEW.id,NEW.principal_id,NEW.provider,NEW.issuer,NEW.subject,NEW.revoked_at))
+ EXECUTE FUNCTION rotate_sibling_authority_generation();
 `
 
 // OpenAuthority does not create tables or run migrations. The listener

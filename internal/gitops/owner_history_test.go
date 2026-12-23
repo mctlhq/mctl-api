@@ -210,6 +210,51 @@ func TestOwnerSince(t *testing.T) {
 	check("")
 }
 
+// git clone --branch accepts a tag when no branch has that name.
+func TestOwnerCloneRejectsTag(t *testing.T) {
+	remote := t.TempDir()
+	git := func(args ...string) {
+		cmd := exec.CommandContext(t.Context(), "git", "-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false")
+		cmd.Dir = remote
+		cmd.Args = append(cmd.Args, args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("fixture: %v %s", err, out)
+		}
+	}
+	git("init", "--initial-branch=other")
+	if err := os.WriteFile(filepath.Join(remote, "file"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "file")
+	git("commit", "-m", "seed")
+	git("tag", "main")
+	r := &Reader{repoURL: remote, branch: "main", localPath: filepath.Join(t.TempDir(), "checkout")}
+	r.EnableOwnerHistory(func() (string, string) { return "labs", "prn_00000000000000000000000001" })
+	for i := 0; i < 2; i++ {
+		if err := r.refresh(t.Context()); err == nil || !r.LastSync().IsZero() {
+			t.Fatalf("tag accepted as branch: %v", err)
+		}
+	}
+	// A killed clone, or a partly removed one, leaves files and no generation.
+	if err := os.MkdirAll(filepath.Join(r.localPath, "leftover"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Once the branch exists the same checkout path recovers on its own.
+	git("branch", "main")
+	if err := r.refresh(t.Context()); err != nil || r.LastSync().IsZero() {
+		t.Fatalf("branch not adopted: %v", err)
+	}
+	// A suspended generation is not "never adopted": it keeps the latch.
+	if err := r.suspendGeneration(); err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Reader{repoURL: remote, branch: "main", localPath: r.localPath}
+	restarted.EnableOwnerHistory(func() (string, string) { return "labs", "prn_00000000000000000000000001" })
+	if err := restarted.refresh(t.Context()); err == nil || !restarted.LastSync().IsZero() {
+		t.Fatalf("suspended checkout was discarded: %v", err)
+	}
+}
+
 func TestOwnerFetchFailure(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, ".git"), 0700); err != nil {

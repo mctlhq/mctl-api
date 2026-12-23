@@ -17,6 +17,7 @@ package principals
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -689,4 +690,46 @@ func TestAuthorityGenerations(t *testing.T) {
 	if get() == next {
 		t.Fatal("relink recovered stale grant")
 	}
+	// A second identity denies while it lasts. Each single change to it must
+	// move the first identity's generation, or undoing it restores a grant.
+	read := func(principal, subject string) (g string) {
+		t.Helper()
+		if err := s.pool.QueryRow(ctx, "SELECT authority_generation::text FROM external_identities WHERE principal_id=$1 AND subject=$2", principal, subject).Scan(&g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	other, err := s.Provision(ctx, auth.Identity{Provider: "zitadel", Issuer: "https://issuer.example", Subject: "bystander", Kind: auth.KindHuman})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// step runs one statement and checks which of the two generations moved.
+	step := func(q string, mine, theirs bool) {
+		t.Helper()
+		before, beforeOther := read(p.ID, "verified"), read(other.ID, "bystander")
+		if _, err := s.pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+		if (read(p.ID, "verified") != before) != mine || (read(other.ID, "bystander") != beforeOther) != theirs {
+			t.Fatalf("want mine=%v theirs=%v after %s", mine, theirs, q)
+		}
+	}
+	insert := func(id, provider, issuer string) string {
+		return fmt.Sprintf(`INSERT INTO external_identities (id,principal_id,provider,issuer,subject,verified_at) VALUES ('%s','%s','%s','%s','%s',now())`, id, p.ID, provider, issuer, id)
+	}
+	update := func(set string) string { return "UPDATE external_identities SET " + set + " WHERE id='second'" }
+	step(insert("second", "zitadel", "https://issuer.example"), true, false)
+	for _, change := range []string{
+		"revoked_at=now()", "revoked_at=NULL",
+		"issuer='https://moved.example'", "issuer='https://issuer.example'",
+		"provider='github'", "provider='zitadel'",
+	} {
+		step(update(change), true, false)
+	}
+	step(update("principal_id='"+other.ID+"'"), true, true)
+	step(update("principal_id='"+p.ID+"'"), true, true)
+	step("DELETE FROM external_identities WHERE id='second'", true, false)
+	// Another provider or issuer does not touch this pair.
+	step(insert("github-one", "github", "https://issuer.example"), false, false)
+	step(insert("elsewhere", "zitadel", "https://other.example"), false, false)
 }

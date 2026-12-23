@@ -516,7 +516,23 @@ func (r *Reader) refresh(ctx context.Context) error {
 	}
 	observed := time.Now()
 	gitDir := filepath.Join(r.localPath, ".git")
-	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
+	clone := false
+	if r.fullHistory {
+		unused, err := r.neverAdopted()
+		if err != nil {
+			return errors.Join(errHistory, err)
+		}
+		if unused {
+			if err := r.emptyCheckout(); err != nil {
+				return err
+			}
+			clone = true
+		}
+	} else {
+		_, err := os.Stat(gitDir)
+		clone = os.IsNotExist(err)
+	}
+	if clone {
 		slog.Info("cloning gitops repo", "url", r.repoURL, "branch", r.branch, "path", r.localPath)
 		cloneCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 		defer cancel()
@@ -530,6 +546,9 @@ func (r *Reader) refresh(ctx context.Context) error {
 			return fmt.Errorf("git clone failed: %w\n%s", err, r.redactTokenLocked(bytes.TrimSpace(out)))
 		}
 		if r.fullHistory {
+			if err := r.requireClonedBranch(ctx); err != nil {
+				return err
+			}
 			if err := r.newHistoryGeneration(); err != nil {
 				return err
 			}
