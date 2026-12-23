@@ -19,6 +19,7 @@ func TestSpecParses(t *testing.T) {
 	}
 	for path, methods := range map[string][]string{
 		"/api/v1/deploy/plan":                                                       {"post"},
+		"/api/v1/sync-windows":                                                      {"get"},
 		"/api/v1/deploy/plans/{id}":                                                 {"get"},
 		"/api/v1/operations/{name}/execute":                                         {"post"},
 		"/api/v1/work-items":                                                        {"get", "post"},
