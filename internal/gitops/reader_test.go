@@ -2168,7 +2168,8 @@ func TestRefreshRefusesRefNamedAfterTheFullBranchRef(t *testing.T) {
 // The URL ends the FETCH_HEAD line and must not count as naming the branch.
 func TestRefreshIgnoresBranchTextInRemotePath(t *testing.T) {
 	root := t.TempDir()
-	remote := filepath.Join(root, "x\tbranch 'main' of mirror.git")
+	name := "x\tbranch 'main' of mirror.git"
+	remote := filepath.Join(root, name)
 	work := filepath.Join(root, "work")
 	runGit(t, root, "init", "--bare", remote)
 	runGit(t, root, "clone", remote, work)
