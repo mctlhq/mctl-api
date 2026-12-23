@@ -89,6 +89,15 @@ import (
 )
 
 func main() {
+	// Dedicated single-writer process only. Never run the authority in
+	// normal API replicas or register its routes on the public listener.
+	if len(os.Args) > 1 && (os.Args[1] == "--streamline-authority" || os.Args[1] == "--streamline-authority-migrate") {
+		if len(os.Args) != 2 || runAuthority(os.Args[1]) != nil {
+			slog.Error("private membership service unavailable")
+			os.Exit(1)
+		}
+		return
+	}
 	// `mctl-api --check-config`: validate the zitadel-iac Secret values and
 	// exit, before telemetry, signals or any store (check_config.go).
 	if len(os.Args) > 1 && os.Args[1] == checkConfigFlag {
