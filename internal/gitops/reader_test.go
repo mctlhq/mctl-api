@@ -2123,3 +2123,44 @@ func TestRefreshBranchUnderGitDefaultBranchName(t *testing.T) {
 		t.Fatalf("HEAD = %q", got)
 	}
 }
+
+// Without the branch, git expands even a full ref name (refs/tags/%s,
+// refs/heads/%s, ...), so a ref literally named after it would be fetched.
+func TestRefreshRefusesRefNamedAfterTheFullBranchRef(t *testing.T) {
+	for _, decoy := range []string{
+		"refs/heads/refs/heads/main",
+		"refs/tags/refs/heads/main",
+		"refs/refs/heads/main",
+	} {
+		t.Run(decoy, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "remote.git")
+			work := filepath.Join(root, "work")
+			runGit(t, root, "init", "--bare", remote)
+			runGit(t, root, "clone", remote, work)
+			runGit(t, work, "checkout", "-b", "main")
+			runGit(t, work, "config", "user.email", "test@example.com")
+			runGit(t, work, "config", "user.name", "Test User")
+			writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+			commitAll(t, work, "branch content")
+			runGit(t, work, "push", "origin", "refs/heads/main")
+
+			r := &Reader{repoURL: remote, branch: "main", localPath: filepath.Join(root, "cache")}
+			if err := r.refresh(context.Background()); err != nil {
+				t.Fatalf("initial refresh: %v", err)
+			}
+
+			writeTenantYAML(t, work, "decoy", `tenant: {name: decoy, quotas: {}}`)
+			commitAll(t, work, "decoy content")
+			runGit(t, work, "push", "origin", "HEAD:"+decoy)
+			runGit(t, remote, "update-ref", "-d", "refs/heads/main")
+
+			if err := r.refresh(context.Background()); err == nil {
+				t.Error("refresh succeeded without the branch")
+			}
+			if _, err := r.GetTenant("decoy"); err == nil {
+				t.Errorf("the content of %s was checked out", decoy)
+			}
+		})
+	}
+}

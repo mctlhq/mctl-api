@@ -524,6 +524,15 @@ func (r *Reader) refresh(ctx context.Context) error {
 	if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), "fetch", "--depth=1", "--no-tags", cloneURL, "refs/heads/"+r.branch); err != nil {
 		return fmt.Errorf("git fetch failed: %w", err)
 	}
+	// Even a full name is expanded when the ref is missing, so a ref literally
+	// named refs/heads/<branch> could answer. FETCH_HEAD says which one did.
+	fetched, err := os.ReadFile(filepath.Join(gitDir, "FETCH_HEAD")) //nolint:gosec // inside the reader's own checkout
+	if err != nil {
+		return fmt.Errorf("reading FETCH_HEAD: %w", err)
+	}
+	if !bytes.Contains(fetched, []byte("\tbranch '"+r.branch+"' of ")) {
+		return fmt.Errorf("git fetch failed: the remote has no branch %q", r.branch)
+	}
 	if err := r.runGit(ctx, sshEnv, "reset", "--hard", "FETCH_HEAD"); err != nil {
 		return fmt.Errorf("git reset failed: %w", err)
 	}
