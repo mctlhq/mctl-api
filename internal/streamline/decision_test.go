@@ -26,12 +26,14 @@ import (
 )
 
 type directory struct {
+	tenure    string
 	principal principals.Principal
 	ids       []principals.ExternalIdentity
 	roles     [][]string
 	sync      time.Time
 	rev       int
 	change    bool
+	refreshed bool
 }
 
 func (d *directory) ActiveHumanIdentities(_ context.Context, pid, provider, iss string) ([]principals.ExternalIdentity, error) {
@@ -40,26 +42,31 @@ func (d *directory) ActiveHumanIdentities(_ context.Context, pid, provider, iss 
 	}
 	return d.ids, nil
 }
-func (d *directory) MemberRolesForPrincipal(tenant, pid string) ([][]string, error) {
+func (d *directory) LoadedMemberRolesForPrincipal(tenant, pid string) ([][]string, error) {
 	if tenant != "labs" || pid != d.principal.ID {
 		return nil, ErrDenied
 	}
 	return d.roles, nil
 }
-func (d *directory) LastSync() time.Time { return d.sync }
-func (d *directory) Revision() (string, error) {
+func (d *directory) OwnerRevision() (string, time.Time, error) {
 	d.rev++
 	if d.change && d.rev > 1 {
-		return "new", nil
+		return "new", d.sync, nil
 	}
-	return "old", nil
+	if d.refreshed && d.rev > 1 {
+		return "old", d.sync.Add(time.Second), nil
+	}
+	return "old", d.sync, nil
 }
 
+func (d *directory) OwnerSince(context.Context, string, string, string) (string, error) {
+	return d.tenure, nil
+}
 func fixture() (Gate, *directory, Enrollment) {
 	now := time.Unix(2000000000, 0)
 	const pid = "prn_00000000000000000000000001"
-	d := &directory{principal: principals.Principal{ID: pid, Kind: "human", Status: "active"},
-		ids:   []principals.ExternalIdentity{{ID: "identity1", PrincipalID: pid, Issuer: issuer, Provider: "zitadel", VerifiedAt: now.Add(-time.Hour), Subject: "private-subject"}},
+	d := &directory{tenure: "initial", principal: principals.Principal{ID: pid, Kind: "human", Status: "active"},
+		ids:   []principals.ExternalIdentity{{ID: "identity1", AuthorityGeneration: "first", PrincipalID: pid, Issuer: issuer, Provider: "zitadel", VerifiedAt: now.Add(-time.Hour), Subject: "private-subject"}},
 		roles: [][]string{{"owner"}}, sync: now.Add(-time.Minute)}
 	e := Enrollment{Principal: pid, Tenant: "labs", Installation: "home", Generation: "policy1", ClientID: "pilot", Binding: fingerprint(issuer + "\npilot\nprivate-subject"), Permission: "bridge:full", CanConnect: true, InstallationActive: true, Until: now.Add(time.Hour),
 		Devices: map[string]Device{chatGPT: {Key: [32]byte{1}, Generation: "g1"}, claude: {Key: [32]byte{2}, Generation: "g2"}}}
@@ -102,6 +109,7 @@ func TestDeny(t *testing.T) {
 		"no owner":              func(d *directory, _ *Enrollment) { d.roles = [][]string{{"member"}} },
 		"ambiguous":             func(d *directory, _ *Enrollment) { d.roles = append(d.roles, d.roles[0]) },
 		"stale":                 func(d *directory, _ *Enrollment) { d.sync = d.sync.Add(-time.Minute) },
+		"concurrent refresh":    func(d *directory, _ *Enrollment) { d.refreshed = true },
 		"revision":              func(d *directory, _ *Enrollment) { d.change = true },
 		"unlinked":              func(d *directory, _ *Enrollment) { d.ids[0].RevokedAt = &d.sync },
 		"duplicate":             func(d *directory, _ *Enrollment) { d.ids = append(d.ids, d.ids[0]) },
@@ -120,5 +128,33 @@ func TestDeny(t *testing.T) {
 				t.Fatal("unexpected approval")
 			}
 		})
+	}
+}
+
+func TestTenure(t *testing.T) {
+	g, d, e := fixture()
+	before, err := g.Decide(t.Context(), e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ids[0].VerifiedAt = d.sync
+	again, err := g.Decide(t.Context(), e)
+	if err != nil || again.Epoch != before.Epoch {
+		t.Fatal("ordinary verification broke grant")
+	}
+	d.ids[0].AuthorityGeneration = "reactivated"
+	active, err := g.Decide(t.Context(), e)
+	if err != nil || active.Epoch == before.Epoch {
+		t.Fatal("old principal rights restored")
+	}
+	before = active
+	d.tenure = "restored"
+	after, err := g.Decide(t.Context(), e)
+	if err != nil || after.Epoch == before.Epoch {
+		t.Fatal("stale rights restored")
+	}
+	d.tenure = ""
+	if _, err = g.Decide(t.Context(), e); !errors.Is(err, errUnavailable) {
+		t.Fatal("missing tenure accepted")
 	}
 }

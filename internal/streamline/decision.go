@@ -34,6 +34,7 @@ const (
 	claude  = "https://claude.ai/oauth/mcp-oauth-client-metadata"
 )
 
+var errUnavailable = errors.New("authority unavailable")
 var ErrDenied = errors.New("streamline authorization unavailable")
 
 type Device struct {
@@ -84,12 +85,12 @@ type Directory interface {
 	ActiveHumanIdentities(context.Context, string, string, string) ([]principals.ExternalIdentity, error)
 }
 type Memberships interface {
-	LastSync() time.Time
-	Revision() (string, error)
-	MemberRolesForPrincipal(string, string) ([][]string, error)
+	OwnerSince(context.Context, string, string, string) (string, error)
+	OwnerRevision() (string, time.Time, error)
+	LoadedMemberRolesForPrincipal(string, string) ([][]string, error)
 }
 
-var _ Directory = (*principals.Store)(nil)
+var _ Directory = (*principals.AuthorityDirectory)(nil)
 var _ Memberships = (*gitops.Reader)(nil)
 
 type Gate struct {
@@ -126,40 +127,50 @@ func (g Gate) Decide(ctx context.Context, e Enrollment) (Decision, error) {
 	if devices[chatGPT].Key == devices[claude].Key {
 		return Decision{}, ErrDenied
 	}
-	rev, err := g.Memberships.Revision()
+	rev, synced, err := g.Memberships.OwnerRevision()
 	if err != nil || rev == "" {
-		return Decision{}, ErrDenied
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
-	synced := g.Memberships.LastSync()
+
 	if synced.IsZero() || synced.After(start) {
-		return Decision{}, ErrDenied
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
 	// Never issue a fresh deadline from a stale membership read.
 	deadline := min(start.Add(50*time.Second).Unix(), synced.Add(90*time.Second).Unix(), e.Until.Unix())
 	if deadline <= start.Unix() {
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
+	}
+	roles, err := g.Memberships.LoadedMemberRolesForPrincipal(e.Tenant, e.Principal)
+	if err != nil {
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
+	}
+	if len(roles) != 1 || len(roles[0]) != 1 || roles[0][0] != "owner" {
 		return Decision{}, ErrDenied
 	}
-	roles, err := g.Memberships.MemberRolesForPrincipal(e.Tenant, e.Principal)
-	if err != nil || len(roles) != 1 || len(roles[0]) != 1 || roles[0][0] != "owner" {
-		return Decision{}, ErrDenied
+	tenure, err := g.Memberships.OwnerSince(ctx, rev, e.Tenant, e.Principal)
+	if err != nil || tenure == "" {
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
 	ids, err := g.Directory.ActiveHumanIdentities(ctx, e.Principal, "zitadel", issuer)
-	if err != nil || len(ids) != 1 {
+	if err != nil {
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
+	}
+	if len(ids) != 1 {
 		return Decision{}, ErrDenied
 	}
 	id := &ids[0]
 	if id.RevokedAt != nil || id.Provider != "zitadel" || id.Issuer != issuer ||
-		id.ID == "" || id.Subject == "" || id.PrincipalID != e.Principal || id.VerifiedAt.IsZero() || id.VerifiedAt.After(start) ||
+		id.AuthorityGeneration == "" || id.ID == "" || id.Subject == "" || id.PrincipalID != e.Principal || id.VerifiedAt.IsZero() || id.VerifiedAt.After(start) ||
 		fingerprint(issuer+"\n"+e.ClientID+"\n"+id.Subject) != e.Binding {
 		return Decision{}, ErrDenied
 	}
 	link := id.ID
-	endRev, err := g.Memberships.Revision()
+	endRev, endSync, err := g.Memberships.OwnerRevision()
 	end := g.clock()
-	if err != nil || endRev != rev || ctx.Err() != nil || end.Before(start) || end.Unix() >= deadline {
-		return Decision{}, ErrDenied
+	if err != nil || endRev != rev || !endSync.Equal(synced) || ctx.Err() != nil || end.Before(start) || end.Unix() >= deadline {
+		return Decision{}, errors.Join(ErrDenied, errUnavailable)
 	}
-	raw, err := json.Marshal([]string{e.Principal, e.Tenant, e.Installation, e.Generation, e.Permission, e.Binding, link})
+	raw, err := json.Marshal([]string{e.Principal, e.Tenant, e.Installation, e.Generation, e.Permission, e.Binding, link, tenure, id.AuthorityGeneration})
 	if err != nil {
 		return Decision{}, ErrDenied
 	}
