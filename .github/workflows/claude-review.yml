@@ -26,6 +26,10 @@ jobs:
       # approving review, dependabot PRs then sit unmergeable until a
       # maintainer triggers a review by hand.
       allowed-bots: "mctl-claude-remote,github-actions,dependabot,mctl-agents,mctl-codex,mctl-lab-bot"
+      # Explicit opt-in to the stronger model for the top tier. The reusable
+      # reviewer's default moved to claude-sonnet-5-5 on 2026-12-20 (cost); this
+      # repository keeps Opus 5.5 where a miss is expensive.
+      model-high: claude-opus-5-5
       sensitive-paths: '^internal/(auth|crypto|db|mcp|telegram)/'
       conventions: |
         Follow the conventions in this repository's CLAUDE.md (Go style,
