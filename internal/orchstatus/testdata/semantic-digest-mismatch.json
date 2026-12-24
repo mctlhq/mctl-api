@@ -1,0 +1,20 @@
+{
+  "epoch": 1,
+  "seq": 4,
+  "observed_at": "2026-12-16T12:00:00Z",
+  "source_read": {"id": "read-1", "version_before": 7, "version_after": 7},
+  "health": {"state": "healthy", "thread_state": "idle"},
+  "tasks": [],
+  "results": [
+    {
+      "task_id": "t-1001",
+      "owner_principal": "prn_0123456789ABCDEFGHJKMNPQRS",
+      "release_marker_read": true,
+      "released": true,
+      "released_at": "2026-12-16T11:59:00Z",
+      "text": "CANARY-SECRET-PATH",
+      "truncated": false,
+      "digest": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}
