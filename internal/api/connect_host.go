@@ -138,7 +138,7 @@ func (h *Handlers) connectRouter() http.Handler {
 	// First, so that the time the other middleware takes counts.
 	r.Use(connectAnswerBy(budget))
 	r.Use(middleware.RequestID)
-	r.Use(clientMetaMiddleware(opts.TrustedProxyCIDRs))
+	r.Use(clientMetaMiddleware(opts.proxyTrust()))
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders())
 	r.Use(metricsMiddleware())
@@ -159,6 +159,7 @@ func (h *Handlers) connectRouter() http.Handler {
 		if opts.AuthMiddleware != nil {
 			r.Use(opts.AuthMiddleware)
 		}
+		r.Use(accessLog(listenerConnect))
 		r.Use(connectHostAudienceGate)
 		r.Use(middleware.Timeout(ConnectRequestTimeout))
 	}

@@ -9,6 +9,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/telemetry"
 	"go.opentelemetry.io/otel"
@@ -95,6 +96,7 @@ func (t tracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if scope := auth.ShadowAgentScopeFromContext(ctx); scope != "" {
 		req.Header.Set(auth.AgentScopeShadowHeader, scope)
 	}
+	accesslog.ForwardLoopback(req)
 	col := loopbackCollectorFromContext(ctx)
 	if col != nil {
 		req.Header.Set(AuditParentHeader, col.id)

@@ -27,6 +27,7 @@ import (
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/auth"
 )
 
@@ -120,7 +121,9 @@ func (s *Server) NewConnectMCPServer() *server.MCPServer {
 		"mctl-connect",
 		"0.1.0",
 		server.WithToolCapabilities(true),
-		// The audience check is outermost, so a refused call runs nothing.
+		// Outermost: every call is recorded, refused ones included.
+		server.WithToolHandlerMiddleware(accesslog.ToolMiddleware("mctl-connect")),
+		// The audience check is next, so a refused call runs nothing.
 		server.WithToolHandlerMiddleware(connectAudienceMiddleware),
 		server.WithToolHandlerMiddleware(s.tracingMiddleware),
 		server.WithToolHandlerMiddleware(recoverToolPanic),

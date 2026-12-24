@@ -32,6 +32,7 @@ import (
 
 	mcplib "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 )
 
 // Server is the MCP server that exposes platform operations as AI tools.
@@ -301,6 +302,9 @@ func (s *Server) NewMCPServer() *server.MCPServer {
 		// it bases its call/list heuristic on. The dialogs-status principal
 		// sees, and can call, mctl_get_service_status alone.
 		server.WithToolFilter(s.dialogsStatusToolFilter),
+		// Outermost of the middlewares: a call one of the others refuses is
+		// recorded. A tool the filter above hides never gets this far.
+		server.WithToolHandlerMiddleware(accesslog.ToolMiddleware("mctl")),
 		// Reports a failed role lookup on tools/call explicitly.
 		server.WithToolHandlerMiddleware(s.ownerOnlyCallMiddleware),
 		// mcp-go wraps middlewares in registration order: the first one
