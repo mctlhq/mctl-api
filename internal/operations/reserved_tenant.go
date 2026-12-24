@@ -78,6 +78,7 @@ var reservedTenantNames = map[string]struct{}{
 	"system-upgrade":     {},
 	"observability-eval": {},
 	"tracing":            {},
+	"photos":             {},
 }
 
 var (
