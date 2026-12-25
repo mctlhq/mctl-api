@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -14,7 +15,65 @@ import (
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/temporalclient"
 )
+
+// fakeTemporalDevLoopClient is a minimal api.DevLoopClient fake: only
+// DescribeDevLoop is exercised by GetWorkflow's dev-loop routing
+// (mctl-api#275), so every other method panics if a test reaches it.
+type fakeTemporalDevLoopClient struct {
+	describeStatus        string
+	describeErr           error
+	lastDescribedWorkflow string
+}
+
+func (f *fakeTemporalDevLoopClient) DescribeDevLoop(_ context.Context, workflowID string) (string, error) {
+	f.lastDescribedWorkflow = workflowID
+	if f.describeErr != nil {
+		return "", f.describeErr
+	}
+	return f.describeStatus, nil
+}
+
+func (f *fakeTemporalDevLoopClient) StartDevLoopWorkflow(context.Context, string) (string, string, error) {
+	panic("fakeTemporalDevLoopClient: StartDevLoopWorkflow not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) RestartAbandonedDevLoopWorkflow(context.Context, string) (string, string, error) {
+	panic("fakeTemporalDevLoopClient: RestartAbandonedDevLoopWorkflow not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) DevLoopEnded(context.Context, string, string) (temporalclient.DevLoopRunEnd, error) {
+	panic("fakeTemporalDevLoopClient: DevLoopEnded not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) SignalApprove(context.Context, string, map[string]string) error {
+	panic("fakeTemporalDevLoopClient: SignalApprove not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) SignalAbandon(context.Context, string, string, map[string]string) error {
+	panic("fakeTemporalDevLoopClient: SignalAbandon not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) DescribeDevLoopExecution(context.Context, string) (*temporalclient.DevLoopExecution, error) {
+	panic("fakeTemporalDevLoopClient: DescribeDevLoopExecution not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) DescribeDevLoopRun(context.Context, string, string) (*temporalclient.DevLoopExecution, error) {
+	panic("fakeTemporalDevLoopClient: DescribeDevLoopRun not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) QueryShepherdInLoop(context.Context, string) (bool, error) {
+	panic("fakeTemporalDevLoopClient: QueryShepherdInLoop not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) QueryHumanInputState(context.Context, string, string) (*temporalclient.HumanInputState, error) {
+	panic("fakeTemporalDevLoopClient: QueryHumanInputState not used by this test")
+}
+
+func (f *fakeTemporalDevLoopClient) SignalHumanInputResponse(context.Context, string, string, map[string]any) error {
+	panic("fakeTemporalDevLoopClient: SignalHumanInputResponse not used by this test")
+}
 
 func TestGetWorkflowDeleteTenantSafeUsesArgoWorkflowsNamespace(t *testing.T) {
 	logger := audit.NewLogger()
@@ -162,6 +221,89 @@ func TestGetWorkflowAuditFallbackNoteDistinguishesClusterError(t *testing.T) {
 	note, _ := body["note"].(string)
 	if !strings.Contains(note, "not confirmed missing") {
 		t.Errorf("expected note to distinguish a cluster-side error from absence, got: %q", note)
+	}
+}
+
+// TestGetWorkflowRoutesDevLoopIDToTemporal is mctl-api#275: a dev-loop-*
+// id is a Temporal execution, not an Argo one, so GetWorkflow's live
+// status read for it must ask Temporal's describe route and never the
+// Executor (Argo). The Executor fake is configured to error loudly if it
+// is ever called, so this test goes red if the routing is reverted.
+func TestGetWorkflowRoutesDevLoopIDToTemporal(t *testing.T) {
+	logger := audit.NewLogger()
+	logger.Log(audit.Entry{
+		UserID:       "test-admin",
+		Operation:    "dev-loop-approve",
+		WorkflowName: "dev-loop-mctlhq-seerrsense-49",
+		Status:       "succeeded",
+	})
+
+	temporal := &fakeTemporalDevLoopClient{describeStatus: "Failed"}
+	router := mctlapi.NewRouter(mctlapi.Options{
+		Registry:  operations.NewRegistry(),
+		GitReader: &fakeGitReader{},
+		ArgoCD:    &fakeArgoCD{apps: map[string]*argocd.AppStatus{}},
+		AuditLog:  logger,
+		Executor: &fakeExecutor{
+			getWorkflowStatusErr: errors.New("argo must not be asked about a dev-loop-* workflow"),
+		},
+		TemporalClient: temporal,
+	})
+
+	w := getAs(t, router, "/api/v1/workflows/dev-loop-mctlhq-seerrsense-49", adminUser)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if temporal.lastDescribedWorkflow != "dev-loop-mctlhq-seerrsense-49" {
+		t.Fatalf("Temporal describe not called with the workflow id, got %q", temporal.lastDescribedWorkflow)
+	}
+	body := decodeJSON(t, w)
+	live, _ := body["live"].(map[string]interface{})
+	if live["status"] != "Failed" {
+		t.Fatalf("live status = %v, want the Temporal execution status Failed (not folded into a bare success)", body)
+	}
+	if note, _ := body["note"].(string); strings.Contains(note, "argoproj.io") || strings.Contains(note, "must not be asked") {
+		t.Fatalf("note mentions Argo for a dev-loop id: %q", note)
+	}
+}
+
+// TestGetWorkflowDevLoopDescribeFailureNeverReadsAsNotFound: a failed
+// Temporal describe (RPC error, client unreachable) must degrade the same
+// way a failed Argo lookup does — a note that does not claim the workflow
+// is gone — never a 404, and never a silent success (mctl-api#275).
+func TestGetWorkflowDevLoopDescribeFailureNeverReadsAsNotFound(t *testing.T) {
+	logger := audit.NewLogger()
+	logger.Log(audit.Entry{
+		UserID:       "test-admin",
+		Operation:    "dev-loop-approve",
+		WorkflowName: "dev-loop-mctlhq-seerrsense-49",
+		Status:       "succeeded",
+	})
+
+	temporal := &fakeTemporalDevLoopClient{describeErr: errors.New("temporal: context deadline exceeded")}
+	router := mctlapi.NewRouter(mctlapi.Options{
+		Registry:       operations.NewRegistry(),
+		GitReader:      &fakeGitReader{},
+		ArgoCD:         &fakeArgoCD{apps: map[string]*argocd.AppStatus{}},
+		AuditLog:       logger,
+		Executor:       &fakeExecutor{},
+		TemporalClient: temporal,
+	})
+
+	w := getAs(t, router, "/api/v1/workflows/dev-loop-mctlhq-seerrsense-49", adminUser)
+	if w.Code != http.StatusOK {
+		t.Fatalf("a failed describe must degrade to the audit-fallback 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeJSON(t, w)
+	note, _ := body["note"].(string)
+	if strings.Contains(note, "argoproj.io") {
+		t.Fatalf("note mentions Argo for a dev-loop id: %q", note)
+	}
+	if !strings.Contains(note, "not confirmed missing") {
+		t.Fatalf("note = %q, want it to distinguish a failed read from absence, same as the Argo path", note)
+	}
+	if _, ok := body["live"]; ok {
+		t.Fatalf("a failed describe must not report success: %v", body)
 	}
 }
 

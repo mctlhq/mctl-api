@@ -564,6 +564,45 @@ func (h *Handlers) ListWorkflows(w http.ResponseWriter, r *http.Request) {
 // Argo's CronWorkflow controller directly, bypassing Submit() entirely.
 const cronWorkflowNamespace = "argo-workflows"
 
+// isDevLoopWorkflowID reports whether name is a DevLoopWorkflow id. Such a
+// workflow is a Temporal execution, never an Argo one (mctl-api#275): a
+// status read on it must ask Temporal's describe route, never Kubernetes
+// about a workflows.argoproj.io object that was never going to exist there.
+func isDevLoopWorkflowID(name string) bool {
+	return strings.HasPrefix(name, "dev-loop-")
+}
+
+// devLoopLiveStatus answers a live-status read for a DevLoopWorkflow id via
+// Temporal's describe, in the (map[string]interface{}, error) shape
+// GetWorkflowStatus returns for an Argo workflow, so liveWorkflowStatus's
+// two callers need no branching beyond picking which of the two to call.
+// The error here is never a k8s apierrors.StatusError, so the existing
+// apierrors.IsNotFound(err) checks at those call sites always take their
+// "could not confirm" branch for it, never the not-found one: a failed
+// Temporal describe must not read as "workflow does not exist" any more
+// than a failed Argo one should, and a successful one reports whatever
+// status Temporal gives, Failed included, rather than folding it into a
+// bare "ok".
+func (h *Handlers) devLoopLiveStatus(ctx context.Context, workflowID string) (map[string]interface{}, error) {
+	if h.opts.TemporalClient == nil {
+		return nil, errors.New("dev-loop Temporal client not configured")
+	}
+	status, err := h.opts.TemporalClient.DescribeDevLoop(ctx, workflowID)
+	if err != nil {
+		return nil, fmt.Errorf("describe dev-loop workflow: %w", err)
+	}
+	return map[string]interface{}{"status": status}, nil
+}
+
+// liveWorkflowStatus is GetWorkflow's single entry point for a live status
+// read (mctl-api#275).
+func (h *Handlers) liveWorkflowStatus(ctx context.Context, namespace, name string) (map[string]interface{}, error) {
+	if isDevLoopWorkflowID(name) {
+		return h.devLoopLiveStatus(ctx, name)
+	}
+	return h.opts.Executor.GetWorkflowStatus(ctx, namespace, name)
+}
+
 func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 
@@ -621,7 +660,7 @@ func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "workflow record not found in audit log")
 			return
 		}
-		wf, err := h.opts.Executor.GetWorkflowStatus(r.Context(), cronWorkflowNamespace, name)
+		wf, err := h.liveWorkflowStatus(r.Context(), cronWorkflowNamespace, name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				writeError(w, http.StatusNotFound, "workflow record not found in audit log, and no live workflow found in namespace "+cronWorkflowNamespace)
@@ -670,8 +709,9 @@ func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
 	// the client (see internal/audit/redact.go).
 	redactedEntry := audit.RedactEntry(*entry)
 
-	// Fetch live status from Kubernetes.
-	wf, err := h.opts.Executor.GetWorkflowStatus(r.Context(), namespace, name)
+	// Fetch live status: Temporal for a DevLoopWorkflow id, Kubernetes
+	// (Argo) for everything else (mctl-api#275).
+	wf, err := h.liveWorkflowStatus(r.Context(), namespace, name)
 	if err != nil {
 		// Fallback to audit log only if live fetch fails. Distinguish a
 		// genuine absence from a cluster-side failure (RBAC denied, API
