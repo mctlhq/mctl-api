@@ -1265,6 +1265,24 @@ func parseRedirectPrefix(entry string) (*url.URL, error) {
 	return pu, nil
 }
 
+// sharedTenantCallbackHost serves one OAuth callback for all Cloudflare
+// accounts (MCP server portals). The MCP portal's client metadata document
+// lists it, but anyone with a Cloudflare account can configure their own
+// portal to send this server's users there under that client_id. Portal users
+// sign in through the portal's own /servers-callback, which is per hostname.
+const sharedTenantCallbackHost = "oauth-callbacks.cloudflareaccess.com"
+
+// isSharedTenantCallback reports whether uri is on sharedTenantCallbackHost,
+// however the host is spelled. An unparsable uri counts as shared: it must
+// not be accepted on the strength of this check.
+func isSharedTenantCallback(uri string) bool {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), sharedTenantCallbackHost)
+}
+
 // IsRedirectURIAllowed returns true if uri is in the static whitelist, is a
 // loopback callback, or was registered by the client identified by clientID.
 // Allowlist entries ending with "/*" are treated as prefix matches
@@ -1307,6 +1325,13 @@ func (s *OAuthServer) IsRedirectURIAllowedCtx(ctx context.Context, clientID, uri
 				dropped[i] = clipForLog(d)
 			}
 			slog.Warn("oauth: redirect_uri not in the client metadata document", "client_id", clientID, "redirect_uri", clipForLog(uri), "redirect_uri_len", len(uri), "dropped_redirect_uris", dropped)
+			return false
+		}
+		// A document can name a callback every account of a hosting provider
+		// shares, so the document vouching for it says nothing about who
+		// receives the code.
+		if isSharedTenantCallback(uri) {
+			slog.Warn("oauth: redirect_uri is a callback shared between tenants", "client_id", clientID, "redirect_uri", clipForLog(uri))
 			return false
 		}
 		return true

@@ -599,8 +599,10 @@ document at that URL, fetched only from hosts in `OAUTH_CIMD_ALLOWED_HOSTS`
 through an SSRF-safe client (`internal/netsafe`: public addresses only,
 checked on the resolved address before the connect, no proxy, no redirect,
 5 s, 64 KiB). The
-document decides `redirect_uri` alone; it can never name a principal, tenant
-or group, which come from the upstream sign-in only. A CIMD client is shown a
+document decides `redirect_uri` alone, with one exception: a callback on
+`oauth-callbacks.cloudflareaccess.com` is refused even when the document lists
+it, because every Cloudflare account shares it. It can never name a principal,
+tenant or group, which come from the upstream sign-in only. A CIMD client is shown a
 consent page after sign-in on every authorization (single-use token, 5
 minutes; `POST /oauth/consent`; outcomes in
 `oauth_consent_decisions_total{result}`). The token is the secret. A per-flow
