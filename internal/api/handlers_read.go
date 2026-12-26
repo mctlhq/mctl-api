@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -41,6 +42,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/k8s"
 	"github.com/mctlhq/mctl-api/internal/loki"
 	"github.com/mctlhq/mctl-api/internal/operations"
+	"github.com/mctlhq/mctl-api/internal/temporalclient"
 )
 
 func (h *Handlers) Whoami(w http.ResponseWriter, r *http.Request) {
@@ -564,43 +566,52 @@ func (h *Handlers) ListWorkflows(w http.ResponseWriter, r *http.Request) {
 // Argo's CronWorkflow controller directly, bypassing Submit() entirely.
 const cronWorkflowNamespace = "argo-workflows"
 
-// isDevLoopWorkflowID reports whether name is a DevLoopWorkflow id. Such a
-// workflow is a Temporal execution, never an Argo one (mctl-api#275): a
-// status read on it must ask Temporal's describe route, never Kubernetes
-// about a workflows.argoproj.io object that was never going to exist there.
-func isDevLoopWorkflowID(name string) bool {
-	return strings.HasPrefix(name, "dev-loop-")
-}
+// devLoopWorkflowIDRe is the exact id shape temporalclient gives a
+// DevLoopWorkflow: dev-loop-mctlhq-<repo>-<issue number>. The "dev-loop-"
+// prefix alone is not enough, because an Argo CronWorkflow may be named
+// dev-loop-* too. Its children end in a unix timestamp, ten digits, which is
+// why the issue number is capped at nine.
+var devLoopWorkflowIDRe = regexp.MustCompile(`^dev-loop-mctlhq-[A-Za-z0-9_.-]+-[0-9]{1,9}$`)
 
-// devLoopLiveStatus answers a live-status read for a DevLoopWorkflow id via
-// Temporal's describe, in the (map[string]interface{}, error) shape
-// GetWorkflowStatus returns for an Argo workflow, so liveWorkflowStatus's
-// two callers need no branching beyond picking which of the two to call.
-// The error here is never a k8s apierrors.StatusError, so the existing
-// apierrors.IsNotFound(err) checks at those call sites always take their
-// "could not confirm" branch for it, never the not-found one: a failed
-// Temporal describe must not read as "workflow does not exist" any more
-// than a failed Argo one should, and a successful one reports whatever
-// status Temporal gives, Failed included, rather than folding it into a
-// bare "ok".
-func (h *Handlers) devLoopLiveStatus(ctx context.Context, workflowID string) (map[string]interface{}, error) {
-	if h.opts.TemporalClient == nil {
-		return nil, errors.New("dev-loop Temporal client not configured")
-	}
-	status, err := h.opts.TemporalClient.DescribeDevLoop(ctx, workflowID)
-	if err != nil {
-		return nil, fmt.Errorf("describe dev-loop workflow: %w", err)
-	}
-	return map[string]interface{}{"status": status}, nil
+// isDevLoopWorkflowID reports whether name has the shape of a
+// DevLoopWorkflow id, which is a Temporal execution and not an Argo one
+// (mctl-api#275).
+func isDevLoopWorkflowID(name string) bool {
+	return devLoopWorkflowIDRe.MatchString(name)
 }
 
 // liveWorkflowStatus is GetWorkflow's single entry point for a live status
-// read (mctl-api#275).
-func (h *Handlers) liveWorkflowStatus(ctx context.Context, namespace, name string) (map[string]interface{}, error) {
-	if isDevLoopWorkflowID(name) {
-		return h.devLoopLiveStatus(ctx, name)
+// read (mctl-api#275). It asks Temporal for a DevLoopWorkflow id and Argo for
+// everything else; fromTemporal says which of the two the result is about.
+//
+// The error keeps "not found" and "could not ask" apart: only
+// apierrors.IsNotFound(err) is an observed absence. A name with the DevLoop
+// shape is still only a name, so when Temporal says it has no such execution
+// Argo is asked as well, and the workflow is absent only if both say so. Any
+// other Temporal failure is returned as it is: it settles nothing about the
+// workflow, and neither would Argo's "not found".
+func (h *Handlers) liveWorkflowStatus(ctx context.Context, namespace, name string) (wf map[string]interface{}, fromTemporal bool, err error) {
+	if !isDevLoopWorkflowID(name) {
+		wf, err = h.opts.Executor.GetWorkflowStatus(ctx, namespace, name)
+		return wf, false, err
 	}
-	return h.opts.Executor.GetWorkflowStatus(ctx, namespace, name)
+	if h.opts.TemporalClient == nil {
+		return nil, true, errors.New("dev-loop Temporal client not configured")
+	}
+	status, err := h.opts.TemporalClient.DescribeDevLoop(ctx, name)
+	if err == nil {
+		return map[string]interface{}{"status": status}, true, nil
+	}
+	if !temporalclient.IsNotFound(err) {
+		return nil, true, fmt.Errorf("describe dev-loop workflow: %w", err)
+	}
+	// Not the caller's namespace: it is derived from the audit operation,
+	// which names no Argo template for a DevLoop record.
+	wf, err = h.opts.Executor.GetWorkflowStatus(ctx, cronWorkflowNamespace, name)
+	if err != nil {
+		return nil, false, fmt.Errorf("no DevLoopWorkflow in Temporal, and in Argo: %w", err)
+	}
+	return wf, false, nil
 }
 
 func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
@@ -660,7 +671,7 @@ func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusNotFound, "workflow record not found in audit log")
 			return
 		}
-		wf, err := h.liveWorkflowStatus(r.Context(), cronWorkflowNamespace, name)
+		wf, fromTemporal, err := h.liveWorkflowStatus(r.Context(), cronWorkflowNamespace, name)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				writeError(w, http.StatusNotFound, "workflow record not found in audit log, and no live workflow found in namespace "+cronWorkflowNamespace)
@@ -673,8 +684,20 @@ func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
 			// the real story is "the cluster couldn't be asked." Log the
 			// detail server-side rather than pasting it into the response.
 			slog.Warn("live workflow lookup failed for cron fallback",
-				"workflow", name, "namespace", cronWorkflowNamespace, "error", err)
+				"workflow", name, "namespace", cronWorkflowNamespace, "temporal", fromTemporal, "error", err)
+			if fromTemporal {
+				writeError(w, http.StatusBadGateway, "workflow record not found in audit log, and Temporal could not be asked about this DevLoopWorkflow (workflow may still exist)")
+				return
+			}
 			writeError(w, http.StatusBadGateway, "workflow record not found in audit log, and live lookup in namespace "+cronWorkflowNamespace+" failed (cluster-side error, workflow may still exist)")
+			return
+		}
+		if fromTemporal {
+			writeJSON(w, http.StatusOK, map[string]interface{}{
+				"workflow": name,
+				"live":     wf,
+				"note":     "No audit log entry for this DevLoopWorkflow. Status fetched live from Temporal.",
+			})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
@@ -709,18 +732,35 @@ func (h *Handlers) GetWorkflow(w http.ResponseWriter, r *http.Request) {
 	// the client (see internal/audit/redact.go).
 	redactedEntry := audit.RedactEntry(*entry)
 
+	// A DevLoop audit record names no tenant, so the team check above lets
+	// any authenticated caller through to the record. The execution behind it
+	// is admin-only on its own route (requireDevLoopRead), and this one must
+	// not be a way around that.
+	if isDevLoopWorkflowID(name) && !user.IsAdmin() {
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"workflow":  name,
+			"audit":     redactedEntry,
+			"namespace": namespace,
+			"note":      "Live status not read: the status of a DevLoopWorkflow is available to platform admins only.",
+		})
+		return
+	}
+
 	// Fetch live status: Temporal for a DevLoopWorkflow id, Kubernetes
 	// (Argo) for everything else (mctl-api#275).
-	wf, err := h.liveWorkflowStatus(r.Context(), namespace, name)
+	wf, fromTemporal, err := h.liveWorkflowStatus(r.Context(), namespace, name)
 	if err != nil {
 		// Fallback to audit log only if live fetch fails. Distinguish a
 		// genuine absence from a cluster-side failure (RBAC denied, API
 		// server unreachable) so the note doesn't read as "gone" when the
 		// real story is "couldn't check."
 		var note string
-		if apierrors.IsNotFound(err) {
+		switch {
+		case apierrors.IsNotFound(err):
 			note = "Live status unavailable: " + err.Error()
-		} else {
+		case fromTemporal:
+			note = "Live status unavailable (Temporal could not be asked, not confirmed missing): " + err.Error()
+		default:
 			note = "Live status unavailable (cluster-side error, not confirmed missing): " + err.Error()
 		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{
