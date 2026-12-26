@@ -32,7 +32,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	jose "github.com/go-jose/go-jose/v4"
@@ -42,6 +41,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
 	"github.com/mctlhq/mctl-api/internal/auth/teamgrant"
+	"golang.org/x/net/idna"
 )
 
 // ErrServerError is returned by OAuth server operations that fail due to a
@@ -1273,18 +1273,23 @@ func parseRedirectPrefix(entry string) (*url.URL, error) {
 // sign in through the portal's own /servers-callback, which is per hostname.
 const sharedTenantCallbackHost = "oauth-callbacks.cloudflareaccess.com"
 
+// callbackHostProfile maps a host name the way a browser does before looking
+// it up (UTS 46). Underscores and the like stay allowed, as browsers allow
+// them.
+var callbackHostProfile = idna.New(idna.MapForLookup(), idna.StrictDomainName(false))
+
 // isSharedTenantCallback reports whether uri is on sharedTenantCallbackHost,
-// however the host is spelled. An unparsable uri counts as shared: it must
-// not be accepted on the strength of this check. So does a host with any
-// non-ASCII character: a browser maps U+3002 and other lookalikes to ".",
-// or to ASCII letters, so the string here would not be the host it visits.
+// however the host is spelled: it is compared in the ASCII form a browser
+// would visit, which maps U+3002 to "." and fullwidth letters to ASCII ones.
+// An unparsable uri, or a host with no such form, counts as shared: it must
+// not be accepted on the strength of this check.
 func isSharedTenantCallback(uri string) bool {
 	u, err := url.Parse(uri)
 	if err != nil {
 		return true
 	}
-	host := u.Hostname()
-	if strings.IndexFunc(host, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+	host, err := callbackHostProfile.ToASCII(u.Hostname())
+	if err != nil {
 		return true
 	}
 	return strings.EqualFold(strings.TrimRight(host, "."), sharedTenantCallbackHost)
