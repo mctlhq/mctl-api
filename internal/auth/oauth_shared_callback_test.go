@@ -37,6 +37,11 @@ func TestIsSharedTenantCallback(t *testing.T) {
 	for uri, want := range map[string]bool{
 		"https://oauth-callbacks.cloudflareaccess.com/cdn-cgi/access/outbound-oauth-callback": true,
 		"https://OAuth-Callbacks.CloudflareAccess.com./cdn-cgi/access/x":                      true,
+		"https://oauth-callbacks\u3002cloudflareaccess.com/cb":                                true,
+		"https://oauth-callbacks%E3%80%82cloudflareaccess.com/cb":                             true,
+		"https://oauth-callbacks\uff0ecloudflareaccess\uff61com/cb":                           true,
+		"https://\uff4fauth-callbacks.cloudflareaccess.com/cb":                                true,
+		"https://oauth-callbacks.cloudflareaccess.com../cb":                                   true,
 		"https://oauth-callbacks.cloudflareaccess.com:443/other":                              true,
 		"https://mcp.mctl.ai/servers-callback":                                                false,
 		"https://oauth-callbacks.cloudflareaccess.com.example.org/cb":                         false,
