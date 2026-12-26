@@ -1,5 +1,17 @@
 # Changelog
 
+## [4.190.1](https://github.com/mctlhq/mctl-api/compare/4.190.0...4.190.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **oauth:** compare the CIMD callback host in its browser ASCII form ([a5b2389](https://github.com/mctlhq/mctl-api/commit/a5b238908da81c50f3751f9453bef9d65548b26a))
+* **oauth:** refuse a CIMD callback whose host is not ASCII ([b8255f2](https://github.com/mctlhq/mctl-api/commit/b8255f2a71d3b3bb8c61ba5c9f811e9ba3f9cc6a))
+* **oauth:** refuse Cloudflare's shared callback for CIMD clients ([c4a020f](https://github.com/mctlhq/mctl-api/commit/c4a020f938c049e9a5a47aee07457e0003edea7b))
+* **oauth:** refuse Cloudflare's shared callback for CIMD clients ([b040e46](https://github.com/mctlhq/mctl-api/commit/b040e46bdc245d51bb7b97e999576aef5bfa8328))
+* **tenants:** reserve the photos namespace name ([75fdcb8](https://github.com/mctlhq/mctl-api/commit/75fdcb8fa89001f613b90be60b841a8d42dac914))
+* **tenants:** reserve the photos namespace name ([1e87279](https://github.com/mctlhq/mctl-api/commit/1e8727900ed1db3c400cdcdfa20c286d1c64867e))
+
 ## [4.190.0](https://github.com/mctlhq/mctl-api/compare/4.189.0...4.190.0) (2026-12-23)
 
 
