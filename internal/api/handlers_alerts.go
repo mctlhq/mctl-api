@@ -425,6 +425,7 @@ func (h *Handlers) UpdateIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("incident metadata update failed", "id", id, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
@@ -479,6 +480,7 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("incident metadata update failed", "id", id, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
@@ -542,6 +544,7 @@ func (h *Handlers) ResolveIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
+		slog.Error("incident metadata update failed", "id", id, "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}

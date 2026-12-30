@@ -3,6 +3,7 @@ package alerts
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -54,7 +55,7 @@ func validateTransition(current string, d MetadataDelta) error {
 func (s *Store) UpdateMetadata(ctx context.Context, tenant, id string, revision int64, d MetadataDelta) (*Alert, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("alerts metadata: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	var current string
@@ -63,10 +64,10 @@ func (s *Store) UpdateMetadata(ctx context.Context, tenant, id string, revision 
 		return nil, ErrMetadataConflict
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("alerts metadata: lock incident: %w", err)
 	}
 	if err := validateTransition(current, d); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("alerts metadata: validate transition: %w", err)
 	}
 	// A PATCH may echo the current status while editing another field.
 	// Only a dedicated ACK (nil Status) may explicitly re-acknowledge.
@@ -91,14 +92,14 @@ func (s *Store) UpdateMetadata(ctx context.Context, tenant, id string, revision 
 		return nil, ErrMetadataConflict
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("alerts metadata: write metadata: %w", err)
 	}
 	a.Evidence, err = s.getEvidence(ctx, tx, id)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("alerts metadata: load evidence: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("alerts metadata: commit: %w", err)
 	}
 	return a, nil
 }

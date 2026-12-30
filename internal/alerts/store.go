@@ -84,7 +84,18 @@ ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolved_by      TEXT NOT NULL DEFAU
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS metadata_revision BIGINT NOT NULL DEFAULT 1;
 CREATE OR REPLACE FUNCTION alerts_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-    NEW.metadata_revision := OLD.metadata_revision + 1;
+    -- A count-only fingerprint hit must not invalidate an in-flight edit.
+    IF ROW(NEW.status, NEW.analysis, NEW.proposed_fix, NEW.pr_url, NEW.pr_number,
+           NEW.confidence, NEW.resolved_at, NEW.resolved_by, NEW.acknowledged_at,
+           NEW.acknowledged_by, NEW.trace_id, NEW.workflow_name)
+       IS DISTINCT FROM
+       ROW(OLD.status, OLD.analysis, OLD.proposed_fix, OLD.pr_url, OLD.pr_number,
+           OLD.confidence, OLD.resolved_at, OLD.resolved_by, OLD.acknowledged_at,
+           OLD.acknowledged_by, OLD.trace_id, OLD.workflow_name) THEN
+        NEW.metadata_revision := OLD.metadata_revision + 1;
+    ELSE
+        NEW.metadata_revision := OLD.metadata_revision;
+    END IF;
     RETURN NEW;
 END $$;
 CREATE OR REPLACE TRIGGER alerts_revision BEFORE UPDATE ON alerts
@@ -258,8 +269,13 @@ func insertEvidence(ctx context.Context, tx pgx.Tx, alertID string, evidence []E
 	return nil
 }
 
-// Update patches an existing alert (status, analysis, pr_url, etc).
+// Update supports combined writes only with fresh evidence. HTTP edits use UpdateMetadata.
 func (s *Store) Update(ctx context.Context, a *Alert) error {
+	for _, ev := range a.Evidence {
+		if ev.ID != 0 || ev.AlertID != "" {
+			return errors.New("alerts store: update refuses hydrated evidence")
+		}
+	}
 	a.UpdatedAt = time.Now().UTC()
 
 	tx, err := s.pool.Begin(ctx)

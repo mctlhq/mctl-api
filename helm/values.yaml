@@ -421,3 +421,10 @@ podSecurityContext: {}
 #   {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 # together with the pod-level seccompProfile/runAsNonRoot/runAsUser above.
 containerSecurityContext: {}
+
+# Choose hook for full Helm upgrades or external after verifying a standalone
+# migration. Secret must already exist. DB URLs in envFrom are opaque to Helm.
+alertsMigration:
+  mode: ""
+  ownerSecret: ""
+  digest: ""

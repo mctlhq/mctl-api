@@ -1,0 +1,76 @@
+{{- $m := .Values.alertsMigration }}
+{{- if and (not $m.mode) (or .Values.env.ALERT_DB_URL .Values.env.AUDIT_DB_URL) }}
+{{- fail "set alertsMigration.mode to hook or external for a configured incident database" }}
+{{- end }}
+{{- if and $m.mode (not (has $m.mode (list "hook" "external"))) }}
+{{- fail "invalid alertsMigration.mode" }}
+{{- end }}
+{{- if eq $m.mode "hook" }}
+{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $m.digest) }}
+{{- fail "alertsMigration.digest must pin the approved image" }}
+{{- end }}
+{{- $owner := required "alertsMigration.ownerSecret is required" $m.ownerSecret }}
+{{- if or (eq $owner .Values.envFromSecret) (eq $owner .Values.envFromExtraSecret) (has $owner (.Values.envFromOptionalSecrets | default list)) }}
+{{- fail "migration credentials must not be imported by the API" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name | trunc 42 | trimSuffix "-" }}-alerts-migrate
+  annotations:
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mctl-api-alerts-migrate
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}@{{ $m.digest }}"
+          command: ["/usr/local/bin/alerts-migrate"]
+          env:
+            - name: ALERTS_MIGRATION_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $owner | quote }}
+                  key: url
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: {cpu: 25m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          {{- if .Values.postgresCA.secretName }}
+          volumeMounts:
+            - name: cnpg-ca
+              mountPath: /etc/cnpg
+              readOnly: true
+      volumes:
+        - name: cnpg-ca
+          secret:
+            secretName: {{ .Values.postgresCA.secretName | quote }}
+            items:
+              - key: {{ .Values.postgresCA.key | default "ca.crt" | quote }}
+                path: ca.crt
+          {{- end }}
+{{- end }}
