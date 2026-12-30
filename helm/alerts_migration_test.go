@@ -8,9 +8,9 @@ import (
 
 func TestAlertMigrationHook(t *testing.T) {
 	helm := requireHelm(t)
-	render := func(wantOK bool, values ...string) string {
+	renderRelease := func(release string, wantOK bool, values ...string) string {
 		t.Helper()
-		args := []string{"template", "mctl-api", "."}
+		args := []string{"template", release, "."}
 		for _, v := range values {
 			if v == "alertsMigration=null" {
 				// Simulate --reuse-values from a chart without this map.
@@ -26,6 +26,9 @@ func TestAlertMigrationHook(t *testing.T) {
 		}
 		return string(out)
 	}
+	render := func(ok bool, values ...string) string {
+		return renderRelease("mctl-api", ok, values...)
+	}
 	db := "env.AUDIT_DB_URL=fixture"
 	hook := "alertsMigration.mode=hook"
 	secret := "alertsMigration.ownerSecret=alerts-owner"
@@ -33,6 +36,12 @@ func TestAlertMigrationHook(t *testing.T) {
 	pin := "alertsMigration.digest=" + digest
 	if out := render(false, db, "alertsMigration=null"); !strings.Contains(out, "set alertsMigration.mode") {
 		t.Fatal("legacy values must still enforce the database gate")
+	}
+	for _, suffix := range []string{"a", "b"} {
+		release := strings.Repeat("x", 52) + suffix
+		if out := renderRelease(release, true, hook, secret, pin); !strings.Contains(out, "name: "+release+"-alerts-db\n") {
+			t.Fatal("migration Job must retain the full release name")
+		}
 	}
 	render(false, db)
 	render(false, "env.ALERT_DB_URL=fixture")

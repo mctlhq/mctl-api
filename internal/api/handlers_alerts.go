@@ -520,7 +520,11 @@ func decodeResolveReason(r io.Reader) (string, error) {
 		if err != nil {
 			return "", invalid
 		}
-		if strings.EqualFold(key.(string), "reason") {
+		name, ok := key.(string)
+		if !ok || strings.ContainsRune(name, utf8.RuneError) || strings.ContainsRune(name, 0) {
+			return "", invalid
+		}
+		if strings.EqualFold(name, "reason") {
 			if reason != nil || dec.Decode(&reason) != nil || reason == nil {
 				return "", invalid
 			}
@@ -539,6 +543,10 @@ func decodeResolveReason(r io.Reader) (string, error) {
 	}
 	if reason == nil {
 		return "", nil
+	}
+	// PostgreSQL text cannot represent NUL. Reject lossy surrogate decoding too.
+	if strings.ContainsRune(*reason, 0) || strings.ContainsRune(*reason, utf8.RuneError) {
+		return "", invalid
 	}
 	return *reason, nil
 }

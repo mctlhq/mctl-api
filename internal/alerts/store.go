@@ -98,8 +98,16 @@ BEGIN
     END IF;
     RETURN NEW;
 END $$;
-CREATE OR REPLACE TRIGGER alerts_revision BEFORE UPDATE ON alerts
-FOR EACH ROW EXECUTE FUNCTION alerts_bump_revision();
+-- Preserve existing triggers. The readiness check rejects incompatible
+-- definitions before the migration transaction can commit.
+DO $migration$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='alerts'::regclass AND tgname='alerts_revision') THEN
+        CREATE TRIGGER alerts_revision BEFORE UPDATE ON alerts
+        FOR EACH ROW EXECUTE FUNCTION alerts_bump_revision();
+    END IF;
+END
+$migration$;
 
 DROP INDEX IF EXISTS alerts_fingerprint_open;
 CREATE UNIQUE INDEX IF NOT EXISTS alerts_tenant_fingerprint_open

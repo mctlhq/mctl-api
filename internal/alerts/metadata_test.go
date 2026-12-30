@@ -60,3 +60,30 @@ func TestMetadataConcurrentOccurrence(t *testing.T) {
 		t.Fatal("stale edit accepted")
 	}
 }
+
+func TestMigrationPreservesForeignTrigger(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err = tx.Exec(ctx, `
+CREATE FUNCTION custom_alerts_revision() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE OR REPLACE TRIGGER alerts_revision BEFORE UPDATE ON alerts
+FOR EACH ROW EXECUTE FUNCTION custom_alerts_revision();`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, alertSchema); err != nil {
+		t.Fatal(err)
+	}
+	if ready(ctx, tx) == nil {
+		t.Fatal("accepted foreign revision trigger")
+	}
+	var preserved bool
+	if err = tx.QueryRow(ctx, `SELECT tgfoid='custom_alerts_revision()'::regprocedure FROM pg_trigger
+WHERE tgrelid='alerts'::regclass AND tgname='alerts_revision'`).Scan(&preserved); err != nil || !preserved {
+		t.Fatalf("custom trigger lost: %v", err)
+	}
+}
