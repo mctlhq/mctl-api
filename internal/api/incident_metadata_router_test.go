@@ -97,6 +97,7 @@ func TestIncidentMetadataRouter(t *testing.T) {
 	rejectInvalidResolve := func() {
 		before, entries := read(), len(log.List(1000))
 		for _, body := range []string{
+			"{\"reas\xffon\":\"done\"}", "{\"reason\":\"bad\xff\"}", strings.Repeat(" ", 1<<20) + "{}",
 			`{"reason":"done","reason":123}`, `{"reason":"a","Reason":"b"}`,
 			`{"reason":null}`, `{"reason":42}`, `null`, `[]`, `{"reason":"done"`,
 			`{"reason":"done"} {}`, `{} trailing`, `{"other":}`,

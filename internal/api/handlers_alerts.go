@@ -15,6 +15,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/mctlhq/mctl-api/internal/alerts"
@@ -497,7 +499,13 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 // An empty body is valid. Otherwise accept one object with an optional
 // string reason. Preserve unknown fields for older clients by skipping them.
 func decodeResolveReason(r io.Reader) (string, error) {
-	dec := json.NewDecoder(r)
+	// encoding/json silently replaces malformed UTF-8, including in keys.
+	const maxResolveBytes = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(r, maxResolveBytes+1))
+	if err != nil || len(raw) > maxResolveBytes || !utf8.Valid(raw) {
+		return "", errors.New("invalid resolve body")
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
 	first, err := dec.Token()
 	if err == io.EOF {
 		return "", nil

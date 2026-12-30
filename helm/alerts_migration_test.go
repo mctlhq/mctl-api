@@ -12,7 +12,12 @@ func TestAlertMigrationHook(t *testing.T) {
 		t.Helper()
 		args := []string{"template", "mctl-api", "."}
 		for _, v := range values {
-			args = append(args, "--set-string", v)
+			if v == "alertsMigration=null" {
+				// Simulate --reuse-values from a chart without this map.
+				args = append(args, "--set", v)
+			} else {
+				args = append(args, "--set-string", v)
+			}
 		}
 		// #nosec G204 -- fixed chart path and test-only values.
 		out, err := exec.Command(helm, args...).CombinedOutput()
@@ -26,6 +31,9 @@ func TestAlertMigrationHook(t *testing.T) {
 	secret := "alertsMigration.ownerSecret=alerts-owner"
 	digest := "sha256:" + strings.Repeat("a", 64)
 	pin := "alertsMigration.digest=" + digest
+	if out := render(false, db, "alertsMigration=null"); !strings.Contains(out, "set alertsMigration.mode") {
+		t.Fatal("legacy values must still enforce the database gate")
+	}
 	render(false, db)
 	render(false, "env.ALERT_DB_URL=fixture")
 	render(false, hook, secret)
@@ -39,7 +47,7 @@ func TestAlertMigrationHook(t *testing.T) {
 	if strings.Count(pinned, "@"+digest) != 1 {
 		t.Fatal("external migration requires a pinned API image")
 	}
-	for _, out := range []string{render(true), pinned} {
+	for _, out := range []string{render(true), render(true, "alertsMigration=null"), pinned} {
 		if strings.Contains(out, "alerts-migrate") {
 			t.Fatal("unexpected job")
 		}

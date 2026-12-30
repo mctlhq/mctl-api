@@ -1,11 +1,11 @@
-{{- $m := .Values.alertsMigration }}
+{{- $m := .Values.alertsMigration | default dict }}
 {{- if and (not $m.mode) (or .Values.env.ALERT_DB_URL .Values.env.AUDIT_DB_URL) }}
 {{- fail "set alertsMigration.mode to hook or external for a configured incident database" }}
 {{- end }}
 {{- if and $m.mode (not (has $m.mode (list "hook" "external"))) }}
 {{- fail "invalid alertsMigration.mode" }}
 {{- end }}
-{{- if and $m.mode (not (regexMatch "^sha256:[0-9a-f]{64}$" $m.digest)) }}
+{{- if and $m.mode (not (regexMatch "^sha256:[0-9a-f]{64}$" ($m.digest | default ""))) }}
 {{- fail "alertsMigration.digest must pin the approved image" }}
 {{- end }}
 {{- if eq $m.mode "hook" }}
