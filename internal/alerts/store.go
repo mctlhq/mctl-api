@@ -81,6 +81,34 @@ ALTER TABLE alerts ADD COLUMN IF NOT EXISTS trace_id         TEXT NOT NULL DEFAU
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS workflow_name    TEXT NOT NULL DEFAULT '';
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolved_by      TEXT NOT NULL DEFAULT '';
 
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS metadata_revision BIGINT NOT NULL DEFAULT 1;
+CREATE OR REPLACE FUNCTION alerts_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    -- A count-only fingerprint hit must not invalidate an in-flight edit.
+    IF ROW(NEW.status, NEW.analysis, NEW.proposed_fix, NEW.pr_url, NEW.pr_number,
+           NEW.confidence, NEW.resolved_at, NEW.resolved_by, NEW.acknowledged_at,
+           NEW.acknowledged_by, NEW.trace_id, NEW.workflow_name)
+       IS DISTINCT FROM
+       ROW(OLD.status, OLD.analysis, OLD.proposed_fix, OLD.pr_url, OLD.pr_number,
+           OLD.confidence, OLD.resolved_at, OLD.resolved_by, OLD.acknowledged_at,
+           OLD.acknowledged_by, OLD.trace_id, OLD.workflow_name) THEN
+        NEW.metadata_revision := OLD.metadata_revision + 1;
+    ELSE
+        NEW.metadata_revision := OLD.metadata_revision;
+    END IF;
+    RETURN NEW;
+END $$;
+-- Preserve existing triggers. The readiness check rejects incompatible
+-- definitions before the migration transaction can commit.
+DO $migration$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid='alerts'::regclass AND tgname='alerts_revision') THEN
+        CREATE TRIGGER alerts_revision BEFORE UPDATE ON alerts
+        FOR EACH ROW EXECUTE FUNCTION alerts_bump_revision();
+    END IF;
+END
+$migration$;
+
 DROP INDEX IF EXISTS alerts_fingerprint_open;
 CREATE UNIQUE INDEX IF NOT EXISTS alerts_tenant_fingerprint_open
   ON alerts (tenant, fingerprint)
@@ -101,14 +129,14 @@ CREATE INDEX IF NOT EXISTS alert_evidence_alert_id ON alert_evidence (alert_id);
 const alertColumns = `id, source, type, tenant, service, summary, severity, status,
 		 analysis, proposed_fix, pr_url, pr_number, confidence,
 		 created_at, updated_at, resolved_at, acknowledged_by, acknowledged_at,
-		 fingerprint, occurrence_count, last_seen_at, trace_id, workflow_name, resolved_by`
+		 fingerprint, occurrence_count, last_seen_at, trace_id, workflow_name, resolved_by, metadata_revision`
 
 func scanAlert(row pgx.Row, a *Alert) error {
 	if err := row.Scan(
 		&a.ID, &a.Source, &a.Type, &a.Tenant, &a.Service, &a.Summary, &a.Severity, &a.Status,
 		&a.Analysis, &a.ProposedFix, &a.PRURL, &a.PRNumber, &a.Confidence,
 		&a.CreatedAt, &a.UpdatedAt, &a.ResolvedAt, &a.AcknowledgedBy, &a.AcknowledgedAt,
-		&a.Fingerprint, &a.OccurrenceCount, &a.LastSeenAt, &a.TraceID, &a.WorkflowName, &a.ResolvedBy,
+		&a.Fingerprint, &a.OccurrenceCount, &a.LastSeenAt, &a.TraceID, &a.WorkflowName, &a.ResolvedBy, &a.Revision,
 	); err != nil {
 		return err
 	}
@@ -123,15 +151,15 @@ type Store struct {
 	releaseOnce sync.Once
 }
 
-// NewStore creates an alert store and auto-creates the schema.
+// NewStore creates an alert store after a separate owner migration.
 func NewStore(ctx context.Context, connStr string) (*Store, error) {
 	pool, err := pgshared.Open(ctx, connStr)
 	if err != nil {
 		return nil, fmt.Errorf("alerts store: connect: %w", err)
 	}
-	if _, err := pool.Exec(ctx, alertSchema); err != nil {
+	if err := ready(ctx, pool); err != nil {
 		pgshared.Release(pool)
-		return nil, fmt.Errorf("alerts store: create schema: %w", err)
+		return nil, fmt.Errorf("alerts store: run alerts-migrate before startup: %w", err)
 	}
 	slog.Info("alert store initialized")
 	return &Store{pool: pool}, nil
@@ -249,8 +277,13 @@ func insertEvidence(ctx context.Context, tx pgx.Tx, alertID string, evidence []E
 	return nil
 }
 
-// Update patches an existing alert (status, analysis, pr_url, etc).
+// Update supports combined writes only with fresh evidence. HTTP edits use UpdateMetadata.
 func (s *Store) Update(ctx context.Context, a *Alert) error {
+	for _, ev := range a.Evidence {
+		if ev.ID != 0 || ev.AlertID != "" {
+			return errors.New("alerts store: update refuses hydrated evidence")
+		}
+	}
 	a.UpdatedAt = time.Now().UTC()
 
 	tx, err := s.pool.Begin(ctx)

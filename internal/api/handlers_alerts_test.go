@@ -40,6 +40,9 @@ func newTestAlertStore(t *testing.T) *alerts.Store {
 	}
 
 	ctx := context.Background()
+	if err := alerts.Migrate(ctx, connStr); err != nil {
+		t.Fatal(err)
+	}
 	s, err := alerts.NewStore(ctx, connStr)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
