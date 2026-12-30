@@ -20,8 +20,9 @@ func main() {
 		log.Fatal("invalid migration database configuration")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := alerts.Migrate(ctx, dsn); err != nil {
+	err = alerts.Migrate(ctx, dsn)
+	cancel()
+	if err != nil {
 		log.Fatal(err)
 	}
 }

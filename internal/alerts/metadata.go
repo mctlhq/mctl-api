@@ -56,7 +56,7 @@ func (s *Store) UpdateMetadata(ctx context.Context, tenant, id string, revision 
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback(ctx)
+	defer func() { _ = tx.Rollback(ctx) }()
 	var current string
 	err = tx.QueryRow(ctx, "SELECT status FROM alerts WHERE tenant=$1 AND id=$2 AND metadata_revision=$3 FOR UPDATE", tenant, id, revision).Scan(&current)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -65,7 +65,7 @@ func (s *Store) UpdateMetadata(ctx context.Context, tenant, id string, revision 
 	if err != nil {
 		return nil, err
 	}
-	if err = validateTransition(current, d); err != nil {
+	if err := validateTransition(current, d); err != nil {
 		return nil, err
 	}
 	// A PATCH may echo the current status while editing another field.
@@ -97,7 +97,7 @@ func (s *Store) UpdateMetadata(ctx context.Context, tenant, id string, revision 
 	if err != nil {
 		return nil, err
 	}
-	if err = tx.Commit(ctx); err != nil {
+	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
 	return a, nil

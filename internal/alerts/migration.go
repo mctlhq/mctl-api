@@ -67,7 +67,7 @@ func Migrate(ctx context.Context, dsn string) error {
 	if e != nil {
 		return e
 	}
-	defer c.Close(context.Background())
+	defer func() { _ = c.Close(context.Background()) }()
 	for attempt := 1; attempt <= 3; attempt++ {
 		e = pgx.BeginFunc(ctx, c, func(tx pgx.Tx) error {
 			if _, e := tx.Exec(ctx, "SET LOCAL lock_timeout='1s'; SET LOCAL statement_timeout='8s'; SELECT pg_advisory_xact_lock(71204, 11)"); e != nil {
