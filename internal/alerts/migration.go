@@ -44,6 +44,7 @@ AND tgname='alerts_revision' AND tgenabled IN ('O','A') AND tgfoid='alerts_bump_
  AND tgqual IS NULL AND tgattr=''::int2vector AND tgnargs=0),
  EXISTS (SELECT FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
  WHERE a.attrelid='alerts'::regclass AND a.attname='metadata_revision' AND a.atttypid='bigint'::regtype
+ AND NOT a.attisdropped AND a.attgenerated='' AND a.attidentity=''
  AND a.attnotnull AND pg_get_expr(d.adbin,d.adrelid)='1'),
  EXISTS (SELECT FROM pg_index WHERE indrelid='alerts'::regclass AND indexrelid='alerts_tenant_fingerprint_open'::regclass AND indisvalid AND indisunique
  AND indisready AND indimmediate AND indnkeyatts=2 AND indnatts=2

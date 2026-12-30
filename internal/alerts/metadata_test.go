@@ -87,3 +87,23 @@ WHERE tgrelid='alerts'::regclass AND tgname='alerts_revision'`).Scan(&preserved)
 		t.Fatalf("custom trigger lost: %v", err)
 	}
 }
+
+func TestMigrationRejectsGeneratedRevision(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err = tx.Exec(ctx, `ALTER TABLE alerts DROP COLUMN metadata_revision;
+ALTER TABLE alerts ADD COLUMN metadata_revision BIGINT GENERATED ALWAYS AS (1) STORED NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tx.Exec(ctx, alertSchema); err != nil {
+		t.Fatal(err)
+	}
+	if ready(ctx, tx) == nil {
+		t.Fatal("accepted generated revision column")
+	}
+}

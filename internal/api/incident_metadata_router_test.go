@@ -110,6 +110,13 @@ func TestIncidentMetadataRouter(t *testing.T) {
 		}
 	}
 	rejectInvalidResolve()
+	entriesBefore := len(log.List(1000))
+	for _, field := range []string{"analysis", "proposed_fix", "pr_url", "confidence", "status"} {
+		call(dev, "", `{"`+field+`":"a\u0000b"}`, 400)
+	}
+	if !reflect.DeepEqual(read(), orig) || len(log.List(1000)) != entriesBefore {
+		t.Fatal("invalid patch changed state or audit")
+	}
 	call(dev, "", `{"analysis":"checked"}`, 200)
 	call(dev, "/ack", "", 200)
 	call(owner, "/resolve", `{"reason":"done"}`, 200)
@@ -135,6 +142,10 @@ func TestIncidentMetadataRouter(t *testing.T) {
 	call(dev, "/resolve", `{"reason":"additional"}`, 200)
 	if y := read(); y.ResolvedBy != x.ResolvedBy || !y.ResolvedAt.Equal(*x.ResolvedAt) || !strings.Contains(y.Analysis, "additional") {
 		t.Fatal("repeat reason")
+	}
+	call(owner, "/resolve", `{"reason":"Imported: \ufffd � \ud83d\ude00 \\u0000"}`, 200)
+	if !strings.Contains(read().Analysis, `Imported: � � 😀 \u0000`) {
+		t.Fatal("valid Unicode or literal escape lost")
 	}
 	t.Log("resolved: ACK and PATCH refused, audit and row unchanged, repeat reason retained resolver")
 	a.ID = "second-metadata"

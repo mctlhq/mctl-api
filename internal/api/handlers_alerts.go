@@ -407,8 +407,9 @@ func (h *Handlers) UpdateIncident(w http.ResponseWriter, r *http.Request) {
 		Confidence  *string         `json:"confidence"`
 		TraceID     json.RawMessage `json:"trace_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	raw, err := readIncidentMetadata(r.Body)
+	if err != nil || json.Unmarshal(raw, &patch) != nil {
+		writeError(w, http.StatusBadRequest, "invalid incident patch")
 		return
 	}
 
@@ -496,14 +497,56 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, existing)
 }
 
+// Validate before encoding/json can replace invalid UTF-8 or unpaired
+// surrogates with U+FFFD. PostgreSQL text cannot represent NUL.
+func readIncidentMetadata(r io.Reader) ([]byte, error) {
+	const limit = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil || len(raw) > limit || !utf8.Valid(raw) || !validIncidentEscapes(raw) {
+		return nil, errors.New("invalid incident metadata")
+	}
+	return raw, nil
+}
+
+// JSON syntax is checked by the caller. Skip escaped backslashes so a
+// literal sequence such as "\\u0000" remains ordinary text.
+func validIncidentEscapes(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) || raw[i] != 'u' {
+			continue
+		}
+		if i+5 > len(raw) {
+			return false
+		}
+		unit, err := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		if err != nil || unit == 0 || (unit >= 0xdc00 && unit <= 0xdfff) {
+			return false
+		}
+		i += 4
+		if unit >= 0xd800 && unit <= 0xdbff {
+			if i+7 > len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return false
+			}
+			low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 6
+		}
+	}
+	return true
+}
+
 // An empty body is valid. Otherwise accept one object with an optional
-// string reason. Preserve unknown fields for older clients by skipping them.
+// string reason. Skip unknown fields for older clients.
 func decodeResolveReason(r io.Reader) (string, error) {
-	// encoding/json silently replaces malformed UTF-8, including in keys.
-	const maxResolveBytes = 1 << 20
-	raw, err := io.ReadAll(io.LimitReader(r, maxResolveBytes+1))
-	if err != nil || len(raw) > maxResolveBytes || !utf8.Valid(raw) {
-		return "", errors.New("invalid resolve body")
+	raw, err := readIncidentMetadata(r)
+	if err != nil {
+		return "", err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	first, err := dec.Token()
@@ -521,7 +564,7 @@ func decodeResolveReason(r io.Reader) (string, error) {
 			return "", invalid
 		}
 		name, ok := key.(string)
-		if !ok || strings.ContainsRune(name, utf8.RuneError) || strings.ContainsRune(name, 0) {
+		if !ok {
 			return "", invalid
 		}
 		if strings.EqualFold(name, "reason") {
@@ -543,10 +586,6 @@ func decodeResolveReason(r io.Reader) (string, error) {
 	}
 	if reason == nil {
 		return "", nil
-	}
-	// PostgreSQL text cannot represent NUL. Reject lossy surrogate decoding too.
-	if strings.ContainsRune(*reason, 0) || strings.ContainsRune(*reason, utf8.RuneError) {
-		return "", invalid
 	}
 	return *reason, nil
 }
