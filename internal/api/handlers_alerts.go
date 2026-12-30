@@ -407,7 +407,7 @@ func (h *Handlers) UpdateIncident(w http.ResponseWriter, r *http.Request) {
 		Confidence  *string         `json:"confidence"`
 		TraceID     json.RawMessage `json:"trace_id"`
 	}
-	raw, err := readIncidentMetadata(r.Body)
+	raw, err := readIncidentMetadata(r.Body, false)
 	if err != nil || json.Unmarshal(raw, &patch) != nil {
 		writeError(w, http.StatusBadRequest, "invalid incident patch")
 		return
@@ -499,11 +499,43 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 
 // Validate before encoding/json can replace invalid UTF-8 or unpaired
 // surrogates with U+FFFD. PostgreSQL text cannot represent NUL.
-func readIncidentMetadata(r io.Reader) ([]byte, error) {
+func readIncidentMetadata(r io.Reader, optional bool) ([]byte, error) {
 	const limit = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
 	if err != nil || len(raw) > limit || !utf8.Valid(raw) || !validIncidentEscapes(raw) {
 		return nil, errors.New("invalid incident metadata")
+	}
+	if optional && len(bytes.Trim(raw, " \t\r\n")) == 0 {
+		return nil, nil
+	}
+	// encoding/json matches struct fields case-insensitively and lets the
+	// last value win. Check the decoded keys before binding either request.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return nil, errors.New("expected metadata object")
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok {
+			return nil, errors.New("invalid metadata field")
+		}
+		name = strings.ToUpper(name)
+		if seen[name] {
+			return nil, errors.New("duplicate metadata field")
+		}
+		seen[name] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, errors.New("invalid metadata object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected trailing data")
 	}
 	return raw, nil
 }
@@ -544,48 +576,22 @@ func validIncidentEscapes(raw []byte) bool {
 // An empty body is valid. Otherwise accept one object with an optional
 // string reason. Skip unknown fields for older clients.
 func decodeResolveReason(r io.Reader) (string, error) {
-	raw, err := readIncidentMetadata(r)
-	if err != nil {
+	raw, err := readIncidentMetadata(r, true)
+	if err != nil || raw == nil {
 		return "", err
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	first, err := dec.Token()
-	if err == io.EOF {
-		return "", nil
+	var body struct {
+		Reason json.RawMessage `json:"reason"`
 	}
-	invalid := errors.New("invalid resolve request")
-	if err != nil || first != json.Delim('{') {
-		return "", invalid
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "", err
+	}
+	if body.Reason == nil {
+		return "", nil
 	}
 	var reason *string
-	for dec.More() {
-		key, err := dec.Token()
-		if err != nil {
-			return "", invalid
-		}
-		name, ok := key.(string)
-		if !ok {
-			return "", invalid
-		}
-		if strings.EqualFold(name, "reason") {
-			if reason != nil || dec.Decode(&reason) != nil || reason == nil {
-				return "", invalid
-			}
-		} else {
-			var ignored json.RawMessage
-			if err := dec.Decode(&ignored); err != nil {
-				return "", invalid
-			}
-		}
-	}
-	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
-		return "", invalid
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return "", invalid
-	}
-	if reason == nil {
-		return "", nil
+	if json.Unmarshal(body.Reason, &reason) != nil || reason == nil {
+		return "", errors.New("expected string reason")
 	}
 	return *reason, nil
 }

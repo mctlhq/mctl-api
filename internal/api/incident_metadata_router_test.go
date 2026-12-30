@@ -111,6 +111,13 @@ func TestIncidentMetadataRouter(t *testing.T) {
 	}
 	rejectInvalidResolve()
 	entriesBefore := len(log.List(1000))
+	for _, body := range []string{
+		`{"status":"resolved","Status":null,"analysis":"checked"}`,
+		`{"analysis":"x","anal\u0079sis":"y"}`, `{"pr_url":"a","PR_URL":"b"}`,
+		`null`, `{} {}`, `{"status":"resolved","status":"open"}`,
+	} {
+		call(dev, "", body, 400)
+	}
 	for _, field := range []string{"analysis", "proposed_fix", "pr_url", "confidence", "status"} {
 		call(dev, "", `{"`+field+`":"a\u0000b"}`, 400)
 	}
