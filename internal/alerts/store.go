@@ -81,6 +81,15 @@ ALTER TABLE alerts ADD COLUMN IF NOT EXISTS trace_id         TEXT NOT NULL DEFAU
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS workflow_name    TEXT NOT NULL DEFAULT '';
 ALTER TABLE alerts ADD COLUMN IF NOT EXISTS resolved_by      TEXT NOT NULL DEFAULT '';
 
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS metadata_revision BIGINT NOT NULL DEFAULT 1;
+CREATE OR REPLACE FUNCTION alerts_bump_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.metadata_revision := OLD.metadata_revision + 1;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE TRIGGER alerts_revision BEFORE UPDATE ON alerts
+FOR EACH ROW EXECUTE FUNCTION alerts_bump_revision();
+
 DROP INDEX IF EXISTS alerts_fingerprint_open;
 CREATE UNIQUE INDEX IF NOT EXISTS alerts_tenant_fingerprint_open
   ON alerts (tenant, fingerprint)
@@ -101,14 +110,14 @@ CREATE INDEX IF NOT EXISTS alert_evidence_alert_id ON alert_evidence (alert_id);
 const alertColumns = `id, source, type, tenant, service, summary, severity, status,
 		 analysis, proposed_fix, pr_url, pr_number, confidence,
 		 created_at, updated_at, resolved_at, acknowledged_by, acknowledged_at,
-		 fingerprint, occurrence_count, last_seen_at, trace_id, workflow_name, resolved_by`
+		 fingerprint, occurrence_count, last_seen_at, trace_id, workflow_name, resolved_by, metadata_revision`
 
 func scanAlert(row pgx.Row, a *Alert) error {
 	if err := row.Scan(
 		&a.ID, &a.Source, &a.Type, &a.Tenant, &a.Service, &a.Summary, &a.Severity, &a.Status,
 		&a.Analysis, &a.ProposedFix, &a.PRURL, &a.PRNumber, &a.Confidence,
 		&a.CreatedAt, &a.UpdatedAt, &a.ResolvedAt, &a.AcknowledgedBy, &a.AcknowledgedAt,
-		&a.Fingerprint, &a.OccurrenceCount, &a.LastSeenAt, &a.TraceID, &a.WorkflowName, &a.ResolvedBy,
+		&a.Fingerprint, &a.OccurrenceCount, &a.LastSeenAt, &a.TraceID, &a.WorkflowName, &a.ResolvedBy, &a.Revision,
 	); err != nil {
 		return err
 	}
@@ -123,15 +132,15 @@ type Store struct {
 	releaseOnce sync.Once
 }
 
-// NewStore creates an alert store and auto-creates the schema.
+// NewStore creates an alert store after a separate owner migration.
 func NewStore(ctx context.Context, connStr string) (*Store, error) {
 	pool, err := pgshared.Open(ctx, connStr)
 	if err != nil {
 		return nil, fmt.Errorf("alerts store: connect: %w", err)
 	}
-	if _, err := pool.Exec(ctx, alertSchema); err != nil {
+	if err := ready(ctx, pool); err != nil {
 		pgshared.Release(pool)
-		return nil, fmt.Errorf("alerts store: create schema: %w", err)
+		return nil, fmt.Errorf("alerts store: run alerts-migrate before startup: %w", err)
 	}
 	slog.Info("alert store initialized")
 	return &Store{pool: pool}, nil

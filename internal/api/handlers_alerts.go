@@ -410,38 +410,22 @@ func (h *Handlers) UpdateIncident(w http.ResponseWriter, r *http.Request) {
 	}
 
 	previousStatus := existing.Status
-	if patch.Status != nil {
-		existing.Status = *patch.Status
+	delta := alerts.MetadataDelta{Status: patch.Status, Analysis: patch.Analysis, ProposedFix: patch.ProposedFix, PRURL: patch.PRURL, PRNumber: patch.PRNumber, Confidence: patch.Confidence, TraceID: validIncidentTraceID(patch.TraceID), Resolver: principalOf(user)}
+	if patch.Status != nil && *patch.Status == alerts.StatusAcknowledged {
+		actor := user.ID
+		delta.AckBy = &actor
 	}
-	// A PATCH that resolves is a resolve: it records who and when, the same
-	// as POST .../resolve, so the resolver is never lost by taking this path.
-	if existing.Status == alerts.StatusResolved && previousStatus != alerts.StatusResolved {
-		now := time.Now().UTC()
-		existing.ResolvedAt = &now
-		existing.ResolvedBy = principalOf(user)
+	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
+	if errors.Is(err, alerts.ErrTransition) {
+		writeError(w, http.StatusConflict, "invalid incident status transition")
+		return
 	}
-	if patch.Analysis != nil {
-		existing.Analysis = *patch.Analysis
+	if errors.Is(err, alerts.ErrMetadataConflict) {
+		writeError(w, http.StatusConflict, "incident changed; reload before retrying")
+		return
 	}
-	if patch.ProposedFix != nil {
-		existing.ProposedFix = *patch.ProposedFix
-	}
-	if patch.PRURL != nil {
-		existing.PRURL = *patch.PRURL
-	}
-	if patch.PRNumber != nil {
-		existing.PRNumber = *patch.PRNumber
-	}
-	if patch.Confidence != nil {
-		existing.Confidence = *patch.Confidence
-	}
-
-	if id := validIncidentTraceID(patch.TraceID); id != "" {
-		existing.TraceID = id
-	}
-
-	if err := h.opts.AlertStore.Update(r.Context(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to update incident: "+err.Error())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
 	h.auditIncidentChange(r, user, "incident-update", incidentChange{
@@ -484,13 +468,18 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 	userID := user.ID
 	previousStatus := existing.Status
 
-	now := time.Now().UTC()
-	existing.AcknowledgedBy = userID
-	existing.AcknowledgedAt = &now
-	existing.Status = alerts.StatusAcknowledged
-
-	if err := h.opts.AlertStore.Update(r.Context(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to acknowledge incident: "+err.Error())
+	delta := alerts.MetadataDelta{AckBy: &userID}
+	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
+	if errors.Is(err, alerts.ErrTransition) {
+		writeError(w, http.StatusConflict, "invalid incident status transition")
+		return
+	}
+	if errors.Is(err, alerts.ErrMetadataConflict) {
+		writeError(w, http.StatusConflict, "incident changed; reload before retrying")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
 	h.auditIncidentChange(r, user, "incident-ack", incidentChange{
@@ -536,27 +525,24 @@ func (h *Handlers) ResolveIncident(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	previousStatus := existing.Status
-	if previousStatus == alerts.StatusResolved {
-		// Already resolved: the first resolver and time stand. A repeat
-		// with nothing to add changes nothing and records nothing; one
-		// with a reason only appends it, and is audited as that.
-		if body.Reason == "" {
-			labelStoredTrace(existing, traceNotDerived)
-			writeJSON(w, http.StatusOK, existing)
-			return
-		}
-	} else {
-		now := time.Now().UTC()
-		existing.Status = alerts.StatusResolved
-		existing.ResolvedAt = &now
-		existing.ResolvedBy = principalOf(user)
+	if previousStatus == alerts.StatusResolved && body.Reason == "" {
+		labelStoredTrace(existing, traceNotDerived)
+		writeJSON(w, http.StatusOK, existing)
+		return
 	}
-	if body.Reason != "" {
-		existing.Analysis = existing.Analysis + "\n\nResolution: " + body.Reason
+	status := alerts.StatusResolved
+	delta := alerts.MetadataDelta{Status: &status, Resolver: principalOf(user), Reason: body.Reason}
+	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
+	if errors.Is(err, alerts.ErrTransition) {
+		writeError(w, http.StatusConflict, "invalid incident status transition")
+		return
 	}
-
-	if err := h.opts.AlertStore.Update(r.Context(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve incident: "+err.Error())
+	if errors.Is(err, alerts.ErrMetadataConflict) {
+		writeError(w, http.StatusConflict, "incident changed; reload before retrying")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
 	h.auditIncidentChange(r, user, "incident-resolve", incidentChange{

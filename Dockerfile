@@ -11,6 +11,7 @@ RUN go mod download
 COPY . .
 
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /mctl-api ./cmd/api
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /alerts-migrate ./cmd/alerts-migrate
 
 FROM alpine:3.24
 
@@ -19,6 +20,7 @@ RUN apk add --no-cache ca-certificates git openssh-client
 RUN addgroup -g 1000 app && adduser -D -u 1000 -G app app
 
 COPY --from=builder /mctl-api /usr/local/bin/mctl-api
+COPY --from=builder /alerts-migrate /usr/local/bin/alerts-migrate
 
 USER app:app
 

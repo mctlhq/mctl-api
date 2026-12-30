@@ -71,6 +71,7 @@ const (
 
 // Alert is the central incident record stored by mctl-api.
 type Alert struct {
+	Revision    int64      `json:"-"`
 	ID          string     `json:"id"`
 	Source      string     `json:"source"`
 	Type        string     `json:"type"`
