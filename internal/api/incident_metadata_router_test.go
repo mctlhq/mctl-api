@@ -94,6 +94,20 @@ func TestIncidentMetadataRouter(t *testing.T) {
 		t.Fatal("denied mutation")
 	}
 	dev, owner := token("dan-dev"), token("olga-owner")
+	rejectInvalidResolve := func() {
+		before, entries := read(), len(log.List(1000))
+		for _, body := range []string{
+			`{"reason":"done","reason":123}`, `{"reason":"a","Reason":"b"}`,
+			`{"reason":null}`, `{"reason":42}`, `null`, `[]`, `{"reason":"done"`,
+			`{"reason":"done"} {}`, `{} trailing`, `{"other":}`,
+		} {
+			call(owner, "/resolve", body, 400)
+			if !reflect.DeepEqual(read(), before) || len(log.List(1000)) != entries {
+				t.Fatalf("invalid resolve changed state or audit for %s", body)
+			}
+		}
+	}
+	rejectInvalidResolve()
 	call(dev, "", `{"analysis":"checked"}`, 200)
 	call(dev, "/ack", "", 200)
 	call(owner, "/resolve", `{"reason":"done"}`, 200)
@@ -109,7 +123,10 @@ func TestIncidentMetadataRouter(t *testing.T) {
 	if !reflect.DeepEqual(read(), x) || len(log.List(1000)) != before {
 		t.Fatal("rejected requests changed state or audit")
 	}
+	rejectInvalidResolve()
 	call(owner, "/resolve", "", 200)
+	call(owner, "/resolve", "  ", 200)
+	call(owner, "/resolve", `{"other":{"field":true}}`, 200)
 	if !reflect.DeepEqual(read(), x) {
 		t.Fatal("repeat changed state")
 	}

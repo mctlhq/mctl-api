@@ -5,10 +5,10 @@
 {{- if and $m.mode (not (has $m.mode (list "hook" "external"))) }}
 {{- fail "invalid alertsMigration.mode" }}
 {{- end }}
-{{- if eq $m.mode "hook" }}
-{{- if not (regexMatch "^sha256:[0-9a-f]{64}$" $m.digest) }}
+{{- if and $m.mode (not (regexMatch "^sha256:[0-9a-f]{64}$" $m.digest)) }}
 {{- fail "alertsMigration.digest must pin the approved image" }}
 {{- end }}
+{{- if eq $m.mode "hook" }}
 {{- $owner := required "alertsMigration.ownerSecret is required" $m.ownerSecret }}
 {{- if or (eq $owner .Values.envFromSecret) (eq $owner .Values.envFromExtraSecret) (has $owner (.Values.envFromOptionalSecrets | default list)) }}
 {{- fail "migration credentials must not be imported by the API" }}

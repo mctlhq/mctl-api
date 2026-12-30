@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -493,6 +494,47 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, existing)
 }
 
+// An empty body is valid. Otherwise accept one object with an optional
+// string reason. Preserve unknown fields for older clients by skipping them.
+func decodeResolveReason(r io.Reader) (string, error) {
+	dec := json.NewDecoder(r)
+	first, err := dec.Token()
+	if err == io.EOF {
+		return "", nil
+	}
+	invalid := errors.New("invalid resolve request")
+	if err != nil || first != json.Delim('{') {
+		return "", invalid
+	}
+	var reason *string
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return "", invalid
+		}
+		if strings.EqualFold(key.(string), "reason") {
+			if reason != nil || dec.Decode(&reason) != nil || reason == nil {
+				return "", invalid
+			}
+		} else {
+			var ignored json.RawMessage
+			if err := dec.Decode(&ignored); err != nil {
+				return "", invalid
+			}
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return "", invalid
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return "", invalid
+	}
+	if reason == nil {
+		return "", nil
+	}
+	return *reason, nil
+}
+
 // ResolveIncident handles POST /api/v1/incidents/{id}/resolve.
 func (h *Handlers) ResolveIncident(w http.ResponseWriter, r *http.Request) {
 	if h.opts.AlertStore == nil {
@@ -521,19 +563,20 @@ func (h *Handlers) ResolveIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var body struct {
-		Reason string `json:"reason"`
+	reason, err := decodeResolveReason(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid resolve request")
+		return
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	previousStatus := existing.Status
-	if previousStatus == alerts.StatusResolved && body.Reason == "" {
+	if previousStatus == alerts.StatusResolved && reason == "" {
 		labelStoredTrace(existing, traceNotDerived)
 		writeJSON(w, http.StatusOK, existing)
 		return
 	}
 	status := alerts.StatusResolved
-	delta := alerts.MetadataDelta{Status: &status, Resolver: principalOf(user), Reason: body.Reason}
+	delta := alerts.MetadataDelta{Status: &status, Resolver: principalOf(user), Reason: reason}
 	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
 	if errors.Is(err, alerts.ErrTransition) {
 		writeError(w, http.StatusConflict, "invalid incident status transition")

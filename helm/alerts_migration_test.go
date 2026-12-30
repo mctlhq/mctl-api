@@ -32,7 +32,14 @@ func TestAlertMigrationHook(t *testing.T) {
 	render(false, hook, pin)
 	render(false, hook, pin, secret, "envFromSecret=alerts-owner")
 	render(false, hook, pin, secret, "envFromOptionalSecrets[0]=alerts-owner")
-	for _, out := range []string{render(true), render(true, db, "alertsMigration.mode=external")} {
+	external := "alertsMigration.mode=external"
+	render(false, db, external)
+	render(false, db, external, "alertsMigration.digest=latest")
+	pinned := render(true, db, external, pin)
+	if strings.Count(pinned, "@"+digest) != 1 {
+		t.Fatal("external migration requires a pinned API image")
+	}
+	for _, out := range []string{render(true), pinned} {
 		if strings.Contains(out, "alerts-migrate") {
 			t.Fatal("unexpected job")
 		}
