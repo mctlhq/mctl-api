@@ -419,16 +419,6 @@ func (s *OAuthServer) unusedClientRetention() time.Duration {
 	return s.UnusedClientRetention
 }
 
-// persistedClientExpired reports whether c is past its retention at now.
-func (s *OAuthServer) persistedClientExpired(c clientstore.Client, now time.Time) bool {
-	idle := now.Sub(c.LastSeenAt)
-	if r := s.persistedClientRetention(); r > 0 && idle > r {
-		return true
-	}
-	r := s.unusedClientRetention()
-	return c.UsedAt.IsZero() && r > 0 && idle > r
-}
-
 // ErrClientIDTaken is returned by RegisterDynamicClient when the id derived
 // for a registration is already held by something else: a pre-registered
 // client, or (only on a hash collision) a stored client with different
@@ -706,7 +696,18 @@ func (s *OAuthServer) RegisterClient(name string, redirectURIs []string) Registe
 // its existing record back rather than a new row, and the record outlives the
 // process. The caller must have validated the redirect URIs already.
 func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) (RegisteredClient, error) {
+	return s.RegisterDynamicClientWithin(name, redirectURIs, nil)
+}
+
+// RegisterDynamicClientWithin is RegisterDynamicClient under a limit on new
+// clients: admit, when not nil, is asked only when the registration would
+// create a client (see clientstore.Store.Register; without a ClientStore every
+// one does), and when it returns false the error is clientstore.ErrNotAdmitted.
+func (s *OAuthServer) RegisterDynamicClientWithin(name string, redirectURIs []string, admit func() bool) (RegisteredClient, error) {
 	if s.ClientStore == nil {
+		if admit != nil && !admit() {
+			return RegisteredClient{}, clientstore.ErrNotAdmitted
+		}
 		return s.RegisterClient(name, redirectURIs), nil
 	}
 	uris := canonicalRedirectURIs(redirectURIs)
@@ -726,7 +727,10 @@ func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) 
 		ClientID:     clientID,
 		ClientName:   name,
 		RedirectURIs: uris,
-	}, max)
+	}, max, admit)
+	if errors.Is(err, clientstore.ErrNotAdmitted) {
+		return RegisteredClient{}, err
+	}
 	if err != nil {
 		slog.Error("oauth: client store register failed", "error", err)
 		return RegisteredClient{}, fmt.Errorf("register client: %w", ErrServerError)
@@ -739,36 +743,6 @@ func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) 
 		return RegisteredClient{}, fmt.Errorf("register client: %w", ErrClientIDTaken)
 	}
 	return fromStored(stored), nil
-}
-
-// DynamicClientID returns the id RegisterDynamicClient gives this metadata.
-// ok is false without a ClientStore, where every registration mints a new id.
-func (s *OAuthServer) DynamicClientID(name string, redirectURIs []string) (id string, ok bool) {
-	if s.ClientStore == nil {
-		return "", false
-	}
-	return derivedClientID(name, canonicalRedirectURIs(redirectURIs)), true
-}
-
-// CreatesDynamicClient reports whether registering this metadata would add a
-// client rather than return a stored one. Always true without a ClientStore.
-// An error means the store could not be read, so the answer is not known. The
-// lookup has the store's own time budget, the same as the write that follows
-// it: with clientLookupTimeout, a slow database would fail the lookup and
-// still take the write.
-func (s *OAuthServer) CreatesDynamicClient(ctx context.Context, name string, redirectURIs []string) (bool, error) {
-	id, ok := s.DynamicClientID(name, redirectURIs)
-	if !ok {
-		return true, nil
-	}
-	stored, err := s.ClientStore.Get(ctx, id)
-	if errors.Is(err, clientstore.ErrNotFound) {
-		return true, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("look up client registration: %w", err)
-	}
-	return s.persistedClientExpired(stored, time.Now()), nil
 }
 
 func fromStored(c clientstore.Client) RegisteredClient {
@@ -862,7 +836,9 @@ func (s *OAuthServer) GetClient(clientID string) (RegisteredClient, bool) {
 	}
 	// Read as absent once past retention, without waiting for the GC
 	// ticker, for the same reason the in-memory registry expires on read.
-	if s.persistedClientExpired(stored, time.Now()) {
+	// UnusedClientRetention is enforced by GC alone: the row is only a record
+	// of the client's name and callbacks, so it serves until it is deleted.
+	if r := s.persistedClientRetention(); r > 0 && time.Since(stored.LastSeenAt) > r {
 		return RegisteredClient{}, false
 	}
 	return fromStored(stored), true

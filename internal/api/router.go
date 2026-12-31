@@ -538,7 +538,7 @@ type Handlers struct {
 	// cloudflareApplyApproval is the cloudflare-apply grant page; nil when not mounted.
 	cloudflareApplyApproval *cloudflareApplyDecider
 	// newClients limits how many dynamic clients one address may create.
-	newClients *registrationLimiter
+	newClients *httprate.RateLimiter
 }
 
 // NewRouter creates the HTTP router with all API routes.

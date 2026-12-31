@@ -110,8 +110,8 @@ func TestOAuthRegister_RepeatsDoNotCountAsNew(t *testing.T) {
 	}
 }
 
-// gatedStore looks a client up at once but answers only when release is
-// closed, so that concurrent registrations all find the client missing.
+// gatedStore answers a lookup only when release is closed, so that anything
+// that decides from a lookup sees every concurrent registration as new.
 type gatedStore struct {
 	*clientstoretest.MemoryStore
 	release chan struct{}
@@ -123,32 +123,99 @@ func (g gatedStore) Get(ctx context.Context, id string) (clientstore.Client, err
 	return c, err
 }
 
-// A desktop client that registers once per process at the same moment spends
-// one slot of the hourly limit, not one per process.
+// A client that registers once per process at the same moment spends one slot
+// of the hourly limit, even when its processes leave from different addresses.
 func TestOAuthRegister_ConcurrentSameClientCountsOnce(t *testing.T) {
 	store := gatedStore{clientstoretest.New(), make(chan struct{})}
 	h := newLimitedHandlers(store)
 	const processes = 8
+	addr := func(i int) string { return fmt.Sprintf("198.51.100.%d", 7+i%2) }
 	codes := make(chan int, processes)
-	for range processes {
+	for i := range processes {
 		go func() {
-			codes <- registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000)).Code
+			codes <- registerDirect(h, nil, addr(i), "", cliRegistration(20000)).Code
 		}()
 	}
-	time.Sleep(50 * time.Millisecond) // let them all reach the store
+	time.Sleep(50 * time.Millisecond)
 	close(store.release)
 	for range processes {
 		if code := <-codes; code != http.StatusCreated {
 			t.Errorf("concurrent registration: status = %d, want 201", code)
 		}
 	}
-	for i := range newClientsPerHour - 1 {
-		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(30000+i)); rec.Code != http.StatusCreated {
-			t.Fatalf("new client %d after the burst: status = %d, want 201", i+2, rec.Code)
+	// One of the two addresses spent one slot between them.
+	created := 0
+	for i := range 2 {
+		for port := range newClientsPerHour {
+			if registerDirect(h, nil, addr(i), "", cliRegistration(30000+1000*i+port)).Code == http.StatusCreated {
+				created++
+			}
 		}
 	}
-	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(40000)); rec.Code != http.StatusTooManyRequests {
+	if want := 2*newClientsPerHour - 1; created != want {
+		t.Errorf("new clients left after the burst = %d, want %d", created, want)
+	}
+}
+
+// brokenStore fails one half of the store while the other still works.
+type brokenStore struct {
+	*clientstoretest.MemoryStore
+	getErr, registerErr error
+}
+
+func (b *brokenStore) Get(ctx context.Context, id string) (clientstore.Client, error) {
+	if b.getErr != nil {
+		return clientstore.Client{}, b.getErr
+	}
+	return b.MemoryStore.Get(ctx, id)
+}
+
+func (b *brokenStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
+	if b.registerErr != nil {
+		return clientstore.Client{}, b.registerErr
+	}
+	return b.MemoryStore.Register(c, maxClients, admit)
+}
+
+// The limit does not depend on a lookup: it holds while reads fail and writes
+// succeed.
+func TestOAuthRegister_LimitHoldsWhenReadsFail(t *testing.T) {
+	h := newLimitedHandlers(&brokenStore{MemoryStore: clientstoretest.New(), getErr: errors.New("read down")})
+	for i := range newClientsPerHour {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i)); rec.Code != http.StatusCreated {
+			t.Fatalf("new client %d: status = %d, want 201", i+1, rec.Code)
+		}
+	}
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(30000)); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("client over the limit: status = %d, want 429", rec.Code)
+	}
+}
+
+// A write that fails does not use up a slot.
+func TestOAuthRegister_FailedWriteDoesNotSpendLimit(t *testing.T) {
+	store := &brokenStore{MemoryStore: clientstoretest.New(), registerErr: errors.New("write down")}
+	h := newLimitedHandlers(store)
+	for i := range newClientsPerHour + 1 {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i)); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("attempt %d: status = %d, want 500", i+1, rec.Code)
+		}
+	}
+	store.registerErr = nil
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000)); rec.Code != http.StatusCreated {
+		t.Errorf("after the failures: status = %d, want 201", rec.Code)
+	}
+}
+
+// A stored client stays stored, and free to repeat, until GC deletes it.
+func TestOAuthRegister_RepeatOfAnIdleClientIsNotNew(t *testing.T) {
+	store := clientstoretest.New()
+	h := newLimitedHandlers(store)
+	for i := range newClientsPerHour {
+		registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i))
+	}
+	store.AgeAll(25 * time.Hour)
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000)); rec.Code != http.StatusCreated {
+		t.Errorf("repeat of an idle stored client over the limit: status = %d, want 201", rec.Code)
 	}
 }
 

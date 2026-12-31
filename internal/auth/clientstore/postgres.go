@@ -93,7 +93,7 @@ func createSchema(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // Register implements Store.
-func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
+func (s *PostgresStore) Register(c Client, maxClients int, admit func() bool) (Client, error) {
 	uris, err := json.Marshal(c.RedirectURIs)
 	if err != nil {
 		return Client{}, fmt.Errorf("oauth client store: marshal redirect_uris: %w", err)
@@ -112,6 +112,12 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 	// Only last_seen_at moves: the stored name, redirect set and created_at are
 	// the record of the first registration, and a racing duplicate cannot
 	// rewrite them.
+	//
+	// The one statement also decides whether this call creates the row (xmax is
+	// zero only for an inserted one). Postgres makes a concurrent insert of the
+	// same id, or a concurrent GC of the row, wait for this transaction or be
+	// waited for, so the answer cannot go stale before the commit.
+	var created bool
 	var out Client
 	var storedURIs []byte
 	var usedAt *time.Time
@@ -120,9 +126,9 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 		   (client_id, client_name, redirect_uris, created_at, last_seen_at)
 		 VALUES ($1, $2, $3, NOW(), NOW())
 		 ON CONFLICT (client_id) DO UPDATE SET last_seen_at = NOW()
-		 RETURNING client_id, client_name, redirect_uris, created_at, last_seen_at, used_at`,
+		 RETURNING client_id, client_name, redirect_uris, created_at, last_seen_at, used_at, (xmax = 0)`,
 		c.ClientID, c.ClientName, uris,
-	).Scan(&out.ClientID, &out.ClientName, &storedURIs, &out.CreatedAt, &out.LastSeenAt, &usedAt)
+	).Scan(&out.ClientID, &out.ClientName, &storedURIs, &out.CreatedAt, &out.LastSeenAt, &usedAt, &created)
 	if err != nil {
 		return Client{}, fmt.Errorf("oauth client store: upsert: %w", err)
 	}
@@ -150,6 +156,12 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 		); err != nil {
 			return Client{}, fmt.Errorf("oauth client store: trim: %w", err)
 		}
+	}
+
+	// Asked last, so that only the commit can still fail after admit has
+	// counted the client. The deferred rollback undoes a refused one.
+	if created && admit != nil && !admit() {
+		return Client{}, ErrNotAdmitted
 	}
 
 	if err := tx.Commit(ctx); err != nil {

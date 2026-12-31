@@ -32,6 +32,9 @@ import (
 // ErrNotFound is returned by Get when no client with that id is stored.
 var ErrNotFound = errors.New("oauth client not found")
 
+// ErrNotAdmitted is returned by Register when admit refused a new client.
+var ErrNotAdmitted = errors.New("new oauth client not admitted")
+
 // Client is one persisted dynamic registration.
 type Client struct {
 	ClientID     string
@@ -66,7 +69,13 @@ type Store interface {
 	// completed a GitHub sign-in would let anonymous traffic evict exactly
 	// the record this store exists to keep. Used rows are bounded by
 	// retention (GC) and by each one having needed a real sign-in.
-	Register(c Client, maxClients int) (Client, error)
+	//
+	// admit, when not nil, is asked only if this call would create the row, as
+	// part of the same atomic write: a stored client is never put to it, and of
+	// concurrent registrations of one new id only the one that creates the row
+	// is. When it returns false, nothing is stored or trimmed and Register
+	// returns ErrNotAdmitted. It must not call back into the Store.
+	Register(c Client, maxClients int, admit func() bool) (Client, error)
 
 	// Get returns the stored client, or ErrNotFound. ctx bounds the lookup;
 	// callers on unauthenticated paths pass a short deadline.

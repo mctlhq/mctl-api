@@ -367,8 +367,10 @@ func TestPersistedRegistration_UnusedRetention(t *testing.T) {
 	}
 	store.Age(unused.ClientID, 2*time.Hour)
 	store.Age(used.ClientID, 25*time.Hour)
-	if _, ok := s.GetClient(unused.ClientID); ok {
-		t.Error("unused client past its retention still resolves before GC")
+	// Until GC deletes the row it is a registration like any other: its
+	// callbacks and name still apply.
+	if _, ok := s.GetClient(unused.ClientID); !ok {
+		t.Error("stored unused client reads as absent before GC")
 	}
 	if err := s.GCPersistedClients(); err != nil {
 		t.Fatal(err)

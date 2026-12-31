@@ -15,17 +15,16 @@
 package api
 
 import (
-	"context"
-	"log/slog"
+	"errors"
 	"net"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/go-chi/httprate"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/auth/clientstore"
 )
 
 // newClientsPerHour caps how many NEW dynamic clients one address may create
@@ -39,19 +38,12 @@ const newClientsPerHour = 60
 // newClientsRetryAfter is the Retry-After, in seconds, of a refused one.
 var newClientsRetryAfter = strconv.Itoa(int(time.Hour.Seconds()))
 
-// registrationLimiter applies newClientsPerHour. inFlight makes concurrent
-// registrations of the same client from one address one registration, so a
-// client that fans out across processes spends one slot, not one per process.
-type registrationLimiter struct {
-	rate     *httprate.RateLimiter
-	inFlight singleflight.Group
-}
-
-func newRegistrationLimiter() *registrationLimiter {
-	return &registrationLimiter{rate: httprate.NewRateLimiter(newClientsPerHour, time.Hour,
+// newRegistrationLimiter returns the limiter that applies newClientsPerHour.
+func newRegistrationLimiter() *httprate.RateLimiter {
+	return httprate.NewRateLimiter(newClientsPerHour, time.Hour,
 		// No headers: the route's per-minute limiter reports X-RateLimit-*,
 		// and the handler sets Retry-After.
-		httprate.WithResponseHeaders(httprate.ResponseHeaders{}))}
+		httprate.WithResponseHeaders(httprate.ResponseHeaders{}))
 }
 
 // sharedAddressSpace is 100.64.0.0/10 (RFC 6598): carrier NAT, and the
@@ -82,42 +74,19 @@ func newClientLimitKey(r *http.Request) (key string, ok bool) {
 }
 
 // registerDynamicClient registers the client unless r's address has already
-// created newClientsPerHour of them; limited reports that refusal. Only a
-// registration that would create a client counts: a repeat of a stored one
-// adds no row, and platforms that register the same client for every user do
-// so from a few shared addresses.
+// created newClientsPerHour of them; limited reports that refusal. The limit
+// is applied by the write itself and only to a registration that creates a
+// client: a repeat of a stored one adds no row, and platforms that register
+// the same client for every user do so from a few shared addresses. A failed
+// write spends nothing.
 func (h *Handlers) registerDynamicClient(w http.ResponseWriter, r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
-	o := h.opts.OAuthServer
-	key, counted := newClientLimitKey(r)
-	if !counted {
-		client, err = o.RegisterDynamicClient(name, redirectURIs)
-		return client, false, err
+	var admit func() bool
+	if key, counted := newClientLimitKey(r); counted {
+		admit = func() bool { return !h.newClients.OnLimit(w, r, key) }
 	}
-	register := func() (auth.RegisteredClient, bool, error) {
-		creates, err := o.CreatesDynamicClient(context.WithoutCancel(r.Context()), name, redirectURIs)
-		if err != nil {
-			// Not counted: retries during a database outage must not use up
-			// the hour that follows it, nor may a stored client be refused.
-			// The registration below reports the outage itself.
-			slog.Warn("oauth: new-client limit skipped", "error", err)
-		} else if creates && h.newClients.rate.OnLimit(w, r, key) {
-			return auth.RegisteredClient{}, true, nil
-		}
-		c, err := o.RegisterDynamicClient(name, redirectURIs)
-		return c, false, err
+	client, err = h.opts.OAuthServer.RegisterDynamicClientWithin(name, redirectURIs, admit)
+	if errors.Is(err, clientstore.ErrNotAdmitted) {
+		return client, true, nil
 	}
-	id, stable := o.DynamicClientID(name, redirectURIs)
-	if !stable {
-		return register()
-	}
-	type outcome struct {
-		client  auth.RegisteredClient
-		limited bool
-	}
-	v, err, _ := h.newClients.inFlight.Do(key+" "+id, func() (any, error) {
-		c, limited, err := register()
-		return outcome{c, limited}, err
-	})
-	out, _ := v.(outcome)
-	return out.client, out.limited, err
+	return client, false, err
 }

@@ -50,7 +50,7 @@ func New() *MemoryStore {
 }
 
 // Register implements clientstore.Store.
-func (m *MemoryStore) Register(c clientstore.Client, maxClients int) (clientstore.Client, error) {
+func (m *MemoryStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.Err != nil {
@@ -60,6 +60,9 @@ func (m *MemoryStore) Register(c clientstore.Client, maxClients int) (clientstor
 	m.LastMax = maxClients
 	now := time.Now()
 	stored, ok := m.clients[c.ClientID]
+	if !ok && admit != nil && !admit() {
+		return clientstore.Client{}, clientstore.ErrNotAdmitted
+	}
 	if ok {
 		stored.LastSeenAt = now
 	} else {
@@ -146,6 +149,17 @@ func (m *MemoryStore) GC(cutoff, unusedCutoff time.Time) error {
 		}
 	}
 	return nil
+}
+
+// AgeAll moves every client's LastSeenAt into the past.
+func (m *MemoryStore) AgeAll(by time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range m.clients {
+		c := m.clients[id]
+		c.LastSeenAt = c.LastSeenAt.Add(-by)
+		m.clients[id] = c
+	}
 }
 
 // Len reports how many clients are stored.
