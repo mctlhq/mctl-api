@@ -512,9 +512,18 @@ type Options struct {
 	// one.
 	OAuthRegisterPerMinute int
 	OAuthRegisterPerDay    int
+	// OAuthRegisterDailyLimit, when set, enforces the daily registration
+	// budget in shared storage so every replica counts against one total.
+	// Nil falls back to the process-local httprate daily limiter.
+	OAuthRegisterDailyLimit OAuthRegisterDailyLimiter
 	// TrustedProxyCIDRs are Traefik (or other ingress) source ranges. X-Forwarded-For
 	// is used for audit client IP only when RemoteAddr is in this list.
 	TrustedProxyCIDRs []*net.IPNet
+}
+
+// OAuthRegisterDailyLimiter is the shared daily budget for POST /oauth/register.
+type OAuthRegisterDailyLimiter interface {
+	Allow(ctx context.Context, ip string, limit int) (bool, error)
 }
 
 // Handlers holds all API handler dependencies.
@@ -784,7 +793,12 @@ func NewRouter(opts Options) http.Handler {
 			perDay = oauthRegisterPerDay
 		}
 		r.Use(httprate.Limit(perMin, 1*time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
-		r.Use(httprate.Limit(perDay, 24*time.Hour, httprate.WithKeyFuncs(keyByTrustedIP)))
+		// The daily cap is enforced in the handler when a shared store is
+		// configured. httprate is process-local, so it is only the fallback
+		// for a deployment with no OAuth database.
+		if opts.OAuthRegisterDailyLimit == nil {
+			r.Use(httprate.Limit(perDay, 24*time.Hour, httprate.WithKeyFuncs(keyByTrustedIP)))
+		}
 		r.Post("/oauth/register", h.handleOAuthRegister)
 	})
 

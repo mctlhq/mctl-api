@@ -47,6 +47,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth/clientstore"
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
+	"github.com/mctlhq/mctl-api/internal/auth/registerlimit"
 	"github.com/mctlhq/mctl-api/internal/bridge"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/dburl"
@@ -205,6 +206,7 @@ func main() {
 	// both are explicit choices that validate() already refused to boot
 	// without their configuration (mctl-api#467).
 	var oauthServer *auth.OAuthServer
+	var oauthRegisterDailyLimit mctlapi.OAuthRegisterDailyLimiter
 	if cfg.oauthEnabled() {
 		oauthServer = auth.NewOAuthServer(
 			cfg.SelfURL,
@@ -332,6 +334,26 @@ func main() {
 					for range ticker.C {
 						if err := oauthServer.GCPersistedClients(); err != nil {
 							slog.Warn("oauth client store gc failed", "error", err)
+						}
+					}
+				}()
+			}
+			// Shared daily budget for POST /oauth/register. httprate is
+			// process-local, so without this counter each replica would
+			// grant a full day's allowance to the same IP.
+			dl, dlErr := initStore(initCtx, storeFailures, "oauth register daily limit", func(ctx context.Context) (*registerlimit.PostgresStore, error) {
+				return registerlimit.NewPostgresStore(ctx, oauthDBURL)
+			})
+			if dlErr != nil {
+				slog.Error("oauth register daily limit store init failed; pod will report not-ready (GET /readyz 503) until restarted", "error", dlErr)
+			} else {
+				oauthRegisterDailyLimit = dl
+				go func() {
+					ticker := time.NewTicker(15 * time.Minute)
+					defer ticker.Stop()
+					for range ticker.C {
+						if err := dl.GC(); err != nil {
+							slog.Warn("oauth register daily limit gc failed", "error", err)
 						}
 					}
 				}()
@@ -1749,6 +1771,7 @@ func main() {
 		GitHubEventOutbox:           githubEventOutboxOption(githubEventOutbox),
 		GitHubEventNotify:           githubEventNotify(githubEventRelay),
 		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
+		OAuthRegisterDailyLimit:     oauthRegisterDailyLimit,
 		TrustedProxyCIDRs:           trustedProxies,
 	}
 	connect.apply(&options)

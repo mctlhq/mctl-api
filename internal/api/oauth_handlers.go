@@ -436,9 +436,11 @@ func init() { prometheus.MustRegister(oauthInvalidTarget) }
 
 // oauthClientRegistrations counts POST /oauth/register outcomes
 // (mctl-api#200). The result label is a closed set, never caller input:
-// registered, unauthorized, invalid_metadata, redirect_rejected, error.
-// Requests dropped by the rate limiter never reach the handler and are
-// counted by the HTTP middleware's 429s instead.
+// registered, unauthorized, invalid_metadata, redirect_rejected,
+// rate_limited, error. Requests dropped by the process-local rate limiter
+// never reach the handler and are counted by the HTTP middleware's 429s
+// instead. The shared daily cap does reach the handler, so those refusals
+// are counted here as rate_limited.
 var oauthClientRegistrations = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "oauth_client_registrations_total",
 	Help: "Dynamic client registration outcomes on POST /oauth/register (mctl-api#200).",
@@ -715,6 +717,35 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"error":             "invalid_token",
 				"error_description": "registration requires a valid initial access token",
+			})
+			return
+		}
+	}
+
+	if lim := h.opts.OAuthRegisterDailyLimit; lim != nil {
+		limit := h.opts.OAuthRegisterPerDay
+		if limit <= 0 {
+			limit = oauthRegisterPerDay
+		}
+		allowed, err := lim.Allow(r.Context(), requestClientIP(r), limit)
+		if err != nil {
+			oauthClientRegistrations.WithLabelValues("error").Inc()
+			slog.Error("OAuth client registration daily limit lookup failed", "error", err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":             "temporarily_unavailable",
+				"error_description": "registration is temporarily unavailable; try again",
+			})
+			return
+		}
+		if !allowed {
+			oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":             "rate_limited",
+				"error_description": "too many registration requests from this address today",
 			})
 			return
 		}

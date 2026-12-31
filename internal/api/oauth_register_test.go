@@ -16,6 +16,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/auth/registerlimit"
 )
 
 func TestOAuthRegister_RejectsUnallowlistedRedirect(t *testing.T) {
@@ -355,5 +357,44 @@ func TestOAuthRegister_DailyRateLimit(t *testing.T) {
 	}
 	if rec := postRegister(router, body, ""); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("daily registration status = %d, want 429", rec.Code)
+	}
+}
+
+func TestOAuthRegister_DailyRateLimitSharedAcrossReplicas(t *testing.T) {
+	limit := registerlimit.NewMemory()
+	opts := Options{
+		OAuthServer:             newTestOAuth(),
+		OAuthRegisterPerMinute:  1000,
+		OAuthRegisterPerDay:     5,
+		OAuthRegisterDailyLimit: limit,
+	}
+	replicaA := NewRouter(opts)
+	replicaB := NewRouter(opts)
+	body := `{"client_name":"cli","redirect_uris":["http://127.0.0.1:9/callback"]}`
+
+	for i := 0; i < 5; i++ {
+		router := replicaA
+		if i%2 == 1 {
+			router = replicaB
+		}
+		if rec := postRegister(router, body, ""); rec.Code != http.StatusCreated {
+			t.Fatalf("registration %d: status = %d, want 201", i+1, rec.Code)
+		}
+	}
+	if rec := postRegister(replicaB, body, ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("shared daily registration status = %d, want 429", rec.Code)
+	}
+}
+
+func TestOAuthRegister_DailyRateLimitStoreFailureIs503(t *testing.T) {
+	limit := registerlimit.NewMemory()
+	limit.Err = errors.New("db down")
+	router := NewRouter(Options{
+		OAuthServer:             newTestOAuth(),
+		OAuthRegisterDailyLimit: limit,
+	})
+	rec := postRegister(router, `{"client_name":"cli","redirect_uris":["http://127.0.0.1:9/callback"]}`, "")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want 503 body=%s", rec.Code, rec.Body.String())
 	}
 }
