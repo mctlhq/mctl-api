@@ -29,6 +29,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/agentregistry"
 	"github.com/mctlhq/mctl-api/internal/alerts"
 	"github.com/mctlhq/mctl-api/internal/auth"
+	"github.com/mctlhq/mctl-api/internal/auth/registerlimit"
 	"github.com/mctlhq/mctl-api/internal/collab"
 	"github.com/mctlhq/mctl-api/internal/commerce"
 	"github.com/mctlhq/mctl-api/internal/decisions"
@@ -569,6 +570,9 @@ const (
 // NewRouter creates the HTTP router with all API routes.
 
 func NewRouter(opts Options) http.Handler {
+	if opts.OAuthRegisterDailyLimit == nil {
+		opts.OAuthRegisterDailyLimit = registerlimit.NewMemory()
+	}
 	h := &Handlers{opts: opts}
 	if opts.Connect != nil && opts.Connect.Collab == nil && opts.CollabStore != nil {
 		// Copy, so the caller's ConnectRoutes is not mutated.

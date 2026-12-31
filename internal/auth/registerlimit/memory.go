@@ -16,6 +16,7 @@ package registerlimit
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -44,7 +45,14 @@ func (m *Memory) Allow(_ context.Context, ip string, limit int) (bool, error) {
 	if limit <= 0 {
 		return true, nil
 	}
-	key := ip + "\x00" + time.Now().UTC().Format("2006-01-02")
+	day := time.Now().UTC().Format("2006-01-02")
+	suffix := "\x00" + day
+	for key := range m.counts {
+		if !strings.HasSuffix(key, suffix) {
+			delete(m.counts, key)
+		}
+	}
+	key := ip + suffix
 	m.counts[key]++
 	return m.counts[key] <= limit, nil
 }
