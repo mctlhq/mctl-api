@@ -361,6 +361,16 @@ func TestPersistedRegistration_UnusedRetention(t *testing.T) {
 	}
 	s.touchClient(used.ClientID)
 
+	// The stored row does not restrict its client: an allowlisted or loopback
+	// callback it never registered is accepted while the row exists, so
+	// dropping the row widens nothing.
+	const unregistered = "http://127.0.0.1:50000/other"
+	if !s.IsRedirectURIAllowed(unused.ClientID, unregistered) {
+		t.Fatal("loopback callback refused for a stored client")
+	}
+	if !s.IsRedirectURIAllowed(used.ClientID, dashCallback) {
+		t.Fatal("allowlisted callback refused for a stored client")
+	}
 	store.Age(unused.ClientID, 23*time.Hour)
 	if _, ok := s.GetClient(unused.ClientID); !ok {
 		t.Fatal("unused client inside its retention reads as absent")

@@ -78,15 +78,24 @@ func newClientLimitKey(r *http.Request) (key string, ok bool) {
 // is applied by the write itself and only to a registration that creates a
 // client: a repeat of a stored one adds no row, and platforms that register
 // the same client for every user do so from a few shared addresses. A failed
-// write spends nothing.
+// write spends nothing: one that failed after admission, at the commit, gives
+// its slot back.
 func (h *Handlers) registerDynamicClient(w http.ResponseWriter, r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
 	var admit func() bool
-	if key, counted := newClientLimitKey(r); counted {
-		admit = func() bool { return !h.newClients.OnLimit(w, r, key) }
+	charged := false
+	key, counted := newClientLimitKey(r)
+	if counted {
+		admit = func() bool {
+			charged = !h.newClients.OnLimit(w, r, key)
+			return charged
+		}
 	}
 	client, err = h.opts.OAuthServer.RegisterDynamicClientWithin(name, redirectURIs, admit)
 	if errors.Is(err, clientstore.ErrNotAdmitted) {
 		return client, true, nil
+	}
+	if err != nil && charged {
+		h.newClients.OnLimit(w, r.WithContext(httprate.WithIncrement(r.Context(), -1)), key)
 	}
 	return client, false, err
 }

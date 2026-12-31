@@ -110,17 +110,15 @@ func TestOAuthRegister_RepeatsDoNotCountAsNew(t *testing.T) {
 	}
 }
 
-// gatedStore answers a lookup only when release is closed, so that anything
-// that decides from a lookup sees every concurrent registration as new.
+// gatedStore holds every registration until release is closed.
 type gatedStore struct {
 	*clientstoretest.MemoryStore
 	release chan struct{}
 }
 
-func (g gatedStore) Get(ctx context.Context, id string) (clientstore.Client, error) {
-	c, err := g.MemoryStore.Get(ctx, id)
+func (g gatedStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	<-g.release
-	return c, err
+	return g.MemoryStore.Register(c, maxClients, admit)
 }
 
 // A client that registers once per process at the same moment spends one slot
@@ -160,7 +158,7 @@ func TestOAuthRegister_ConcurrentSameClientCountsOnce(t *testing.T) {
 // brokenStore fails one half of the store while the other still works.
 type brokenStore struct {
 	*clientstoretest.MemoryStore
-	getErr, registerErr error
+	getErr, registerErr, commitErr error
 }
 
 func (b *brokenStore) Get(ctx context.Context, id string) (clientstore.Client, error) {
@@ -173,6 +171,11 @@ func (b *brokenStore) Get(ctx context.Context, id string) (clientstore.Client, e
 func (b *brokenStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	if b.registerErr != nil {
 		return clientstore.Client{}, b.registerErr
+	}
+	if b.commitErr != nil && admit != nil {
+		// Admission is asked, then the write is lost.
+		_, _ = b.MemoryStore.Register(c, maxClients, func() bool { admit(); return false })
+		return clientstore.Client{}, b.commitErr
 	}
 	return b.MemoryStore.Register(c, maxClients, admit)
 }
@@ -203,6 +206,26 @@ func TestOAuthRegister_FailedWriteDoesNotSpendLimit(t *testing.T) {
 	store.registerErr = nil
 	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000)); rec.Code != http.StatusCreated {
 		t.Errorf("after the failures: status = %d, want 201", rec.Code)
+	}
+}
+
+// A write lost after admission, at the commit, gives its slot back.
+func TestOAuthRegister_FailedCommitDoesNotSpendLimit(t *testing.T) {
+	store := &brokenStore{MemoryStore: clientstoretest.New(), commitErr: errors.New("commit failed")}
+	h := newLimitedHandlers(store)
+	for i := range newClientsPerHour + 1 {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i)); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("attempt %d: status = %d, want 500", i+1, rec.Code)
+		}
+	}
+	store.commitErr = nil
+	for i := range newClientsPerHour {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(30000+i)); rec.Code != http.StatusCreated {
+			t.Fatalf("new client %d after the failures: status = %d, want 201", i+1, rec.Code)
+		}
+	}
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(40000)); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("client over the limit: status = %d, want 429", rec.Code)
 	}
 }
 
