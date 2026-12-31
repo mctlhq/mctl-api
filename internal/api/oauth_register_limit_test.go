@@ -116,9 +116,9 @@ type gatedStore struct {
 	release chan struct{}
 }
 
-func (g gatedStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
+func (g gatedStore) Register(ctx context.Context, c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	<-g.release
-	return g.MemoryStore.Register(c, maxClients, admit)
+	return g.MemoryStore.Register(ctx, c, maxClients, admit)
 }
 
 // A client that registers once per process at the same moment spends one slot
@@ -168,19 +168,19 @@ func (b *brokenStore) Get(ctx context.Context, id string) (clientstore.Client, e
 	return b.MemoryStore.Get(ctx, id)
 }
 
-func (b *brokenStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
+func (b *brokenStore) Register(ctx context.Context, c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	if b.registerErr != nil {
 		return clientstore.Client{}, b.registerErr
 	}
 	if b.commitErr != nil {
 		// The write goes through to admission, then reports commitErr.
-		stored, err := b.MemoryStore.Register(c, maxClients, admit)
+		stored, err := b.MemoryStore.Register(ctx, c, maxClients, admit)
 		if err != nil {
 			return stored, err
 		}
 		return clientstore.Client{}, b.commitErr
 	}
-	return b.MemoryStore.Register(c, maxClients, admit)
+	return b.MemoryStore.Register(ctx, c, maxClients, admit)
 }
 
 // The limit does not depend on a lookup: it holds while reads fail and writes
@@ -325,5 +325,80 @@ func TestNewClientLimitKey(t *testing.T) {
 		if got != tc.want || ok != (tc.want != "") {
 			t.Errorf("newClientLimitKey(%s) = %q, %v; want %q", tc.remote, got, ok, tc.want)
 		}
+	}
+}
+
+// takeN takes n slots for key and fails the test if one is refused.
+func takeN(t *testing.T, l *newClientLimiter, key string, n int) {
+	t.Helper()
+	for i := range n {
+		if _, ok := l.take(key); !ok {
+			t.Fatalf("slot %d of %d refused", i+1, n)
+		}
+	}
+}
+
+// No hour holds more than newClientsPerHour slots, also one that spans two
+// clock hours, and each slot comes back exactly an hour after it was taken.
+func TestNewClientLimiter_ExactWindow(t *testing.T) {
+	l := newRegistrationLimiter()
+	start := time.Date(2027, 1, 1, 12, 54, 0, 0, time.UTC)
+	now := start
+	l.now = func() time.Time { return now }
+	takeN(t, l, "a", 1)
+	now = start.Add(2 * time.Minute)
+	takeN(t, l, "a", newClientsPerHour-1)
+
+	for _, after := range []time.Duration{2 * time.Minute, 6 * time.Minute, 36 * time.Minute, time.Hour - time.Nanosecond} {
+		now = start.Add(after)
+		if _, ok := l.take("a"); ok || !l.full("a") {
+			t.Fatalf("after %s: a slot beyond the limit was free", after)
+		}
+	}
+	now = start.Add(time.Hour)
+	takeN(t, l, "a", 1)
+	if _, ok := l.take("a"); ok {
+		t.Error("more than the one expired slot came back")
+	}
+
+	// An address that stopped registering is forgotten.
+	now = start.Add(3 * time.Hour)
+	takeN(t, l, "b", 1)
+	if len(l.taken) != 1 {
+		t.Errorf("addresses kept = %d, want 1", len(l.taken))
+	}
+}
+
+// A slot is given back in the window it was taken in: releasing an old one
+// after a newer one was taken leaves the newer one counted for its own hour.
+func TestNewClientLimiter_ReleaseReturnsThatSlot(t *testing.T) {
+	l := newRegistrationLimiter()
+	start := time.Date(2027, 1, 1, 12, 59, 59, 0, time.UTC)
+	now := start
+	l.now = func() time.Time { return now }
+	old, _ := l.take("a")
+	now = start.Add(2 * time.Second)
+	takeN(t, l, "a", 1)
+	l.release("a", old)
+	l.release("a", old) // a second release gives nothing more
+
+	now = start.Add(time.Hour)
+	takeN(t, l, "a", newClientsPerHour-1)
+	if _, ok := l.take("a"); ok {
+		t.Error("the newer slot was given back instead of the released one")
+	}
+}
+
+// The store write runs under the request's context.
+func TestOAuthRegister_GoneCallerStoresNothing(t *testing.T) {
+	store := clientstoretest.New()
+	h := newLimitedHandlers(store)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(cliRegistration(20000))).WithContext(ctx)
+	rec := httptest.NewRecorder()
+	h.handleOAuthRegister(rec, req)
+	if rec.Code != http.StatusInternalServerError || store.Len() != 0 {
+		t.Errorf("status = %d, stored = %d, want 500 and 0", rec.Code, store.Len())
 	}
 }

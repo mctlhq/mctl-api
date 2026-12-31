@@ -94,12 +94,12 @@ func createSchema(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // Register implements Store.
-func (s *PostgresStore) Register(c Client, maxClients int, admit func() bool) (Client, error) {
+func (s *PostgresStore) Register(ctx context.Context, c Client, maxClients int, admit func() bool) (Client, error) {
 	uris, err := json.Marshal(c.RedirectURIs)
 	if err != nil {
 		return Client{}, fmt.Errorf("oauth client store: marshal redirect_uris: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	tx, err := s.pool.Begin(ctx)

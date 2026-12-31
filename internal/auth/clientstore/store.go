@@ -74,6 +74,9 @@ type Store interface {
 	// the record this store exists to keep. Used rows are bounded by
 	// retention (GC) and by each one having needed a real sign-in.
 	//
+	// ctx bounds the write: a caller that has gone stops waiting for it. A
+	// write cancelled during COMMIT has an unknown outcome.
+	//
 	// admit, when not nil, is asked only if this call would create the row, as
 	// part of the same atomic write: a stored client is never put to it, and of
 	// concurrent registrations of one new id only the one that creates the row
@@ -82,7 +85,7 @@ type Store interface {
 	//
 	// A failure after admit has returned true matches ErrNotStored when it is
 	// certain that nothing was stored.
-	Register(c Client, maxClients int, admit func() bool) (Client, error)
+	Register(ctx context.Context, c Client, maxClients int, admit func() bool) (Client, error)
 
 	// Get returns the stored client, or ErrNotFound. ctx bounds the lookup;
 	// callers on unauthenticated paths pass a short deadline.

@@ -802,7 +802,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	// Persisted and idempotent when a client store is configured (see
 	// OAuthServer.RegisterDynamicClient): a repeat of the same registration
 	// returns the same client_id, and the id survives a restart.
-	client, limited, err := h.registerDynamicClient(w, r, req.ClientName, req.RedirectURIs)
+	client, limited, err := h.registerDynamicClient(r, req.ClientName, req.RedirectURIs)
 	if limited {
 		oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
 		slog.Warn("OAuth client registration rejected: too many new clients from this address",

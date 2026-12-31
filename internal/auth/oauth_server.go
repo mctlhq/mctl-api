@@ -697,7 +697,7 @@ func (s *OAuthServer) RegisterClient(name string, redirectURIs []string) Registe
 // its existing record back rather than a new row, and the record outlives the
 // process. The caller must have validated the redirect URIs already.
 func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) (RegisteredClient, error) {
-	return s.RegisterDynamicClientWithin(name, redirectURIs, nil)
+	return s.RegisterDynamicClientWithin(context.Background(), name, redirectURIs, nil)
 }
 
 // DynamicClientMissing reports that registering name with redirectURIs would
@@ -714,7 +714,8 @@ func (s *OAuthServer) DynamicClientMissing(ctx context.Context, name string, red
 // clients: admit, when not nil, is asked only when the registration would
 // create a client (see clientstore.Store.Register; without a ClientStore every
 // one does), and when it returns false the error is clientstore.ErrNotAdmitted.
-func (s *OAuthServer) RegisterDynamicClientWithin(name string, redirectURIs []string, admit func() bool) (RegisteredClient, error) {
+// ctx bounds the store write.
+func (s *OAuthServer) RegisterDynamicClientWithin(ctx context.Context, name string, redirectURIs []string, admit func() bool) (RegisteredClient, error) {
 	if s.ClientStore == nil {
 		if admit != nil && !admit() {
 			return RegisteredClient{}, clientstore.ErrNotAdmitted
@@ -734,7 +735,7 @@ func (s *OAuthServer) RegisterDynamicClientWithin(name string, redirectURIs []st
 	if max <= 0 {
 		max = defaultMaxRegisteredClients
 	}
-	stored, err := s.ClientStore.Register(clientstore.Client{
+	stored, err := s.ClientStore.Register(ctx, clientstore.Client{
 		ClientID:     clientID,
 		ClientName:   name,
 		RedirectURIs: uris,

@@ -50,9 +50,12 @@ func New() *MemoryStore {
 }
 
 // Register implements clientstore.Store.
-func (m *MemoryStore) Register(c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
+func (m *MemoryStore) Register(ctx context.Context, c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return clientstore.Client{}, err
+	}
 	if m.Err != nil {
 		return clientstore.Client{}, m.Err
 	}
