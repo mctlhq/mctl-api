@@ -154,7 +154,8 @@ func (m *MemoryStore) GCUnused(cutoff time.Time) error {
 	if m.Err != nil {
 		return m.Err
 	}
-	for id, c := range m.clients {
+	for id := range m.clients {
+		c := m.clients[id]
 		if c.UsedAt.IsZero() && c.LastSeenAt.Before(cutoff) {
 			delete(m.clients, id)
 		}
