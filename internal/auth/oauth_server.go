@@ -752,14 +752,15 @@ func (s *OAuthServer) DynamicClientID(name string, redirectURIs []string) (id st
 
 // CreatesDynamicClient reports whether registering this metadata would add a
 // client rather than return a stored one. Always true without a ClientStore.
-// An error means the store could not be read, so the answer is not known.
+// An error means the store could not be read, so the answer is not known. The
+// lookup has the store's own time budget, the same as the write that follows
+// it: with clientLookupTimeout, a slow database would fail the lookup and
+// still take the write.
 func (s *OAuthServer) CreatesDynamicClient(ctx context.Context, name string, redirectURIs []string) (bool, error) {
 	id, ok := s.DynamicClientID(name, redirectURIs)
 	if !ok {
 		return true, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, clientLookupTimeout)
-	defer cancel()
 	stored, err := s.ClientStore.Get(ctx, id)
 	if errors.Is(err, clientstore.ErrNotFound) {
 		return true, nil
