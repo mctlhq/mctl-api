@@ -506,6 +506,12 @@ type Options struct {
 	// OAuthRegistrationToken, when non-empty, requires Authorization: Bearer
 	// <token> on POST /oauth/register (RFC 7591 initial access token).
 	OAuthRegistrationToken string
+	// OAuthRegisterPerMinute and OAuthRegisterPerDay override the default
+	// POST /oauth/register rate limits. 0 selects the default. Tests use
+	// this to exercise the daily cap without first hitting the per-minute
+	// one.
+	OAuthRegisterPerMinute int
+	OAuthRegisterPerDay    int
 	// TrustedProxyCIDRs are Traefik (or other ingress) source ranges. X-Forwarded-For
 	// is used for audit client IP only when RemoteAddr is in this list.
 	TrustedProxyCIDRs []*net.IPNet
@@ -540,6 +546,18 @@ type Handlers struct {
 }
 
 // NewRouter creates the HTTP router with all API routes.
+const (
+	// oauthRegisterPerMinute is the existing per-IP burst budget for
+	// POST /oauth/register. Sized for a desktop MCP client that fans out
+	// across processes on a cold start.
+	oauthRegisterPerMinute = 30
+	// oauthRegisterPerDay bounds how many registration requests one IP may
+	// make in a day, including repeats. High enough for legitimate restarts,
+	// low enough that an unauthenticated scanner cannot fill the unused-row
+	// cap from a single address.
+	oauthRegisterPerDay = 120
+)
+
 func NewRouter(opts Options) http.Handler {
 	h := &Handlers{opts: opts}
 	if opts.Connect != nil && opts.Connect.Collab == nil && opts.CollabStore != nil {
@@ -751,7 +769,22 @@ func NewRouter(opts Options) http.Handler {
 		// registration map was unbounded. That is now capped and evicting
 		// (OAuthServer.MaxRegisteredClients), so this can be sized for real
 		// client behaviour and still stay far below what abuse would need.
-		r.Use(httprate.Limit(30, 1*time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
+		//
+		// The daily cap sits on top of the per-minute one: a scanner that
+		// stays under 30/min could otherwise mint registrations all day.
+		// 120/day still covers a desktop client that fans out and restarts.
+		// Registration stays unauthenticated: Cursor, Claude, ChatGPT and
+		// other MCP clients cannot present an initial access token.
+		perMin := opts.OAuthRegisterPerMinute
+		if perMin <= 0 {
+			perMin = oauthRegisterPerMinute
+		}
+		perDay := opts.OAuthRegisterPerDay
+		if perDay <= 0 {
+			perDay = oauthRegisterPerDay
+		}
+		r.Use(httprate.Limit(perMin, 1*time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
+		r.Use(httprate.Limit(perDay, 24*time.Hour, httprate.WithKeyFuncs(keyByTrustedIP)))
 		r.Post("/oauth/register", h.handleOAuthRegister)
 	})
 

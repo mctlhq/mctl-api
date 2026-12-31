@@ -722,7 +722,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 
 	// /oauth/token and /oauth/revoke already cap their bodies; registration did
 	// not, so a single request could stream an unbounded JSON document into the
-	// decoder. The 5/min/IP rate limit throttles how often, not how large.
+	// decoder. The per-IP rate limits throttle how often, not how large.
 	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthFormBytes)
 
 	var req struct {
@@ -771,6 +771,17 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if desc := validateOAuthRegistrationMetadata(req.ClientName, req.RedirectURIs); desc != "" {
+		oauthClientRegistrations.WithLabelValues("invalid_metadata").Inc()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":             "invalid_client_metadata",
+			"error_description": desc,
+		})
+		return
+	}
+
 	// Registration must not mint a client for an arbitrary attacker callback.
 	// Empty clientID means only the static allowlist and RFC 8252 loopback
 	// URIs count — not some other client's previously registered URIs.
@@ -787,7 +798,8 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			shown := truncateEchoedValue(uri)
 			oauthClientRegistrations.WithLabelValues("redirect_rejected").Inc()
 			slog.Warn("OAuth client registration rejected: redirect_uri not allowed",
-				"redirect_uri", shown, "client_name", truncateEchoedValue(req.ClientName))
+				"redirect_uri", shown, "client_name", truncateEchoedValue(req.ClientName),
+				"client_ip", requestClientIP(r), "user_agent", requestUserAgent(r))
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -814,22 +826,27 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Bounded on the success path too: neither client_name nor the redirect
-	// URIs are length-validated before registration succeeds, so leaving them
-	// raw here would reintroduce on success the oversized log line the
-	// rejection path now avoids. A loopback URI passes the allowlist with an
-	// arbitrary path, so redirect_uris is attacker-influenced even on success.
+	// Bounded on the success path too: client_name and redirect_uris are
+	// capped, but those caps are still longer than a log line should be.
+	// A loopback URI passes the allowlist with an arbitrary path, so
+	// redirect_uris is attacker-influenced even on success.
 	loggedURIs := make([]string, 0, len(client.RedirectURIs))
 	for _, uri := range client.RedirectURIs {
 		loggedURIs = append(loggedURIs, truncateEchoedValue(uri))
 	}
-	slog.Info("OAuth client registered", "client_id", client.ClientID, "client_name", truncateEchoedValue(client.ClientName), "redirect_uris", loggedURIs)
+	slog.Info("OAuth client registered",
+		"client_id", client.ClientID,
+		"client_name", truncateEchoedValue(client.ClientName),
+		"redirect_uris", loggedURIs,
+		"client_ip", requestClientIP(r),
+		"user_agent", requestUserAgent(r))
 	oauthClientRegistrations.WithLabelValues("registered").Inc()
 	// The registration is an unauthenticated write, so the durable record is
 	// what an operator reads after a spike (mctl-api#200). Only bounded,
-	// non-secret fields: the client id, a truncated name, and the count and
-	// schemes of the redirect URIs -- never the URIs themselves, whose paths
-	// and queries are caller-controlled.
+	// non-secret fields: the client id, a truncated name, the count and
+	// schemes of the redirect URIs, and the hosts -- never the URIs
+	// themselves, whose paths and queries are caller-controlled. The source
+	// IP and user agent are stamped onto the row from the request.
 	h.logAudit(r, audit.Entry{
 		UserID:    audit.UserOAuthRegistration,
 		Operation: audit.OperationOAuthClientRegister,
@@ -838,6 +855,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			"client_name":         truncateEchoedValue(client.ClientName),
 			"redirect_uri_count":  strconv.Itoa(len(client.RedirectURIs)),
 			"redirect_uri_scheme": redirectSchemes(client.RedirectURIs),
+			"redirect_uri_host":   redirectHosts(client.RedirectURIs),
 		},
 		Status:    "succeeded",
 		RiskLevel: string(operations.RiskLow),
@@ -859,6 +877,81 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		// usual case, and the Cloudflare portal's -- named none.
 		"scope": oauthScope,
 	})
+}
+
+const (
+	// maxOAuthClientNameLen bounds client_name at registration. RFC 7591
+	// does not, and an unbounded name is stored and later echoed on consent
+	// pages and in logs. Real MCP clients use short product names.
+	maxOAuthClientNameLen = 256
+	// maxOAuthRedirectURIs bounds how many callbacks one registration may
+	// carry. Known MCP clients send one or two.
+	maxOAuthRedirectURIs = 10
+	// maxOAuthRedirectURILen bounds one callback. The request body is already
+	// capped; this keeps a single URI from consuming that whole budget.
+	maxOAuthRedirectURILen = 2048
+)
+
+// validateOAuthRegistrationMetadata returns an RFC 7591 error_description
+// when the registration metadata is outside the bounds this server stores,
+// or "" when it is acceptable. client_name remains optional.
+func validateOAuthRegistrationMetadata(name string, uris []string) string {
+	if utf8.RuneCountInString(name) > maxOAuthClientNameLen {
+		return "client_name is too long"
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "client_name contains invalid characters"
+		}
+	}
+	if len(uris) > maxOAuthRedirectURIs {
+		return "too many redirect_uris"
+	}
+	for _, uri := range uris {
+		if uri == "" {
+			return "redirect_uris entries must be non-empty"
+		}
+		if len(uri) > maxOAuthRedirectURILen {
+			return "redirect_uri is too long"
+		}
+	}
+	return ""
+}
+
+func requestClientIP(r *http.Request) string {
+	if m, ok := ClientMetaFromContext(r.Context()); ok {
+		return m.IP
+	}
+	return remoteHost(r.RemoteAddr)
+}
+
+func requestUserAgent(r *http.Request) string {
+	if m, ok := ClientMetaFromContext(r.Context()); ok {
+		return m.UserAgent
+	}
+	return truncateUA(r.UserAgent())
+}
+
+// redirectHosts returns the distinct URI hosts of uris, sorted and
+// comma-joined, for the registration audit row. The host is enough to tell
+// a loopback probe from an allowlisted MCP callback; the path and query
+// stay out of the durable record.
+func redirectHosts(uris []string) string {
+	seen := map[string]bool{}
+	for _, raw := range uris {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			seen["invalid"] = true
+			continue
+		}
+		seen[strings.ToLower(truncateEchoedValue(u.Hostname()))] = true
+	}
+	out := make([]string, 0, len(seen))
+	for k := range seen {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return strings.Join(out, ",")
 }
 
 // redirectSchemes returns the distinct URI schemes of uris, sorted and

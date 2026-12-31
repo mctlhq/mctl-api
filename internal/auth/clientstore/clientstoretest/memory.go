@@ -147,6 +147,21 @@ func (m *MemoryStore) GC(cutoff time.Time) error {
 	return nil
 }
 
+// GCUnused implements clientstore.Store.
+func (m *MemoryStore) GCUnused(cutoff time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.Err != nil {
+		return m.Err
+	}
+	for id, c := range m.clients {
+		if c.UsedAt.IsZero() && c.LastSeenAt.Before(cutoff) {
+			delete(m.clients, id)
+		}
+	}
+	return nil
+}
+
 // Len reports how many clients are stored.
 func (m *MemoryStore) Len() int {
 	m.mu.Lock()

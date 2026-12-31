@@ -232,6 +232,30 @@ func TestConcurrentSchemaCreation(t *testing.T) {
 	}
 }
 
+func TestGCUnusedDeletesNeverUsed(t *testing.T) {
+	s := newTestStore(t)
+	if _, err := s.Register(Client{ClientID: "dcr_unused", RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Register(Client{ClientID: "dcr_used", RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Touch("dcr_used"); err != nil {
+		t.Fatal(err)
+	}
+	rewind(t, s, "dcr_unused", 8*24*time.Hour)
+	rewind(t, s, "dcr_used", 8*24*time.Hour)
+	if err := s.GCUnused(time.Now().Add(-7 * 24 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_unused"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unused client survived GCUnused: %v", err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_used"); err != nil {
+		t.Errorf("used client deleted by GCUnused: %v", err)
+	}
+}
+
 func TestGCDeletesOnlyStale(t *testing.T) {
 	s := newTestStore(t)
 	for _, id := range []string{"dcr_old", "dcr_live"} {

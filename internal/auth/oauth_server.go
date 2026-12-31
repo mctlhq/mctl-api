@@ -320,6 +320,13 @@ type OAuthServer struct {
 	// defaultPersistedClientRetention; negative disables it.
 	PersistedClientRetention time.Duration
 
+	// UnusedClientRetention is how long a persisted registration that has
+	// never completed a token exchange is kept, measured from last_seen_at.
+	// Re-registering counts as a sign of life and extends it. A client that
+	// has completed a grant is bounded only by PersistedClientRetention.
+	// 0 selects defaultUnusedClientRetention; negative disables it.
+	UnusedClientRetention time.Duration
+
 	// MaxRegisteredClients caps how many RFC 7591 dynamic registrations are
 	// held at once. /oauth/register is unauthenticated, so without a ceiling
 	// the map grows for the lifetime of the process — and it grows during
@@ -387,6 +394,13 @@ const defaultClientRegistrationTTL = 24 * time.Hour
 // has been gone for three months is not worth a row.
 const defaultPersistedClientRetention = 90 * 24 * time.Hour
 
+// defaultUnusedClientRetention bounds how long a persisted registration that
+// has never completed a token exchange is kept without being seen. Long
+// enough for a human to finish a first sign-in after a client registers,
+// short enough that a probe registration does not occupy a row for the
+// 90-day unseen window.
+const defaultUnusedClientRetention = 7 * 24 * time.Hour
+
 // persistedClientRetention resolves the configured value; negative means
 // "never expire".
 func (s *OAuthServer) persistedClientRetention() time.Duration {
@@ -394,6 +408,15 @@ func (s *OAuthServer) persistedClientRetention() time.Duration {
 		return defaultPersistedClientRetention
 	}
 	return s.PersistedClientRetention
+}
+
+// unusedClientRetention resolves the configured value; negative means
+// "never expire unused registrations separately".
+func (s *OAuthServer) unusedClientRetention() time.Duration {
+	if s.UnusedClientRetention == 0 {
+		return defaultUnusedClientRetention
+	}
+	return s.UnusedClientRetention
 }
 
 // ErrClientIDTaken is returned by RegisterDynamicClient when the id derived
@@ -732,14 +755,24 @@ func (s *OAuthServer) touchClient(clientID string) {
 }
 
 // GCPersistedClients deletes persisted registrations past
-// PersistedClientRetention. A no-op without a ClientStore or with retention
-// disabled.
+// PersistedClientRetention, and never-used registrations past
+// UnusedClientRetention. A no-op without a ClientStore. Each bound is
+// skipped independently when disabled.
 func (s *OAuthServer) GCPersistedClients() error {
-	r := s.persistedClientRetention()
-	if s.ClientStore == nil || r < 0 {
+	if s.ClientStore == nil {
 		return nil
 	}
-	return s.ClientStore.GC(time.Now().Add(-r))
+	if r := s.persistedClientRetention(); r > 0 {
+		if err := s.ClientStore.GC(time.Now().Add(-r)); err != nil {
+			return err
+		}
+	}
+	if u := s.unusedClientRetention(); u > 0 {
+		if err := s.ClientStore.GCUnused(time.Now().Add(-u)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // clientLookupTimeout bounds a persistent-store lookup made by GetClient. It
@@ -790,6 +823,11 @@ func (s *OAuthServer) GetClient(clientID string) (RegisteredClient, bool) {
 	}
 	// Read as absent once past retention, without waiting for the GC
 	// ticker, for the same reason the in-memory registry expires on read.
+	if stored.UsedAt.IsZero() {
+		if u := s.unusedClientRetention(); u > 0 && time.Since(stored.LastSeenAt) > u {
+			return RegisteredClient{}, false
+		}
+	}
 	if r := s.persistedClientRetention(); r > 0 && time.Since(stored.LastSeenAt) > r {
 		return RegisteredClient{}, false
 	}

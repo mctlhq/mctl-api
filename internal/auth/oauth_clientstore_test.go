@@ -181,6 +181,64 @@ func TestPersistedRegistration_Retention(t *testing.T) {
 	}
 }
 
+// A registration that never completed a grant is dropped after
+// UnusedClientRetention without being seen. A used client of the same
+// age stays, and a re-registration of the unused client brings it back.
+func TestPersistedRegistration_UnusedExpiry(t *testing.T) {
+	store := clientstoretest.New()
+	s := newPersistedServer(store)
+	s.UnusedClientRetention = time.Hour
+	s.PersistedClientRetention = 90 * 24 * time.Hour
+
+	unused, err := s.RegisterDynamicClient("probe", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := s.RegisterDynamicClient("portal", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Touch(used.ClientID); err != nil {
+		t.Fatal(err)
+	}
+
+	store.Age(unused.ClientID, 30*time.Minute)
+	if _, ok := s.GetClient(unused.ClientID); !ok {
+		t.Fatal("unused client inside the unused window reads as absent")
+	}
+
+	store.Age(unused.ClientID, time.Hour)
+	store.Age(used.ClientID, 2*time.Hour)
+	if _, ok := s.GetClient(unused.ClientID); ok {
+		t.Error("unused client past UnusedClientRetention still resolves")
+	}
+	if _, ok := s.GetClient(used.ClientID); !ok {
+		t.Error("used client expired under the unused window")
+	}
+
+	again, err := s.RegisterDynamicClient("probe", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ClientID != unused.ClientID {
+		t.Fatalf("re-registration changed client_id: %s -> %s", unused.ClientID, again.ClientID)
+	}
+	if _, ok := s.GetClient(unused.ClientID); !ok {
+		t.Fatal("re-registration did not revive an unused client")
+	}
+	store.Age(unused.ClientID, 2*time.Hour)
+
+	if err := s.GCPersistedClients(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(context.Background(), unused.ClientID); err == nil {
+		t.Error("unused client survived GC")
+	}
+	if store.Len() != 1 {
+		t.Errorf("stored clients after unused GC = %d, want 1 (the used client)", store.Len())
+	}
+}
+
 // A client that registered once and only ever exchanges and refreshes -- the
 // portal -- must count as live, or the cap and retention would evict exactly
 // the registration #395 exists to keep.

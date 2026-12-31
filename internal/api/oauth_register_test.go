@@ -119,7 +119,7 @@ func TestOAuthRegister_BoundsOversizedClientNameInLog(t *testing.T) {
 func TestOAuthRegister_RejectsOversizedBody(t *testing.T) {
 	router := NewRouter(Options{OAuthServer: newTestOAuth()})
 	// The body cap must reject before the decoder buffers the whole document;
-	// the 5/min/IP rate limit bounds how often a caller may try, not how much
+	// the per-IP rate limits bound how often a caller may try, not how much
 	// each attempt costs.
 	huge := `{"client_name":"` + strings.Repeat("x", maxOAuthFormBytes*2) + `","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`
 	rec := postRegister(router, huge, "")
@@ -288,13 +288,72 @@ func TestOAuthRegister_AuditsAndCountsRegistrations(t *testing.T) {
 	}
 	row := rows[0]
 	if row.Parameters["client_id"] != resp.ClientID || row.Parameters["client_name"] != "cli" ||
-		row.Parameters["redirect_uri_count"] != "1" || row.Parameters["redirect_uri_scheme"] != "http" {
+		row.Parameters["redirect_uri_count"] != "1" || row.Parameters["redirect_uri_scheme"] != "http" ||
+		row.Parameters["redirect_uri_host"] != "127.0.0.1" {
 		t.Errorf("audit parameters = %v", row.Parameters)
 	}
 	if row.UserID != audit.UserOAuthRegistration || row.Status != "succeeded" {
 		t.Errorf("audit row user/status = %q/%q", row.UserID, row.Status)
 	}
+	if row.ClientIP != "192.0.2.1" {
+		t.Errorf("audit client_ip = %q, want the registration source IP", row.ClientIP)
+	}
 	if b, _ := json.Marshal(row); strings.Contains(string(b), "hunter2") || strings.Contains(string(b), "127.0.0.1:9") {
 		t.Errorf("audit row leaks the redirect URI: %s", b)
+	}
+}
+
+func TestOAuthRegister_RejectsOversizedMetadata(t *testing.T) {
+	router := NewRouter(Options{OAuthServer: newTestOAuth()})
+
+	longName := strings.Repeat("n", maxOAuthClientNameLen+1)
+	rec := postRegister(router, `{"client_name":"`+longName+`","redirect_uris":["http://127.0.0.1:9/callback"]}`, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("long name: status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = postRegister(router, "{\"client_name\":\"bad\\nname\",\"redirect_uris\":[\"http://127.0.0.1:9/callback\"]}", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("control character: status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+
+	uris := make([]string, maxOAuthRedirectURIs+1)
+	for i := range uris {
+		uris[i] = `"http://127.0.0.1:9/callback"`
+	}
+	rec = postRegister(router, `{"client_name":"cli","redirect_uris":[`+strings.Join(uris, ",")+`]}`, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("too many URIs: status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+
+	longURI := "http://127.0.0.1:9/" + strings.Repeat("a", maxOAuthRedirectURILen)
+	rec = postRegister(router, `{"client_name":"cli","redirect_uris":["`+longURI+`"]}`, "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("long URI: status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// A name at the bound still registers: real MCP clients stay well under it.
+	okName := strings.Repeat("n", maxOAuthClientNameLen)
+	rec = postRegister(router, `{"client_name":"`+okName+`","redirect_uris":["http://127.0.0.1:9/callback"]}`, "")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("name at bound: status = %d, want 201 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOAuthRegister_DailyRateLimit(t *testing.T) {
+	router := NewRouter(Options{
+		OAuthServer:            newTestOAuth(),
+		OAuthRegisterPerMinute: 1000,
+		OAuthRegisterPerDay:    5,
+	})
+	body := `{"client_name":"cli","redirect_uris":["http://127.0.0.1:9/callback"]}`
+
+	for i := 0; i < 5; i++ {
+		if rec := postRegister(router, body, ""); rec.Code != http.StatusCreated {
+			t.Fatalf("registration %d: status = %d, want 201", i+1, rec.Code)
+		}
+	}
+	if rec := postRegister(router, body, ""); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("daily registration status = %d, want 429", rec.Code)
 	}
 }

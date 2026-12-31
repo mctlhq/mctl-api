@@ -80,4 +80,9 @@ type Store interface {
 
 	// GC hard-deletes clients not seen since cutoff.
 	GC(cutoff time.Time) error
+
+	// GCUnused hard-deletes never-used clients whose last_seen_at is before
+	// cutoff. A client that has completed a grant (UsedAt set) is left for
+	// GC and the unused-row cap.
+	GCUnused(cutoff time.Time) error
 }
