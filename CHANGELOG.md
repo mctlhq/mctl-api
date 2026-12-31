@@ -1,5 +1,20 @@
 # Changelog
 
+## [4.190.2](https://github.com/mctlhq/mctl-api/compare/4.190.1...4.190.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **alerts:** address cleanup and error handling lint failures ([9f53b91](https://github.com/mctlhq/mctl-api/commit/9f53b91956a4b90a866ee573ced61ac6e413e4a6))
+* **alerts:** gate schema rollout with a Helm hook and preserve edits across duplicate alerts ([0c406c0](https://github.com/mctlhq/mctl-api/commit/0c406c0c376b0020c9123c8a4e10cd55e4f66a2d))
+* **alerts:** isolate incident metadata writes and serialize schema migration ([bf7f692](https://github.com/mctlhq/mctl-api/commit/bf7f692f0131cb14a50036f5e1ebf4f374881d53))
+* **alerts:** preserve evidence on metadata edits and serialize schema migration ([398a66f](https://github.com/mctlhq/mctl-api/commit/398a66ff579d24dc1e2443095d5c8bf7e73c9fd6))
+* **incidents:** preserve existing triggers, isolate hook names and reject invalid text ([594c07c](https://github.com/mctlhq/mctl-api/commit/594c07c7338479925a652724365d41479909dc42))
+* **incidents:** reject ambiguous metadata objects before binding fields ([a736776](https://github.com/mctlhq/mctl-api/commit/a7367760992c4a464b7fb0821adc8d399828b287))
+* **incidents:** reject malformed resolve bodies and pin external migration images ([243d3da](https://github.com/mctlhq/mctl-api/commit/243d3da1d3152432ba89fdaf79a17e1f144bb32a))
+* **incidents:** validate raw resolve bytes and handle legacy Helm values ([9f571ba](https://github.com/mctlhq/mctl-api/commit/9f571ba26b2760a6b3fef3e5c0368a7cbfb69a4d))
+* **incidents:** verify writable revisions and validate Unicode metadata before decoding ([85f8f57](https://github.com/mctlhq/mctl-api/commit/85f8f5742dcf3f36437a8f38803274f305851f5c))
+
 ## [4.190.1](https://github.com/mctlhq/mctl-api/compare/4.190.0...4.190.1) (2026-12-26)
 
 
