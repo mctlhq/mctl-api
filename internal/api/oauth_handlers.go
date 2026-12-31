@@ -799,14 +799,16 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Only a registration that would create a client counts: a repeat of a
-	// stored one adds no row, and platforms that register the same client for
-	// every user do so from a few shared addresses.
-	if !o.IsDynamicClientKnown(req.ClientName, req.RedirectURIs) && h.newClientLimited(w, r) {
+	// Persisted and idempotent when a client store is configured (see
+	// OAuthServer.RegisterDynamicClient): a repeat of the same registration
+	// returns the same client_id, and the id survives a restart.
+	client, limited, err := h.registerDynamicClient(w, r, req.ClientName, req.RedirectURIs)
+	if limited {
 		oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
 		slog.Warn("OAuth client registration rejected: too many new clients from this address",
 			"client_name", truncateEchoedValue(req.ClientName))
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", newClientsRetryAfter)
 		w.WriteHeader(http.StatusTooManyRequests)
 		_ = json.NewEncoder(w).Encode(map[string]string{
 			"error":             "too_many_requests",
@@ -814,11 +816,6 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-
-	// Persisted and idempotent when a client store is configured (see
-	// OAuthServer.RegisterDynamicClient): a repeat of the same registration
-	// returns the same client_id, and the id survives a restart.
-	client, err := o.RegisterDynamicClient(req.ClientName, req.RedirectURIs)
 	if err != nil {
 		oauthClientRegistrations.WithLabelValues("error").Inc()
 		slog.Error("OAuth client registration failed", "error", err)

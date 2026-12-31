@@ -538,12 +538,12 @@ type Handlers struct {
 	// cloudflareApplyApproval is the cloudflare-apply grant page; nil when not mounted.
 	cloudflareApplyApproval *cloudflareApplyDecider
 	// newClients limits how many dynamic clients one address may create.
-	newClients *httprate.RateLimiter
+	newClients *registrationLimiter
 }
 
 // NewRouter creates the HTTP router with all API routes.
 func NewRouter(opts Options) http.Handler {
-	h := &Handlers{opts: opts, newClients: newClientLimiter()}
+	h := &Handlers{opts: opts, newClients: newRegistrationLimiter()}
 	if opts.Connect != nil && opts.Connect.Collab == nil && opts.CollabStore != nil {
 		// Copy, so the caller's ConnectRoutes is not mutated.
 		c := *opts.Connect

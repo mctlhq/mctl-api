@@ -15,6 +15,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -22,9 +23,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"github.com/mctlhq/mctl-api/internal/auth/clientstore"
 	"github.com/mctlhq/mctl-api/internal/auth/clientstore/clientstoretest"
 )
 
@@ -45,8 +48,10 @@ func registerDirect(h *Handlers, trusted []*net.IPNet, remote, xff, body string)
 	return rec
 }
 
-func newLimitedHandlers(store *clientstoretest.MemoryStore) *Handlers {
-	return &Handlers{opts: Options{OAuthServer: newPortalOAuth(store)}, newClients: newClientLimiter()}
+func newLimitedHandlers(store clientstore.Store) *Handlers {
+	o := newPortalOAuth(nil)
+	o.ClientStore = store
+	return &Handlers{opts: Options{OAuthServer: o}, newClients: newRegistrationLimiter()}
 }
 
 // One address may create newClientsPerHour clients. After that a new client
@@ -104,6 +109,48 @@ func TestOAuthRegister_RepeatsDoNotCountAsNew(t *testing.T) {
 	}
 }
 
+// gatedStore looks a client up at once but answers only when release is
+// closed, so that concurrent registrations all find the client missing.
+type gatedStore struct {
+	*clientstoretest.MemoryStore
+	release chan struct{}
+}
+
+func (g gatedStore) Get(ctx context.Context, id string) (clientstore.Client, error) {
+	c, err := g.MemoryStore.Get(ctx, id)
+	<-g.release
+	return c, err
+}
+
+// A desktop client that registers once per process at the same moment spends
+// one slot of the hourly limit, not one per process.
+func TestOAuthRegister_ConcurrentSameClientCountsOnce(t *testing.T) {
+	store := gatedStore{clientstoretest.New(), make(chan struct{})}
+	h := newLimitedHandlers(store)
+	const processes = 8
+	codes := make(chan int, processes)
+	for range processes {
+		go func() {
+			codes <- registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000)).Code
+		}()
+	}
+	time.Sleep(50 * time.Millisecond) // let them all reach the store
+	close(store.release)
+	for range processes {
+		if code := <-codes; code != http.StatusCreated {
+			t.Errorf("concurrent registration: status = %d, want 201", code)
+		}
+	}
+	for i := range newClientsPerHour - 1 {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(30000+i)); rec.Code != http.StatusCreated {
+			t.Fatalf("new client %d after the burst: status = %d, want 201", i+2, rec.Code)
+		}
+	}
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(40000)); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("client over the limit: status = %d, want 429", rec.Code)
+	}
+}
+
 // Behind an ingress that is not a trusted proxy every caller has the
 // ingress's address. They must not share one hourly budget.
 func TestOAuthRegister_UnidentifiedCallersNotLimitedTogether(t *testing.T) {
@@ -125,6 +172,8 @@ func TestNewClientLimitKey(t *testing.T) {
 		{"fd00::1", ""},
 		{"127.0.0.1", ""},
 		{"169.254.0.1", ""},
+		{"100.64.0.1", ""},
+		{"100.128.0.1", "100.128.0.1"},
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
 		req.RemoteAddr = net.JoinHostPort(tc.remote, "1234")

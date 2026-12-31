@@ -741,15 +741,24 @@ func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) 
 	return fromStored(stored), nil
 }
 
+// DynamicClientID returns the id RegisterDynamicClient gives this metadata.
+// ok is false without a ClientStore, where every registration mints a new id.
+func (s *OAuthServer) DynamicClientID(name string, redirectURIs []string) (id string, ok bool) {
+	if s.ClientStore == nil {
+		return "", false
+	}
+	return derivedClientID(name, canonicalRedirectURIs(redirectURIs)), true
+}
+
 // IsDynamicClientKnown reports whether registering this metadata would return
 // an already stored client rather than create one. Always false without a
-// ClientStore, where every registration mints a new id, and when the store
-// cannot be read.
+// ClientStore and when the store cannot be read.
 func (s *OAuthServer) IsDynamicClientKnown(name string, redirectURIs []string) bool {
-	if s.ClientStore == nil {
+	id, ok := s.DynamicClientID(name, redirectURIs)
+	if !ok {
 		return false
 	}
-	_, ok := s.GetClient(derivedClientID(name, canonicalRedirectURIs(redirectURIs)))
+	_, ok = s.GetClient(id)
 	return ok
 }
 
