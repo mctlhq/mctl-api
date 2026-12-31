@@ -78,6 +78,8 @@ type Store interface {
 	// for an unknown id.
 	Touch(clientID string) error
 
-	// GC hard-deletes clients not seen since cutoff.
-	GC(cutoff time.Time) error
+	// GC hard-deletes clients not seen since cutoff, and clients that were
+	// never used (UsedAt zero) and not seen since unusedCutoff. A zero time
+	// deletes nothing for that condition.
+	GC(cutoff, unusedCutoff time.Time) error
 }

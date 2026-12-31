@@ -240,7 +240,7 @@ func TestGCDeletesOnlyStale(t *testing.T) {
 		}
 	}
 	rewind(t, s, "dcr_old", 48*time.Hour)
-	if err := s.GC(time.Now().Add(-24 * time.Hour)); err != nil {
+	if err := s.GC(time.Now().Add(-24*time.Hour), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(context.Background(), "dcr_old"); !errors.Is(err, ErrNotFound) {
@@ -248,5 +248,41 @@ func TestGCDeletesOnlyStale(t *testing.T) {
 	}
 	if _, err := s.Get(context.Background(), "dcr_live"); err != nil {
 		t.Errorf("live client deleted by GC: %v", err)
+	}
+}
+
+// A never-used row goes at the shorter cutoff; a used one of the same age
+// stays until the longer one, and a zero cutoff deletes nothing.
+func TestGCDropsUnusedEarlier(t *testing.T) {
+	s := newTestStore(t)
+	for _, id := range []string{"dcr_unused", "dcr_used", "dcr_fresh"} {
+		if _, err := s.Register(Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Touch("dcr_used"); err != nil {
+		t.Fatal(err)
+	}
+	rewind(t, s, "dcr_unused", 48*time.Hour)
+	rewind(t, s, "dcr_used", 48*time.Hour)
+
+	if err := s.GC(time.Time{}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_unused"); err != nil {
+		t.Fatalf("zero cutoffs deleted a row: %v", err)
+	}
+
+	now := time.Now()
+	if err := s.GC(now.Add(-90*24*time.Hour), now.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_unused"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unused client survived the shorter cutoff: %v", err)
+	}
+	for _, id := range []string{"dcr_used", "dcr_fresh"} {
+		if _, err := s.Get(context.Background(), id); err != nil {
+			t.Errorf("client %s deleted: %v", id, err)
+		}
 	}
 }

@@ -343,3 +343,70 @@ func TestPersistedRegistration_UsedClientSurvivesChurn(t *testing.T) {
 		t.Errorf("stored clients = %d, want the used one plus the cap of 1", store.Len())
 	}
 }
+
+// A registration nobody signed in with is dropped after a day; one that
+// completed a grant keeps the long retention. Dropping the row must not lock
+// the client out: its cached client_id still authorizes with its callback.
+func TestPersistedRegistration_UnusedRetention(t *testing.T) {
+	store := clientstoretest.New()
+	s := newPersistedServer(store)
+	const loopback = "http://127.0.0.1:49152/callback"
+	unused, err := s.RegisterDynamicClient("never signed in", []string{portalCallback, loopback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := s.RegisterDynamicClient("portal", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.touchClient(used.ClientID)
+
+	store.Age(unused.ClientID, 23*time.Hour)
+	if _, ok := s.GetClient(unused.ClientID); !ok {
+		t.Fatal("unused client inside its retention reads as absent")
+	}
+	store.Age(unused.ClientID, 2*time.Hour)
+	store.Age(used.ClientID, 25*time.Hour)
+	if _, ok := s.GetClient(unused.ClientID); ok {
+		t.Error("unused client past its retention still resolves before GC")
+	}
+	if err := s.GCPersistedClients(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.GetClient(used.ClientID); !ok {
+		t.Error("used client dropped with the unused one")
+	}
+	if store.Len() != 1 {
+		t.Errorf("stored clients after GC = %d, want the used one", store.Len())
+	}
+	for _, uri := range []string{portalCallback, loopback} {
+		if !s.IsRedirectURIAllowed(unused.ClientID, uri) {
+			t.Errorf("client with a dropped registration locked out of %s", uri)
+		}
+	}
+}
+
+func TestPersistedRegistration_NegativeUnusedRetentionDisables(t *testing.T) {
+	store := clientstoretest.New()
+	s := newPersistedServer(store)
+	s.UnusedClientRetention = -1
+	c, err := s.RegisterDynamicClient("cli", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Age(c.ClientID, 30*24*time.Hour)
+	if err := s.GCPersistedClients(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.GetClient(c.ClientID); !ok {
+		t.Error("unused client dropped with the shorter retention disabled")
+	}
+	// The long retention still applies on its own.
+	store.Age(c.ClientID, 61*24*time.Hour)
+	if err := s.GCPersistedClients(); err != nil {
+		t.Fatal(err)
+	}
+	if store.Len() != 0 {
+		t.Error("client past the long retention survived GC")
+	}
+}

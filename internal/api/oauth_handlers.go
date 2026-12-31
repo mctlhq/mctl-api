@@ -436,9 +436,10 @@ func init() { prometheus.MustRegister(oauthInvalidTarget) }
 
 // oauthClientRegistrations counts POST /oauth/register outcomes
 // (mctl-api#200). The result label is a closed set, never caller input:
-// registered, unauthorized, invalid_metadata, redirect_rejected, error.
-// Requests dropped by the rate limiter never reach the handler and are
-// counted by the HTTP middleware's 429s instead.
+// registered, unauthorized, invalid_metadata, redirect_rejected,
+// rate_limited, error. rate_limited is the hourly limit on new clients;
+// requests dropped by the route's per-minute limiter never reach the handler
+// and are counted by the HTTP middleware's 429s instead.
 var oauthClientRegistrations = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "oauth_client_registrations_total",
 	Help: "Dynamic client registration outcomes on POST /oauth/register (mctl-api#200).",
@@ -796,6 +797,22 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+	}
+
+	// Only a registration that would create a client counts: a repeat of a
+	// stored one adds no row, and platforms that register the same client for
+	// every user do so from a few shared addresses.
+	if !o.IsDynamicClientKnown(req.ClientName, req.RedirectURIs) && h.newClientLimited(w, r) {
+		oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
+		slog.Warn("OAuth client registration rejected: too many new clients from this address",
+			"client_name", truncateEchoedValue(req.ClientName))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":             "too_many_requests",
+			"error_description": "too many new clients registered from this address; retry later",
+		})
+		return
 	}
 
 	// Persisted and idempotent when a client store is configured (see

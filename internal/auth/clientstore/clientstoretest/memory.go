@@ -133,14 +133,15 @@ func (m *MemoryStore) Touch(clientID string) error {
 }
 
 // GC implements clientstore.Store.
-func (m *MemoryStore) GC(cutoff time.Time) error {
+func (m *MemoryStore) GC(cutoff, unusedCutoff time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.Err != nil {
 		return m.Err
 	}
 	for id := range m.clients {
-		if m.clients[id].LastSeenAt.Before(cutoff) {
+		c := m.clients[id]
+		if c.LastSeenAt.Before(cutoff) || (c.UsedAt.IsZero() && c.LastSeenAt.Before(unusedCutoff)) {
 			delete(m.clients, id)
 		}
 	}

@@ -203,14 +203,20 @@ func (s *PostgresStore) Touch(clientID string) error {
 }
 
 // GC implements Store.
-func (s *PostgresStore) GC(cutoff time.Time) error {
+func (s *PostgresStore) GC(cutoff, unusedCutoff time.Time) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := s.pool.Exec(ctx,
-		`DELETE FROM oauth_registered_clients WHERE last_seen_at < $1`,
-		cutoff.UTC(),
-	); err != nil {
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM oauth_registered_clients
+		 WHERE last_seen_at < $1
+		    OR (used_at IS NULL AND last_seen_at < $2)`,
+		cutoff.UTC(), unusedCutoff.UTC(),
+	)
+	if err != nil {
 		return fmt.Errorf("oauth client store: gc: %w", err)
+	}
+	if n := tag.RowsAffected(); n > 0 {
+		slog.Info("oauth client store: stale registrations deleted", "count", n)
 	}
 	return nil
 }
