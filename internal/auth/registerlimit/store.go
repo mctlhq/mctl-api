@@ -26,3 +26,20 @@ type Store interface {
 	// error: the caller must not treat a failed read as "under the cap".
 	Allow(ctx context.Context, ip string, limit int) (bool, error)
 }
+
+// Unavailable is a Store that fails every lookup. main uses it when a
+// database is configured but the shared counter could not be opened, so a
+// request that reaches the handler cannot fall back to a fresh per-process
+// budget.
+type Unavailable struct{}
+
+// Allow implements Store.
+func (Unavailable) Allow(context.Context, string, int) (bool, error) {
+	return false, errUnavailable
+}
+
+var errUnavailable = errString("oauth register daily limit store unavailable")
+
+type errString string
+
+func (e errString) Error() string { return string(e) }

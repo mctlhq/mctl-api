@@ -319,6 +319,11 @@ func TestOAuthRegister_RejectsOversizedMetadata(t *testing.T) {
 		t.Fatalf("control character: status = %d, want 400 body=%s", rec.Code, rec.Body.String())
 	}
 
+	rec = postRegister(router, "{\"client_name\":\"cli\\u202e\",\"redirect_uris\":[\"http://127.0.0.1:9/callback\"]}", "")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bidi override: status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+
 	uris := make([]string, maxOAuthRedirectURIs+1)
 	for i := range uris {
 		uris[i] = `"http://127.0.0.1:9/callback"`
@@ -344,9 +349,10 @@ func TestOAuthRegister_RejectsOversizedMetadata(t *testing.T) {
 
 func TestOAuthRegister_DailyRateLimit(t *testing.T) {
 	router := NewRouter(Options{
-		OAuthServer:            newTestOAuth(),
-		OAuthRegisterPerMinute: 1000,
-		OAuthRegisterPerDay:    5,
+		OAuthServer:             newTestOAuth(),
+		OAuthRegisterPerMinute:  1000,
+		OAuthRegisterPerDay:     5,
+		OAuthRegisterDailyLimit: registerlimit.NewMemory(),
 	})
 	body := `{"client_name":"cli","redirect_uris":["http://127.0.0.1:9/callback"]}`
 
@@ -357,6 +363,40 @@ func TestOAuthRegister_DailyRateLimit(t *testing.T) {
 	}
 	if rec := postRegister(router, body, ""); rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("daily registration status = %d, want 429", rec.Code)
+	}
+}
+
+func TestOAuthRegister_DailyRateLimitSkipsAllowlistedHTTPS(t *testing.T) {
+	router := NewRouter(Options{
+		OAuthServer:             newTestOAuth(),
+		OAuthRegisterPerMinute:  1000,
+		OAuthRegisterPerDay:     2,
+		OAuthRegisterDailyLimit: registerlimit.NewMemory(),
+	})
+	body := `{"client_name":"claude","redirect_uris":["https://claude.ai/api/mcp/auth_callback"]}`
+	for i := 0; i < 5; i++ {
+		if rec := postRegister(router, body, ""); rec.Code != http.StatusCreated {
+			t.Fatalf("https registration %d: status = %d, want 201", i+1, rec.Code)
+		}
+	}
+}
+
+func TestOAuthRegister_DailyRateLimitIgnoresUnauthorized(t *testing.T) {
+	router := NewRouter(Options{
+		OAuthServer:             newTestOAuth(),
+		OAuthRegistrationToken:  "initial-access",
+		OAuthRegisterPerMinute:  1000,
+		OAuthRegisterPerDay:     1,
+		OAuthRegisterDailyLimit: registerlimit.NewMemory(),
+	})
+	body := `{"client_name":"cli","redirect_uris":["http://127.0.0.1:9/callback"]}`
+	for i := 0; i < 3; i++ {
+		if rec := postRegister(router, body, ""); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated registration %d: status = %d, want 401", i+1, rec.Code)
+		}
+	}
+	if rec := postRegister(router, body, "initial-access"); rec.Code != http.StatusCreated {
+		t.Fatalf("authenticated registration status = %d, want 201", rec.Code)
 	}
 }
 

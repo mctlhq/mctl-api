@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -722,35 +723,6 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if lim := h.opts.OAuthRegisterDailyLimit; lim != nil {
-		limit := h.opts.OAuthRegisterPerDay
-		if limit <= 0 {
-			limit = oauthRegisterPerDay
-		}
-		allowed, err := lim.Allow(r.Context(), requestClientIP(r), limit)
-		if err != nil {
-			oauthClientRegistrations.WithLabelValues("error").Inc()
-			slog.Error("OAuth client registration daily limit lookup failed", "error", err)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusServiceUnavailable)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "temporarily_unavailable",
-				"error_description": "registration is temporarily unavailable; try again",
-			})
-			return
-		}
-		if !allowed {
-			oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_ = json.NewEncoder(w).Encode(map[string]string{
-				"error":             "rate_limited",
-				"error_description": "too many registration requests from this address today",
-			})
-			return
-		}
-	}
-
 	// /oauth/token and /oauth/revoke already cap their bodies; registration did
 	// not, so a single request could stream an unbounded JSON document into the
 	// decoder. The per-IP rate limits throttle how often, not how large.
@@ -841,6 +813,17 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Loopback callbacks are the ones an anonymous caller can mint freely.
+	// Cloud MCP connectors register from shared egress IPs with allowlisted
+	// https callbacks, so they stay on the per-minute budget only. The daily
+	// check runs after the optional registration token so an unauthenticated
+	// probe cannot exhaust a legitimate client's budget.
+	if h.opts.OAuthRegisterDailyLimit != nil && registrationHasLoopback(req.RedirectURIs) {
+		if !h.allowOAuthRegisterDaily(w, r) {
+			return
+		}
+	}
+
 	// Persisted and idempotent when a client store is configured (see
 	// OAuthServer.RegisterDynamicClient): a repeat of the same registration
 	// returns the same client_id, and the id survives a restart.
@@ -923,6 +906,45 @@ const (
 	maxOAuthRedirectURILen = 2048
 )
 
+func registrationHasLoopback(uris []string) bool {
+	for _, uri := range uris {
+		if auth.IsLoopbackRedirectURI(uri) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handlers) allowOAuthRegisterDaily(w http.ResponseWriter, r *http.Request) bool {
+	limit := h.opts.OAuthRegisterPerDay
+	if limit <= 0 {
+		limit = oauthRegisterPerDay
+	}
+	allowed, err := h.opts.OAuthRegisterDailyLimit.Allow(r.Context(), requestClientIP(r), limit)
+	if err != nil {
+		oauthClientRegistrations.WithLabelValues("error").Inc()
+		slog.Error("OAuth client registration daily limit lookup failed", "error", err)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":             "temporarily_unavailable",
+			"error_description": "registration is temporarily unavailable; try again",
+		})
+		return false
+	}
+	if !allowed {
+		oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":             "rate_limited",
+			"error_description": "too many loopback registration requests from this address today",
+		})
+		return false
+	}
+	return true
+}
+
 // validateOAuthRegistrationMetadata returns an RFC 7591 error_description
 // when the registration metadata is outside the bounds this server stores,
 // or "" when it is acceptable. client_name remains optional.
@@ -931,7 +953,7 @@ func validateOAuthRegistrationMetadata(name string, uris []string) string {
 		return "client_name is too long"
 	}
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return "client_name contains invalid characters"
 		}
 	}

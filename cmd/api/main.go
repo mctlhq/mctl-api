@@ -206,7 +206,7 @@ func main() {
 	// both are explicit choices that validate() already refused to boot
 	// without their configuration (mctl-api#467).
 	var oauthServer *auth.OAuthServer
-	var oauthRegisterDailyLimit mctlapi.OAuthRegisterDailyLimiter
+	var oauthRegisterDailyLimit mctlapi.OAuthRegisterDailyLimiter = registerlimit.NewMemory()
 	if cfg.oauthEnabled() {
 		oauthServer = auth.NewOAuthServer(
 			cfg.SelfURL,
@@ -346,6 +346,7 @@ func main() {
 			})
 			if dlErr != nil {
 				slog.Error("oauth register daily limit store init failed; pod will report not-ready (GET /readyz 503) until restarted", "error", dlErr)
+				oauthRegisterDailyLimit = registerlimit.Unavailable{}
 			} else {
 				oauthRegisterDailyLimit = dl
 				go func() {

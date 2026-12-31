@@ -1452,6 +1452,11 @@ func (s *OAuthServer) IsRedirectURIAllowedCtx(ctx context.Context, clientID, uri
 // clients that use the name — RFC 8252 prefers the literals, since "localhost"
 // resolves through the host's name resolution and could in principle be
 // pointed elsewhere.
+// IsLoopbackRedirectURI reports whether uri is an RFC 8252 loopback callback.
+func IsLoopbackRedirectURI(uri string) bool {
+	return isLoopbackRedirectURI(uri)
+}
+
 func isLoopbackRedirectURI(uri string) bool {
 	// A backslash is not a valid URI character. Some user agents treat it as a
 	// path separator while others (historically including Go) treated it as

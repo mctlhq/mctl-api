@@ -554,18 +554,19 @@ type Handlers struct {
 	cloudflareApplyApproval *cloudflareApplyDecider
 }
 
-// NewRouter creates the HTTP router with all API routes.
 const (
 	// oauthRegisterPerMinute is the existing per-IP burst budget for
 	// POST /oauth/register. Sized for a desktop MCP client that fans out
 	// across processes on a cold start.
 	oauthRegisterPerMinute = 30
-	// oauthRegisterPerDay bounds how many registration requests one IP may
-	// make in a day, including repeats. High enough for legitimate restarts,
-	// low enough that an unauthenticated scanner cannot fill the unused-row
-	// cap from a single address.
+	// oauthRegisterPerDay bounds how many loopback registrations one IP may
+	// make in a day. Cloud MCP connectors register from shared egress IPs
+	// with allowlisted https callbacks, so the daily cap applies only when
+	// a registration names a loopback redirect.
 	oauthRegisterPerDay = 120
 )
+
+// NewRouter creates the HTTP router with all API routes.
 
 func NewRouter(opts Options) http.Handler {
 	h := &Handlers{opts: opts}
@@ -779,26 +780,16 @@ func NewRouter(opts Options) http.Handler {
 		// (OAuthServer.MaxRegisteredClients), so this can be sized for real
 		// client behaviour and still stay far below what abuse would need.
 		//
-		// The daily cap sits on top of the per-minute one: a scanner that
-		// stays under 30/min could otherwise mint registrations all day.
-		// 120/day still covers a desktop client that fans out and restarts.
-		// Registration stays unauthenticated: Cursor, Claude, ChatGPT and
-		// other MCP clients cannot present an initial access token.
+		// The daily loopback cap is enforced in the handler, after the
+		// optional registration token and after the redirect URIs are known.
+		// Registration stays unauthenticated unless OAUTH_REGISTRATION_TOKEN
+		// is set: Cursor, Claude, ChatGPT and other MCP clients cannot
+		// present an initial access token.
 		perMin := opts.OAuthRegisterPerMinute
 		if perMin <= 0 {
 			perMin = oauthRegisterPerMinute
 		}
-		perDay := opts.OAuthRegisterPerDay
-		if perDay <= 0 {
-			perDay = oauthRegisterPerDay
-		}
 		r.Use(httprate.Limit(perMin, 1*time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
-		// The daily cap is enforced in the handler when a shared store is
-		// configured. httprate is process-local, so it is only the fallback
-		// for a deployment with no OAuth database.
-		if opts.OAuthRegisterDailyLimit == nil {
-			r.Use(httprate.Limit(perDay, 24*time.Hour, httprate.WithKeyFuncs(keyByTrustedIP)))
-		}
 		r.Post("/oauth/register", h.handleOAuthRegister)
 	})
 

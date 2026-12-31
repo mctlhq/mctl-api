@@ -23,7 +23,10 @@ import (
 func TestPostgresAllowSharesTheDailyCap(t *testing.T) {
 	connStr := os.Getenv("TEST_DB_URL")
 	if connStr == "" {
-		t.Skip("TEST_DB_URL not set; skipping Postgres tests")
+		connStr = os.Getenv("TEST_DATABASE_URL")
+	}
+	if connStr == "" {
+		t.Skip("TEST_DB_URL or TEST_DATABASE_URL not set; skipping Postgres tests")
 	}
 	s, err := NewPostgresStore(context.Background(), connStr)
 	if err != nil {
