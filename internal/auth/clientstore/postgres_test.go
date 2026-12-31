@@ -20,11 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func newTestStore(t *testing.T) *PostgresStore {
@@ -364,5 +368,88 @@ func TestRegisterDuringDeleteIsACreation(t *testing.T) {
 	}
 	if err := <-done; !errors.Is(err, ErrNotAdmitted) {
 		t.Errorf("err = %v, want ErrNotAdmitted", err)
+	}
+}
+
+// admit is asked before the cap trim: at that point the row the trim would
+// delete is not locked yet.
+func TestRegisterAdmitsBeforeTrim(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Register(Client{ClientID: "dcr_old", RedirectURIs: []string{"https://a.test/cb"}}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	var locked error
+	admit := func() bool {
+		_, locked = s.pool.Exec(ctx, `SELECT 1 FROM oauth_registered_clients WHERE client_id = 'dcr_old' FOR UPDATE NOWAIT`)
+		return false
+	}
+	_, err := s.Register(Client{ClientID: "dcr_new", RedirectURIs: []string{"https://a.test/cb"}}, 1, admit)
+	if !errors.Is(err, ErrNotAdmitted) {
+		t.Fatalf("err = %v, want ErrNotAdmitted", err)
+	}
+	if locked != nil {
+		t.Errorf("trim ran before admit: %v", locked)
+	}
+}
+
+// A commit the server rolled back is marked as not stored. A commit that got
+// no answer is not: it may have succeeded.
+func TestCommitError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		notStored bool
+	}{
+		{"server error", &pgconn.PgError{Severity: "ERROR", Code: "40001"}, true},
+		{"rolled back", pgx.ErrTxCommitRollback, true},
+		{"session ended", &pgconn.PgError{Severity: "FATAL", Code: "57P01"}, false},
+		{"resolution unknown", &pgconn.PgError{Severity: "ERROR", Code: "08007"}, false},
+		{"completion unknown", &pgconn.PgError{Severity: "ERROR", Code: "40003"}, false},
+		{"connection lost", io.ErrUnexpectedEOF, false},
+		{"deadline", context.DeadlineExceeded, false},
+	} {
+		got := commitError(tc.err)
+		if errors.Is(got, ErrNotStored) != tc.notStored || !errors.Is(got, tc.err) {
+			t.Errorf("%s: commitError = %v, not stored want %v", tc.name, got, tc.notStored)
+		}
+	}
+}
+
+// Failures after admission against a real server: a rejected commit and a
+// failed trim are both marked as not stored.
+func TestRegisterFailureAfterAdmitIsNotStored(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const drop = `DROP TRIGGER IF EXISTS reject_write ON oauth_registered_clients;
+		DROP FUNCTION IF EXISTS reject_write()`
+	exec(drop)
+	t.Cleanup(func() { exec(drop) })
+	if _, err := s.Register(Client{ClientID: "dcr_old", RedirectURIs: []string{"https://a.test/cb"}}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	exec(`CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'rejected'; END $$`)
+
+	for name, trigger := range map[string]string{
+		"trim": `CREATE TRIGGER reject_write BEFORE DELETE ON oauth_registered_clients
+			FOR EACH ROW EXECUTE FUNCTION reject_write()`,
+		"commit": `CREATE CONSTRAINT TRIGGER reject_write AFTER INSERT ON oauth_registered_clients
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_write()`,
+	} {
+		exec(trigger)
+		asked := false
+		_, err := s.Register(Client{ClientID: "dcr_" + name, RedirectURIs: []string{"https://a.test/cb"}}, 1,
+			func() bool { asked = true; return true })
+		if !asked || !errors.Is(err, ErrNotStored) {
+			t.Errorf("%s: asked = %v, err = %v, want ErrNotStored after admission", name, asked, err)
+		}
+		exec(`DROP TRIGGER reject_write ON oauth_registered_clients`)
 	}
 }

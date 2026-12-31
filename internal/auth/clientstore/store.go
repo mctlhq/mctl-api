@@ -35,6 +35,10 @@ var ErrNotFound = errors.New("oauth client not found")
 // ErrNotAdmitted is returned by Register when admit refused a new client.
 var ErrNotAdmitted = errors.New("new oauth client not admitted")
 
+// ErrNotStored marks a Register error after which the write is certain not to
+// have happened. An error without it leaves the outcome unknown.
+var ErrNotStored = errors.New("oauth client not stored")
+
 // Client is one persisted dynamic registration.
 type Client struct {
 	ClientID     string
@@ -75,6 +79,9 @@ type Store interface {
 	// concurrent registrations of one new id only the one that creates the row
 	// is. When it returns false, nothing is stored or trimmed and Register
 	// returns ErrNotAdmitted. It must not call back into the Store.
+	//
+	// A failure after admit has returned true matches ErrNotStored when it is
+	// certain that nothing was stored.
 	Register(c Client, maxClients int, admit func() bool) (Client, error)
 
 	// Get returns the stored client, or ErrNotFound. ctx bounds the lookup;

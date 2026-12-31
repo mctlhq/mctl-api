@@ -172,9 +172,12 @@ func (b *brokenStore) Register(c clientstore.Client, maxClients int, admit func(
 	if b.registerErr != nil {
 		return clientstore.Client{}, b.registerErr
 	}
-	if b.commitErr != nil && admit != nil {
-		// Admission is asked, then the write is lost.
-		_, _ = b.MemoryStore.Register(c, maxClients, func() bool { admit(); return false })
+	if b.commitErr != nil {
+		// The write goes through to admission, then reports commitErr.
+		stored, err := b.MemoryStore.Register(c, maxClients, admit)
+		if err != nil {
+			return stored, err
+		}
 		return clientstore.Client{}, b.commitErr
 	}
 	return b.MemoryStore.Register(c, maxClients, admit)
@@ -209,9 +212,42 @@ func TestOAuthRegister_FailedWriteDoesNotSpendLimit(t *testing.T) {
 	}
 }
 
-// A write lost after admission, at the commit, gives its slot back.
-func TestOAuthRegister_FailedCommitDoesNotSpendLimit(t *testing.T) {
-	store := &brokenStore{MemoryStore: clientstoretest.New(), commitErr: errors.New("commit failed")}
+// A commit whose outcome is unknown keeps its slot: the client may exist.
+func TestOAuthRegister_UnknownCommitKeepsSlot(t *testing.T) {
+	store := &brokenStore{MemoryStore: clientstoretest.New(), commitErr: errors.New("connection reset")}
+	h := newLimitedHandlers(store)
+	for i := range newClientsPerHour {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i)); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("attempt %d: status = %d, want 500", i+1, rec.Code)
+		}
+	}
+	store.commitErr = nil
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(30000)); rec.Code != http.StatusTooManyRequests {
+		t.Errorf("client over the limit: status = %d, want 429", rec.Code)
+	}
+}
+
+// A new client from an address with no slot left is refused without a write.
+func TestOAuthRegister_OverLimitDoesNotWrite(t *testing.T) {
+	store := clientstoretest.New()
+	h := newLimitedHandlers(store)
+	for i := range newClientsPerHour {
+		registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i))
+	}
+	writes := store.Registers
+	for i := range 3 {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(30000+i)); rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("client over the limit: status = %d, want 429", rec.Code)
+		}
+	}
+	if store.Registers != writes {
+		t.Errorf("store writes by refused registrations = %d, want 0", store.Registers-writes)
+	}
+}
+
+// A write that certainly stored nothing, after admission, gives its slot back.
+func TestOAuthRegister_RolledBackWriteDoesNotSpendLimit(t *testing.T) {
+	store := &brokenStore{MemoryStore: clientstoretest.New(), commitErr: fmt.Errorf("commit: %w", clientstore.ErrNotStored)}
 	h := newLimitedHandlers(store)
 	for i := range newClientsPerHour + 1 {
 		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i)); rec.Code != http.StatusInternalServerError {

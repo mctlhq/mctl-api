@@ -16,6 +16,7 @@ package api
 
 import (
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -77,14 +78,22 @@ func newClientLimitKey(r *http.Request) (key string, ok bool) {
 // created newClientsPerHour of them; limited reports that refusal. The limit
 // is applied by the write itself and only to a registration that creates a
 // client: a repeat of a stored one adds no row, and platforms that register
-// the same client for every user do so from a few shared addresses. A failed
-// write spends nothing: one that failed after admission, at the commit, gives
-// its slot back.
+// the same client for every user do so from a few shared addresses.
+//
+// An address with no slot left is refused before the store is written to,
+// when the client is known to be missing. If that cannot be read, the write
+// decides.
+//
+// A slot taken for a write that certainly stored nothing is given back. It
+// stays taken when the outcome is unknown: the client may have been created.
 func (h *Handlers) registerDynamicClient(w http.ResponseWriter, r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
 	var admit func() bool
 	charged := false
 	key, counted := newClientLimitKey(r)
 	if counted {
+		if h.newClientsSpent(key) && h.opts.OAuthServer.DynamicClientMissing(r.Context(), name, redirectURIs) {
+			return client, true, nil
+		}
 		admit = func() bool {
 			charged = !h.newClients.OnLimit(w, r, key)
 			return charged
@@ -94,8 +103,15 @@ func (h *Handlers) registerDynamicClient(w http.ResponseWriter, r *http.Request,
 	if errors.Is(err, clientstore.ErrNotAdmitted) {
 		return client, true, nil
 	}
-	if err != nil && charged {
+	if charged && errors.Is(err, clientstore.ErrNotStored) {
 		h.newClients.OnLimit(w, r.WithContext(httprate.WithIncrement(r.Context(), -1)), key)
 	}
 	return client, false, err
+}
+
+// newClientsSpent reports whether OnLimit would refuse key another client. It
+// takes nothing. A limiter error reads as "not spent": OnLimit still applies.
+func (h *Handlers) newClientsSpent(key string) bool {
+	_, rate, err := h.newClients.Status(key)
+	return err == nil && int(math.Round(rate))+1 > newClientsPerHour
 }

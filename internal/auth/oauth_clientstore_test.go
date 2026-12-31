@@ -422,3 +422,27 @@ func TestPersistedRegistration_NegativeUnusedRetentionDisables(t *testing.T) {
 		t.Error("client past the long retention survived GC")
 	}
 }
+
+// A negative PersistedClientRetention keeps every row, unused ones included.
+func TestPersistedRegistration_NegativeRetentionDisablesAllGC(t *testing.T) {
+	store := clientstoretest.New()
+	s := newPersistedServer(store)
+	s.PersistedClientRetention = -1
+	unused, err := s.RegisterDynamicClient("cli", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := s.RegisterDynamicClient("portal", []string{portalCallback})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.touchClient(used.ClientID)
+	store.Age(unused.ClientID, 365*24*time.Hour)
+	store.Age(used.ClientID, 365*24*time.Hour)
+	if err := s.GCPersistedClients(); err != nil {
+		t.Fatal(err)
+	}
+	if store.Len() != 2 {
+		t.Errorf("stored clients after GC = %d, want 2", store.Len())
+	}
+}

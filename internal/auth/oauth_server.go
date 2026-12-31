@@ -317,7 +317,8 @@ type OAuthServer struct {
 	// refresh). It replaces ClientRegistrationTTL for the persistent store:
 	// that TTL runs from registration, which would drop a client that
 	// registered once and has been using its tokens ever since. 0 selects
-	// defaultPersistedClientRetention; negative disables it.
+	// defaultPersistedClientRetention; negative disables it, and with it the
+	// GC of unused registrations.
 	PersistedClientRetention time.Duration
 
 	// UnusedClientRetention is the shorter retention of a persisted
@@ -699,6 +700,16 @@ func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) 
 	return s.RegisterDynamicClientWithin(name, redirectURIs, nil)
 }
 
+// DynamicClientMissing reports that registering name with redirectURIs would
+// create a client. A failed lookup is not an absence: it reports false.
+func (s *OAuthServer) DynamicClientMissing(ctx context.Context, name string, redirectURIs []string) bool {
+	if s.ClientStore == nil {
+		return true
+	}
+	_, err := s.ClientStore.Get(ctx, derivedClientID(name, canonicalRedirectURIs(redirectURIs)))
+	return errors.Is(err, clientstore.ErrNotFound)
+}
+
 // RegisterDynamicClientWithin is RegisterDynamicClient under a limit on new
 // clients: admit, when not nil, is asked only when the registration would
 // create a client (see clientstore.Store.Register; without a ClientStore every
@@ -733,6 +744,9 @@ func (s *OAuthServer) RegisterDynamicClientWithin(name string, redirectURIs []st
 	}
 	if err != nil {
 		slog.Error("oauth: client store register failed", "error", err)
+		if errors.Is(err, clientstore.ErrNotStored) {
+			return RegisteredClient{}, fmt.Errorf("register client: %w: %w", ErrServerError, clientstore.ErrNotStored)
+		}
 		return RegisteredClient{}, fmt.Errorf("register client: %w", ErrServerError)
 	}
 	// The store returns the first registration's record on a repeat. With a
@@ -770,10 +784,11 @@ func (s *OAuthServer) touchClient(clientID string) {
 
 // GCPersistedClients deletes persisted registrations past
 // PersistedClientRetention, and never-used ones past UnusedClientRetention. A
-// no-op without a ClientStore or with both disabled.
+// no-op without a ClientStore or with a negative PersistedClientRetention,
+// which turns off all deletion by age.
 func (s *OAuthServer) GCPersistedClients() error {
 	r, unused := s.persistedClientRetention(), s.unusedClientRetention()
-	if s.ClientStore == nil || (r < 0 && unused < 0) {
+	if s.ClientStore == nil || r < 0 {
 		return nil
 	}
 	// A zero cutoff is older than any row, so it deletes nothing.

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 )
@@ -139,6 +140,12 @@ func (s *PostgresStore) Register(c Client, maxClients int, admit func() bool) (C
 		out.UsedAt = *usedAt
 	}
 
+	// Asked before the trim, so a refused registration costs no more than it
+	// has to; the deferred rollback undoes the row.
+	if created && admit != nil && !admit() {
+		return Client{}, ErrNotAdmitted
+	}
+
 	if maxClients > 0 {
 		// Keep the maxClients most recently seen NEVER-USED rows; used rows
 		// are exempt (see Store.Register). The row just written is excluded
@@ -154,20 +161,30 @@ func (s *PostgresStore) Register(c Client, maxClients int, admit func() bool) (C
 			     LIMIT $2)`,
 			out.ClientID, maxClients,
 		); err != nil {
-			return Client{}, fmt.Errorf("oauth client store: trim: %w", err)
+			// COMMIT was never sent, so nothing was stored.
+			return Client{}, fmt.Errorf("oauth client store: trim: %w: %w", ErrNotStored, err)
 		}
 	}
 
-	// Asked last, so that only the commit can still fail after admit has
-	// counted the client. The deferred rollback undoes a refused one.
-	if created && admit != nil && !admit() {
-		return Client{}, ErrNotAdmitted
-	}
-
 	if err := tx.Commit(ctx); err != nil {
-		return Client{}, fmt.Errorf("oauth client store: commit: %w", err)
+		return Client{}, commitError(err)
 	}
 	return out, nil
+}
+
+// commitError wraps a failed COMMIT. The write is known not to have happened
+// only when the server answered that it rolled back. Anything else, a lost
+// connection above all, may have followed a successful commit.
+func commitError(err error) error {
+	var pgErr *pgconn.PgError
+	rolledBack := errors.Is(err, pgx.ErrTxCommitRollback) ||
+		// FATAL and PANIC end the session, and 08007 and 40003 say that the
+		// outcome is unknown.
+		(errors.As(err, &pgErr) && pgErr.Severity == "ERROR" && pgErr.Code != "08007" && pgErr.Code != "40003")
+	if rolledBack {
+		return fmt.Errorf("oauth client store: commit: %w: %w", ErrNotStored, err)
+	}
+	return fmt.Errorf("oauth client store: commit: %w", err)
 }
 
 // Get implements Store.
