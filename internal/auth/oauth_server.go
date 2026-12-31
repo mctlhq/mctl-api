@@ -750,16 +750,24 @@ func (s *OAuthServer) DynamicClientID(name string, redirectURIs []string) (id st
 	return derivedClientID(name, canonicalRedirectURIs(redirectURIs)), true
 }
 
-// IsDynamicClientKnown reports whether registering this metadata would return
-// an already stored client rather than create one. Always false without a
-// ClientStore and when the store cannot be read.
-func (s *OAuthServer) IsDynamicClientKnown(name string, redirectURIs []string) bool {
+// CreatesDynamicClient reports whether registering this metadata would add a
+// client rather than return a stored one. Always true without a ClientStore.
+// An error means the store could not be read, so the answer is not known.
+func (s *OAuthServer) CreatesDynamicClient(ctx context.Context, name string, redirectURIs []string) (bool, error) {
 	id, ok := s.DynamicClientID(name, redirectURIs)
 	if !ok {
-		return false
+		return true, nil
 	}
-	_, ok = s.GetClient(id)
-	return ok
+	ctx, cancel := context.WithTimeout(ctx, clientLookupTimeout)
+	defer cancel()
+	stored, err := s.ClientStore.Get(ctx, id)
+	if errors.Is(err, clientstore.ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("look up client registration: %w", err)
+	}
+	return s.persistedClientExpired(stored, time.Now()), nil
 }
 
 func fromStored(c clientstore.Client) RegisteredClient {

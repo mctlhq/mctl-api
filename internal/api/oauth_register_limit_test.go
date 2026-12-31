@@ -17,6 +17,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -148,6 +149,23 @@ func TestOAuthRegister_ConcurrentSameClientCountsOnce(t *testing.T) {
 	}
 	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(40000)); rec.Code != http.StatusTooManyRequests {
 		t.Errorf("client over the limit: status = %d, want 429", rec.Code)
+	}
+}
+
+// Retries during a database outage answer 500 and leave the hourly limit
+// untouched for when the database is back.
+func TestOAuthRegister_StoreOutageDoesNotSpendLimit(t *testing.T) {
+	store := clientstoretest.New()
+	h := newLimitedHandlers(store)
+	store.Err = errors.New("db down")
+	for i := range newClientsPerHour + 1 {
+		if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000+i)); rec.Code != http.StatusInternalServerError {
+			t.Fatalf("attempt %d during the outage: status = %d, want 500", i+1, rec.Code)
+		}
+	}
+	store.Err = nil
+	if rec := registerDirect(h, nil, "198.51.100.7", "", cliRegistration(20000)); rec.Code != http.StatusCreated {
+		t.Errorf("after the outage: status = %d, want 201", rec.Code)
 	}
 }
 

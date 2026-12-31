@@ -15,6 +15,8 @@
 package api
 
 import (
+	"context"
+	"log/slog"
 	"net"
 	"net/http"
 	"strconv"
@@ -92,7 +94,13 @@ func (h *Handlers) registerDynamicClient(w http.ResponseWriter, r *http.Request,
 		return client, false, err
 	}
 	register := func() (auth.RegisteredClient, bool, error) {
-		if !o.IsDynamicClientKnown(name, redirectURIs) && h.newClients.rate.OnLimit(w, r, key) {
+		creates, err := o.CreatesDynamicClient(context.WithoutCancel(r.Context()), name, redirectURIs)
+		if err != nil {
+			// Not counted: retries during a database outage must not use up
+			// the hour that follows it, nor may a stored client be refused.
+			// The registration below reports the outage itself.
+			slog.Warn("oauth: new-client limit skipped", "error", err)
+		} else if creates && h.newClients.rate.OnLimit(w, r, key) {
 			return auth.RegisteredClient{}, true, nil
 		}
 		c, err := o.RegisterDynamicClient(name, redirectURIs)
