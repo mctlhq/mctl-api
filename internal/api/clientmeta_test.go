@@ -284,6 +284,24 @@ func TestClientIP_LinkLocalIsNotTrustedByName(t *testing.T) {
 	}
 }
 
+// A secret pasted into a proxy setting must not reach the log.
+func TestProxySettingsAreNotEchoed(t *testing.T) {
+	const raw = "https://user:hunter2@ingress.example.test"
+	for _, v := range []string{raw, raw + "/32", "10.0.0.1," + raw} {
+		if _, err := ParseTrustedProxyCIDRs(v); err == nil || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("error = %v", err)
+		}
+	}
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	newProxyHosts(context.Background(), raw, nil, time.Now)
+	slog.SetDefault(prev)
+	if logs.Len() == 0 || strings.Contains(logs.String(), "hunter2") {
+		t.Errorf("logs = %s", logs.String())
+	}
+}
+
 func TestParseTrustedProxyCIDRsRefusesAValueWithNothingInIt(t *testing.T) {
 	for _, raw := range []string{",", " , "} {
 		if _, err := ParseTrustedProxyCIDRs(raw); err == nil {
@@ -298,7 +316,7 @@ func TestParseTrustedProxyCIDRsRefusesAValueWithNothingInIt(t *testing.T) {
 }
 
 // The resolver refuses a name that is none with "not found", without asking
-// anyone. That is not the answer "the lookup returned no address".
+// anyone. Such a name is never looked up.
 func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	for _, raw := range []string{
@@ -319,7 +337,7 @@ func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
 		if hosts != nil || asked.Load() != 0 {
 			t.Errorf("%q: looked up %d times", raw, asked.Load())
 		}
-		if !strings.Contains(logs.String(), "level=ERROR") || strings.Contains(logs.String(), "returned no address") {
+		if !strings.Contains(logs.String(), "level=ERROR") || strings.Contains(logs.String(), "trusted proxy lookup") {
 			t.Errorf("%q: logs = %s", raw, logs.String())
 		}
 	}

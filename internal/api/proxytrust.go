@@ -110,14 +110,14 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	// One lookup worker per name: two for the same one could finish out of
 	// order and put an older answer back.
 	var names []string
-	for _, n := range strings.Split(raw, ",") {
+	for i, n := range strings.Split(raw, ",") {
 		if n = strings.TrimSpace(n); n == "" {
 			continue
 		}
 		// The resolver refuses such a name itself, without asking anyone,
 		// and reports "not found", which would read as an answer.
 		if !isDNSName(n) {
-			slog.Error("TRUSTED_PROXY_HOSTS entry is not a DNS name and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "entry", n)
+			slog.Error("TRUSTED_PROXY_HOSTS entry is not a DNS name and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "position", i+1)
 			continue
 		}
 		// DNS names are case-insensitive.
@@ -127,17 +127,12 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	}
 	if len(names) == 0 {
 		if strings.TrimSpace(raw) != "" {
-			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no DNS name; no proxy is trusted by name", "value", raw)
+			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no DNS name; no proxy is trusted by name")
 		}
 		return nil
 	}
 	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
 	p.refresh(ctx)
-	for _, name := range p.names {
-		if p.answeredEmpty(name) {
-			slog.Warn("trusted proxy lookup returned no address (no such name, or no address record reachable, for instance an alias the server did not follow); is the name fully qualified?", "host", name)
-		}
-	}
 	return p
 }
 
@@ -185,15 +180,15 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 	}
 }
 
-// refresh replaces the addresses of every name and family. The resolver's
-// "not found" is an answer: no address of that family was returned. It does not
-// say why: Go reports an alias with no address record the same way. Any other
-// failure leaves the family unknown, and its earlier addresses stop being
-// trusted: a pod address can be given to another pod, which could then write
-// the forwarding headers itself. Until a lookup succeeds, a request through
-// that ingress is attributed to the ingress pod, as with no trusted proxy, the
-// failure is logged. Lookups run side by side, so one that hangs does not
-// delay the others.
+// refresh replaces the addresses of every name and family. A lookup that gives
+// no usable answer leaves the family unknown, and its earlier addresses stop
+// being trusted: a pod address can be given to another pod, which could then
+// write the forwarding headers itself. That includes the resolver's "not
+// found", which does not establish absence: Go reports an alias with no address
+// record the same way. Until a lookup succeeds, a request through that ingress
+// is attributed to the ingress pod, as with no trusted proxy, and the failure
+// is logged once. An IPv4-only name logs it once for IPv6. Lookups run side by
+// side, so one that hangs does not delay the others.
 func (p *ProxyHosts) refresh(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, name := range p.names {
@@ -213,7 +208,11 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 	switch {
 	case err != nil:
 		if !e.failed {
-			slog.Warn("trusted proxy lookup failed; its addresses are not trusted until it succeeds", "host", key.name, "network", key.network, "error", err)
+			msg := "trusted proxy lookup failed; its addresses are not trusted until it succeeds"
+			if isNotFound(err) {
+				msg = "trusted proxy lookup found no address; none is trusted for this family (is the name fully qualified?)"
+			}
+			slog.Warn(msg, "host", key.name, "network", key.network, "error", err)
 		}
 		p.entries[key] = proxyHostEntry{failed: true}
 		return
@@ -225,35 +224,26 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 	p.entries[key] = proxyHostEntry{ips: ips, seenAt: p.now()}
 }
 
-// resolve looks key up, asking again after a failure. "Not found" is returned
-// as an empty answer: newProxyHosts keeps only names that reach a server.
+// resolve looks key up, asking again after a failure. "Not found" is not asked
+// again: the resolver did reply.
 func (p *ProxyHosts) resolve(ctx context.Context, key proxyHostKey) (ips []net.IP, err error) {
 	for range proxyHostsAttempts {
 		lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)
 		ips, err = p.lookup(lctx, key.network, key.name)
 		cancel()
-		var dnsErr *net.DNSError
-		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-			return nil, nil
-		}
 		if err == nil {
 			return ips, nil
+		}
+		if isNotFound(err) {
+			break
 		}
 	}
 	return nil, err
 }
 
-// answeredEmpty reports whether every lookup of name was answered and none
-// held an address. A failed lookup is not such an answer.
-func (p *ProxyHosts) answeredEmpty(name string) bool {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, network := range proxyFamilies {
-		if e := p.entries[proxyHostKey{name, network}]; e.failed || len(e.ips) > 0 {
-			return false
-		}
-	}
-	return true
+func isNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
 }
 
 // Contains reports whether ip is a current address of one of the names.

@@ -40,7 +40,7 @@ type ClientMeta = accesslog.ClientMeta
 // (bare IPv4 becomes /32, IPv6 /128). Empty input yields a nil list.
 func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 	var out []*net.IPNet
-	for _, part := range strings.Split(raw, ",") {
+	for i, part := range strings.Split(raw, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -48,7 +48,7 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 		if !strings.Contains(part, "/") {
 			ip := net.ParseIP(part)
 			if ip == nil {
-				return nil, fmt.Errorf("trusted proxy CIDR %q: not an IP or CIDR", part)
+				return nil, fmt.Errorf("trusted proxy CIDR entry %d: not an IP or CIDR", i+1)
 			}
 			if ip.To4() != nil {
 				part += "/32"
@@ -58,7 +58,9 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 		}
 		_, n, err := net.ParseCIDR(part)
 		if err != nil {
-			return nil, err
+			// The parser's own error repeats the entry, which may be a secret
+			// pasted into the wrong setting.
+			return nil, fmt.Errorf("trusted proxy CIDR entry %d: not an IP or CIDR", i+1)
 		}
 		out = append(out, n)
 	}

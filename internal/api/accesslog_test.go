@@ -458,19 +458,25 @@ func TestProxyHostsLooksUpSideBySide(t *testing.T) {
 	}
 }
 
-// A failed lookup is not reported as a name without addresses.
+// Neither a failure nor "not found" leaves an earlier address trusted, and
+// "not found" is logged as what it is, once.
 func TestProxyHostsAfterAFailedLookup(t *testing.T) {
 	for name, c := range map[string]struct {
 		err  error
-		want bool
+		want string
 	}{
-		"failed":    {context.DeadlineExceeded, false},
-		"not found": {&net.DNSError{Err: "no such host", IsNotFound: true}, true},
+		"failed":    {context.DeadlineExceeded, "lookup failed"},
+		"not found": {&net.DNSError{Err: "no such host", IsNotFound: true}, "found no address"},
 	} {
+		var logs bytes.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 		p := newProxyHosts(context.Background(), "ingress.example.test",
 			func(context.Context, string, string) ([]net.IP, error) { return nil, c.err }, time.Now)
-		if got := p.answeredEmpty("ingress.example.test."); got != c.want {
-			t.Errorf("%s: answeredEmpty = %v, want %v", name, got, c.want)
+		p.refresh(context.Background())
+		slog.SetDefault(prev)
+		if got := strings.Count(logs.String(), c.want); got != len(proxyFamilies) {
+			t.Errorf("%s: %d warnings with %q: %s", name, got, c.want, logs.String())
 		}
 	}
 }
