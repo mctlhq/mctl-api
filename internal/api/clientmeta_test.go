@@ -298,7 +298,7 @@ func TestParseTrustedProxyCIDRsRefusesAValueWithNothingInIt(t *testing.T) {
 }
 
 // The resolver refuses a name that is none with "not found", without asking
-// anyone. That is not the answer "this name has no address".
+// anyone. That is not the answer "the lookup returned no address".
 func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	for _, raw := range []string{
@@ -319,7 +319,7 @@ func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
 		if hosts != nil || asked.Load() != 0 {
 			t.Errorf("%q: looked up %d times", raw, asked.Load())
 		}
-		if !strings.Contains(logs.String(), "level=ERROR") || strings.Contains(logs.String(), "has no address") {
+		if !strings.Contains(logs.String(), "level=ERROR") || strings.Contains(logs.String(), "returned no address") {
 			t.Errorf("%q: logs = %s", raw, logs.String())
 		}
 	}
