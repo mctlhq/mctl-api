@@ -263,17 +263,23 @@ func TestKeyByTrustedIP_FallsBackToPeer(t *testing.T) {
 	}
 }
 
-// A DNS answer names no interface, so the same link-local address on another
-// link is not the named ingress.
-func TestClientIP_ZonedPeerIsNotTrustedByName(t *testing.T) {
+// A DNS answer names no interface, so a link-local address is not the named
+// ingress, neither as the peer nor as a forwarded entry.
+func TestClientIP_LinkLocalIsNotTrustedByName(t *testing.T) {
 	hosts := newProxyHosts(context.Background(), "ingress.example.test",
-		func(context.Context, string, string) ([]net.IP, error) { return []net.IP{mustIP("fe80::9")}, nil }, time.Now)
-	for peer, want := range map[string]string{"[fe80::9%eth1]:443": "fe80::9", "[fe80::9]:443": "203.0.113.9"} {
+		func(context.Context, string, string) ([]net.IP, error) {
+			return []net.IP{mustIP("fe80::9"), mustIP("10.0.0.9")}, nil
+		}, time.Now)
+	for _, c := range []struct{ peer, xff, want string }{
+		{"[fe80::9%eth1]:443", "203.0.113.9", "fe80::9"},
+		{"[fe80::9]:443", "203.0.113.9", "fe80::9"},
+		{"10.0.0.9:443", "203.0.113.9, fe80::9", "fe80::9"},
+	} {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
-		req.RemoteAddr = peer
-		req.Header.Set("X-Forwarded-For", "203.0.113.9")
-		if got := clientIP(req, ProxyTrust{Hosts: hosts}); got != want {
-			t.Errorf("%s: got %q, want %q", peer, got, want)
+		req.RemoteAddr = c.peer
+		req.Header.Set("X-Forwarded-For", c.xff)
+		if got := clientIP(req, ProxyTrust{Hosts: hosts}); got != c.want {
+			t.Errorf("%s %q: got %q, want %q", c.peer, c.xff, got, c.want)
 		}
 	}
 }
@@ -298,7 +304,7 @@ func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
 	for _, raw := range []string{
 		"bad name.example", "10.0.0.1", "10.0.0.0/24", "::1", "fe80::9%eth0",
 		"http://ingress.example", "ingress.example:80", "-a.example", "a-.example",
-		"a..example", "a.example..", ".", ",", "ингресс.example", long + ".example",
+		"a..example", "a.example..", ".", ",", "ингресс.example", long + ".example", "ingress.onion", "Ingress.ONION.",
 		strings.Repeat("a.", 127) + "a",
 	} {
 		var logs bytes.Buffer

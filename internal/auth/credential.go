@@ -25,19 +25,19 @@ const (
 )
 
 // setCredential records how u authenticated with token. It reads only the
-// token's shape and, for a JWT, the issuer of a token already verified;
-// nothing of the token is kept.
+// issuer of a token verified as a JWT; nothing of the token is kept. The shape
+// alone says nothing: a static secret may look like a JWT.
 func setCredential(u *User, token string, oauth *OAuthServer) {
 	switch {
 	case u.dev:
 		u.authMethod, u.tokenKind = AuthMethodNone, AuthMethodNone
 	case u.agent != "":
 		u.authMethod, u.tokenKind = AuthMethodAgentRun, "agent_run"
-	case isJWT(token) && u.ci:
+	case u.viaJWT && u.ci:
 		u.authMethod, u.tokenKind = AuthMethodOIDC, "github_actions"
-	case isJWT(token) && oauth != nil && normalizeIssuer(jwtIssuer(token)) == normalizeIssuer(oauth.BaseURL):
+	case u.viaJWT && oauth != nil && normalizeIssuer(jwtIssuer(token)) == normalizeIssuer(oauth.BaseURL):
 		u.authMethod, u.tokenKind = AuthMethodMctlOAuth, "access_token"
-	case isJWT(token):
+	case u.viaJWT:
 		u.authMethod, u.tokenKind = AuthMethodOIDC, "id_token"
 	case u.githubTokenKind != "":
 		u.authMethod, u.tokenKind = AuthMethodGitHubToken, u.githubTokenKind

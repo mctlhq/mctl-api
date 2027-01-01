@@ -130,15 +130,13 @@ const cfConnectingIP = "Cf-Connecting-Ip"
 func clientIP(r *http.Request, trust ProxyTrust) string {
 	host := remoteHost(r.RemoteAddr)
 	// A link-local peer carries the interface it came in on ("fe80::9%eth0"),
-	// which net.ParseIP refuses. A range holds the address on any interface.
-	// A DNS answer carries no zone, so it cannot say which interface its
-	// address is on, and a zoned peer is never trusted by name.
-	addr, _, zoned := strings.Cut(host, "%")
+	// which net.ParseIP refuses. The zone is no part of the address.
+	addr, _, _ := strings.Cut(host, "%")
 	ip := net.ParseIP(addr)
 	if ip == nil {
 		return host
 	}
-	if !ipIn(trust.CIDRs, ip) && (zoned || !trust.Hosts.Contains(ip)) {
+	if !trust.isProxy(ip) {
 		return ip.String()
 	}
 	hop := forwardedHop(strings.Join(r.Header.Values("X-Forwarded-For"), ","), trust)

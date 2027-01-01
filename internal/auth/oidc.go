@@ -220,6 +220,8 @@ type User struct {
 	// middleware for the access log. Never read for authorization.
 	authMethod string
 	tokenKind  string
+	// viaJWT marks a caller whose token was verified as a JWT.
+	viaJWT bool
 
 	// principalAuthz records that this caller's tenants and admin were
 	// decided by principal (TENANT_AUTHZ_MODE=principal, mctl-api#377):
@@ -1281,6 +1283,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 						}
 						user = u
 					}
+					user.viaJWT = true
 				} else {
 					// GitHub token path: validate via GitHub API, resolve groups from gitops.
 					if bearerValidator == nil {
@@ -1312,6 +1315,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 					return
 				}
 				user = userFromVerified(v)
+				user.viaJWT = v.viaJWT
 			}
 
 			if !attachPrincipal(w, r, cfg.principals, user, writeErr) {

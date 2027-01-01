@@ -50,8 +50,10 @@ func (o Options) proxyDeclared() bool {
 	return o.ProxyDeclared || len(o.TrustedProxyCIDRs) > 0 || o.TrustedProxyHosts != nil
 }
 
+// A link-local address is only meaningful on one link, and neither a DNS answer
+// nor a forwarded entry says which, so it is never trusted by name.
 func (t ProxyTrust) isProxy(ip net.IP) bool {
-	return ipIn(t.CIDRs, ip) || t.Hosts.Contains(ip)
+	return ipIn(t.CIDRs, ip) || !ip.IsLinkLocalUnicast() && t.Hosts.Contains(ip)
 }
 
 const (
@@ -141,10 +143,11 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 
 // isDNSName reports whether the Go resolver would send a query for s: labels of
 // 1 to 63 letters, digits, "_" or "-" with no "-" at either end, 253 characters
-// in all, not counting a trailing dot, and not digits and dots alone.
+// in all, not counting a trailing dot, not digits and dots alone, and not under
+// ".onion", which the resolver never asks about.
 func isDNSName(s string) bool {
 	s = strings.TrimSuffix(s, ".")
-	if len(s) > 253 {
+	if len(s) > 253 || strings.HasSuffix(strings.ToLower(s), ".onion") {
 		return false
 	}
 	numeric := true

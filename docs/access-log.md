@@ -57,8 +57,8 @@ process, instead of 60 per client: the ingress may be unrecognised (a failed
 or outdated lookup, a replaced pod, a stale range). A repeat of a stored
 client does not count. With no proxy declared they have no hourly limit.
 
-A link-local peer with an interface zone is matched against
-`TRUSTED_PROXY_CIDRS` only: a DNS answer names no interface.
+A link-local address, as a peer or as an `X-Forwarded-For` entry, is a proxy
+only by `TRUSTED_PROXY_CIDRS`, never by name: a DNS answer names no interface.
 
 `X-Forwarded-For` is read from the right. An entry that is not an IP address
 ends the walk, and the proxy is then recorded. An address in both
