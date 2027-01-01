@@ -50,14 +50,17 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 			if ip == nil {
 				return nil, fmt.Errorf("trusted proxy CIDR entry %d: not an IP or CIDR", i+1)
 			}
-			if ip.To4() != nil {
-				part += "/32"
+			// An IPv4-mapped address ("::ffff:a.b.c.d") is that IPv4
+			// address; "/32" on the mapped text would mean ::/32.
+			if v4 := ip.To4(); v4 != nil {
+				part = v4.String() + "/32"
 			} else {
 				part += "/128"
 			}
 		}
 		_, n, err := net.ParseCIDR(part)
-		if err != nil {
+		// A mapped range masks to something else than it says.
+		if err != nil || strings.HasPrefix(strings.ToLower(part), "::ffff:") && n.IP.To4() == nil {
 			// The parser's own error repeats the entry, which may be a secret
 			// pasted into the wrong setting.
 			return nil, fmt.Errorf("trusted proxy CIDR entry %d: not an IP or CIDR", i+1)

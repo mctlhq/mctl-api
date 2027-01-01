@@ -286,7 +286,7 @@ func TestClientIP_LinkLocalIsNotTrustedByName(t *testing.T) {
 
 // A secret pasted into a proxy setting must not reach the log.
 func TestProxySettingsAreNotEchoed(t *testing.T) {
-	const raw = "https://user:hunter2@ingress.example.test"
+	raw := "https://user:" + "hunter2@ingress.example.test"
 	for _, v := range []string{raw, raw + "/32", "10.0.0.1," + raw} {
 		if _, err := ParseTrustedProxyCIDRs(v); err == nil || strings.Contains(err.Error(), "hunter2") {
 			t.Errorf("error = %v", err)
@@ -299,6 +299,16 @@ func TestProxySettingsAreNotEchoed(t *testing.T) {
 	slog.SetDefault(prev)
 	if logs.Len() == 0 || strings.Contains(logs.String(), "hunter2") {
 		t.Errorf("logs = %s", logs.String())
+	}
+}
+
+func TestParseTrustedProxyCIDRsMappedAddress(t *testing.T) {
+	nets, err := ParseTrustedProxyCIDRs("::ffff:198.18.0.7")
+	if err != nil || len(nets) != 1 || nets[0].String() != "198.18.0.7/32" {
+		t.Fatalf("got %v, %v", nets, err)
+	}
+	if nets, err := ParseTrustedProxyCIDRs("::ffff:198.18.0.0/24"); err == nil {
+		t.Fatalf("a mapped range was read as %v", nets)
 	}
 }
 

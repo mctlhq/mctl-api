@@ -224,8 +224,7 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 	p.entries[key] = proxyHostEntry{ips: ips, seenAt: p.now()}
 }
 
-// resolve looks key up, asking again after a failure. "Not found" is not asked
-// again: the resolver did reply.
+// resolve looks key up, asking again after a failure, "not found" included.
 func (p *ProxyHosts) resolve(ctx context.Context, key proxyHostKey) (ips []net.IP, err error) {
 	for range proxyHostsAttempts {
 		lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)
@@ -233,9 +232,6 @@ func (p *ProxyHosts) resolve(ctx context.Context, key proxyHostKey) (ips []net.I
 		cancel()
 		if err == nil {
 			return ips, nil
-		}
-		if isNotFound(err) {
-			break
 		}
 	}
 	return nil, err
