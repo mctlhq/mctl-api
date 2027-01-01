@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mctlhq/mctl-api/internal/accesslog"
 	"github.com/mctlhq/mctl-api/internal/audit"
 	"github.com/mctlhq/mctl-api/internal/auth"
 	"github.com/mctlhq/mctl-api/internal/collab"
@@ -212,7 +213,7 @@ func TestCollabSnapshotListAuditIsOneWrite(t *testing.T) {
 	log := &writeCounter{Logger: audit.NewLogger()}
 	s := &collabSnapshotAPI{collabAPI: &collabAPI{h: &Handlers{opts: Options{AuditLog: log}}}}
 	user := withPrincipal(t, auth.NewGitHubUser("u", []string{"someteam"}), collabB)
-	ctx := context.WithValue(auth.WithUser(context.Background(), user), clientMetaKey{}, ClientMeta{IP: "192.0.2.7", UserAgent: "agent", RequestID: "req"})
+	ctx := accesslog.WithClientMeta(auth.WithUser(context.Background(), user), ClientMeta{IP: "192.0.2.7", UserAgent: "agent", RequestID: "req"})
 	s.auditList(httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx), user, "snapshot.list", list)
 	if log.single != 0 || len(log.batches) != 1 || len(log.batches[0]) != 3 {
 		t.Fatalf("writes: %d single, batches %v", log.single, log.batches)

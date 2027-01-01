@@ -132,6 +132,52 @@ func TestOAuthRegister_LogsCaller(t *testing.T) {
 	}
 }
 
+// The client_ip of a registration log line is the address resolved through
+// the ingress and the edge, not the transport peer or a forged entry.
+func TestOAuthRegister_LogsTheProxyResolvedClient(t *testing.T) {
+	var out bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	proxies, err := ParseTrustedProxyCIDRs("10.0.0.9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge, err := ParseTrustedProxyCIDRs("198.18.0.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(Options{OAuthServer: newTestOAuth(), TrustedProxyCIDRs: proxies, TrustedEdgeCIDRs: edge})
+	for _, tc := range []struct{ msg, body string }{
+		{"OAuth client registered", registrationBody(t, "cli", loopbackURIs(1))},
+		{"OAuth client registration rejected: redirect_uri not allowed", registrationBody(t, "cli", []string{"https://evil.com/cb"})},
+		{"OAuth client registration rejected: metadata out of bounds", registrationBody(t, "cli", loopbackURIs(11))},
+	} {
+		out.Reset()
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(tc.body))
+		req.RemoteAddr = "10.0.0.9:1234"
+		req.Header.Set("X-Forwarded-For", "203.0.113.5, 198.18.0.7")
+		req.Header.Set("Cf-Connecting-Ip", "198.51.100.7")
+		router.ServeHTTP(httptest.NewRecorder(), req)
+
+		var found bool
+		for _, line := range strings.Split(out.String(), "\n") {
+			var rec map[string]any
+			if json.Unmarshal([]byte(line), &rec) != nil || rec["msg"] != tc.msg {
+				continue
+			}
+			found = true
+			if rec["client_ip"] != "198.51.100.7" {
+				t.Errorf("%s: client_ip = %v, want 198.51.100.7", tc.msg, rec["client_ip"])
+			}
+		}
+		if !found {
+			t.Errorf("no %q log line in %s", tc.msg, out.String())
+		}
+	}
+}
+
 func TestRedirectHosts(t *testing.T) {
 	got := redirectHosts([]string{
 		"https://ChatGPT.com/connector/oauth/x?secret=1",

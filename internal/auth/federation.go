@@ -54,6 +54,9 @@ type Verified struct {
 	// Claims carries provider-native data that Identity does not model but
 	// userFromVerified needs: group memberships, the numeric GitHub id.
 	Claims Claims
+	// viaJWT is set by the registry when a JWT provider verified the token. A
+	// static secret may be shaped like a JWT and is not one.
+	viaJWT bool
 }
 
 // Claims are the provider-native claims carried alongside an Identity.
@@ -353,7 +356,11 @@ func (r *Registry) Verify(ctx context.Context, raw string) (*Verified, error) {
 		recordVerification(metricLabel(candidate), "invalid", start)
 		return nil, err
 	}
-	return r.finish(candidate, v, start)
+	out, err := r.finish(candidate, v, start)
+	if err == nil {
+		out.viaJWT = shape.jwt
+	}
+	return out, err
 }
 
 // finish enforces the provider contract on a successful Verify and records

@@ -124,7 +124,7 @@ func (h *Handlers) glovoBasketRouter() http.Handler {
 	opts := h.opts
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	r.Use(clientMetaMiddleware(opts.TrustedProxyCIDRs))
+	r.Use(clientMetaMiddleware(opts.proxyTrust()))
 	r.Use(middleware.Recoverer)
 	r.Use(securityHeaders())
 	r.Use(metricsMiddleware())
@@ -136,6 +136,7 @@ func (h *Handlers) glovoBasketRouter() http.Handler {
 		if opts.AuthMiddleware != nil {
 			r.Use(opts.AuthMiddleware)
 		}
+		r.Use(accessLog(listenerGlovoBasket))
 		r.Use(h.glovoBasketAudienceGate)
 		r.Use(middleware.Timeout(30 * time.Second))
 		mcpH := opts.GlovoBasket.MCP

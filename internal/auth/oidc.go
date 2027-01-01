@@ -216,6 +216,13 @@ type User struct {
 	// token. Provenance only: never read for authorization.
 	oauthClientID string
 
+	// authMethod and tokenKind name how the request authenticated, set by the
+	// middleware for the access log. Never read for authorization.
+	authMethod string
+	tokenKind  string
+	// viaJWT marks a caller whose token was verified as a JWT.
+	viaJWT bool
+
 	// principalAuthz records that this caller's tenants and admin were
 	// decided by principal (TENANT_AUTHZ_MODE=principal, mctl-api#377):
 	// Groups then holds tenants only, and IsAdmin reads platformAdmin and
@@ -1194,6 +1201,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 				if !applyPrincipalAuthz(w, r, cfg.principalAuthz, dev) {
 					return
 				}
+				setCredential(dev, "", oauth)
 				ctx := context.WithValue(r.Context(), userContextKey, dev)
 				next.ServeHTTP(w, r.WithContext(ctx))
 				return
@@ -1275,6 +1283,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 						}
 						user = u
 					}
+					user.viaJWT = true
 				} else {
 					// GitHub token path: validate via GitHub API, resolve groups from gitops.
 					if bearerValidator == nil {
@@ -1306,6 +1315,7 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 					return
 				}
 				user = userFromVerified(v)
+				user.viaJWT = v.viaJWT
 			}
 
 			if !attachPrincipal(w, r, cfg.principals, user, writeErr) {
@@ -1318,6 +1328,8 @@ func Middleware(validator *GitHubValidator, resolver TenantResolver, dex *DexVer
 			if !applyGitHubBearerMode(r, cfg.githubBearerMode, user, writeErr) {
 				return
 			}
+
+			setCredential(user, token, oauth)
 
 			// Store user and raw token in context for downstream handlers.
 			ctx := context.WithValue(r.Context(), userContextKey, user)
