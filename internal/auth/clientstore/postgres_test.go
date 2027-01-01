@@ -20,10 +20,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func newTestStore(t *testing.T) *PostgresStore {
@@ -58,7 +63,7 @@ func rewind(t *testing.T, s *PostgresStore, clientID string, by time.Duration) {
 func TestRegisterAndGet(t *testing.T) {
 	s := newTestStore(t)
 	uris := []string{"https://a.test/cb", "https://b.test/cb"}
-	got, err := s.Register(Client{ClientID: "dcr_1", ClientName: "portal", RedirectURIs: uris}, 10)
+	got, err := s.Register(context.Background(), Client{ClientID: "dcr_1", ClientName: "portal", RedirectURIs: uris}, 10, nil)
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -84,7 +89,7 @@ func TestRegisterAndGet(t *testing.T) {
 // client the first one registered.
 func TestRegistrationVisibleToAnotherPool(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.Register(Client{ClientID: "dcr_restart", RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+	if _, err := s.Register(context.Background(), Client{ClientID: "dcr_restart", RedirectURIs: []string{"https://a.test/cb"}}, 10, nil); err != nil {
 		t.Fatal(err)
 	}
 	other, err := NewPostgresStore(context.Background(), os.Getenv("TEST_DB_URL"))
@@ -102,12 +107,12 @@ func TestRegistrationVisibleToAnotherPool(t *testing.T) {
 // the callbacks of an existing id.
 func TestRegisterIsIdempotent(t *testing.T) {
 	s := newTestStore(t)
-	first, err := s.Register(Client{ClientID: "dcr_i", ClientName: "portal", RedirectURIs: []string{"https://a.test/cb"}}, 10)
+	first, err := s.Register(context.Background(), Client{ClientID: "dcr_i", ClientName: "portal", RedirectURIs: []string{"https://a.test/cb"}}, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	rewind(t, s, "dcr_i", time.Hour)
-	again, err := s.Register(Client{ClientID: "dcr_i", ClientName: "rewritten", RedirectURIs: []string{"https://evil.test/cb"}}, 10)
+	again, err := s.Register(context.Background(), Client{ClientID: "dcr_i", ClientName: "rewritten", RedirectURIs: []string{"https://evil.test/cb"}}, 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +142,7 @@ func TestRegisterTrimsLeastRecentlySeenUnused(t *testing.T) {
 	s := newTestStore(t)
 	for i := range 3 {
 		id := fmt.Sprintf("dcr_%d", i)
-		if _, err := s.Register(Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+		if _, err := s.Register(context.Background(), Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}, 10, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,7 +154,7 @@ func TestRegisterTrimsLeastRecentlySeenUnused(t *testing.T) {
 	rewind(t, s, "dcr_1", 2*time.Hour) // oldest unused
 	rewind(t, s, "dcr_2", time.Hour)
 	// Cap of 2 unused rows: dcr_1, dcr_2 and dcr_new are 3, so dcr_1 goes.
-	if _, err := s.Register(Client{ClientID: "dcr_new", RedirectURIs: []string{"https://a.test/cb"}}, 2); err != nil {
+	if _, err := s.Register(context.Background(), Client{ClientID: "dcr_new", RedirectURIs: []string{"https://a.test/cb"}}, 2, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(context.Background(), "dcr_1"); !errors.Is(err, ErrNotFound) {
@@ -162,7 +167,7 @@ func TestRegisterTrimsLeastRecentlySeenUnused(t *testing.T) {
 	}
 	// Flood with fresh registrations at cap 1: the used row still stays.
 	for i := range 5 {
-		if _, err := s.Register(Client{ClientID: fmt.Sprintf("dcr_flood%d", i), RedirectURIs: []string{"https://a.test/cb"}}, 1); err != nil {
+		if _, err := s.Register(context.Background(), Client{ClientID: fmt.Sprintf("dcr_flood%d", i), RedirectURIs: []string{"https://a.test/cb"}}, 1, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -175,7 +180,7 @@ func TestRegisterTrimsLeastRecentlySeenUnused(t *testing.T) {
 // is left alone, a stale one moves.
 func TestTouchIsThrottled(t *testing.T) {
 	s := newTestStore(t)
-	if _, err := s.Register(Client{ClientID: "dcr_t", RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+	if _, err := s.Register(context.Background(), Client{ClientID: "dcr_t", RedirectURIs: []string{"https://a.test/cb"}}, 10, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Touch("dcr_t"); err != nil {
@@ -235,12 +240,12 @@ func TestConcurrentSchemaCreation(t *testing.T) {
 func TestGCDeletesOnlyStale(t *testing.T) {
 	s := newTestStore(t)
 	for _, id := range []string{"dcr_old", "dcr_live"} {
-		if _, err := s.Register(Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}, 10); err != nil {
+		if _, err := s.Register(context.Background(), Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}, 10, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	rewind(t, s, "dcr_old", 48*time.Hour)
-	if err := s.GC(time.Now().Add(-24 * time.Hour)); err != nil {
+	if err := s.GC(time.Now().Add(-24*time.Hour), time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Get(context.Background(), "dcr_old"); !errors.Is(err, ErrNotFound) {
@@ -248,5 +253,239 @@ func TestGCDeletesOnlyStale(t *testing.T) {
 	}
 	if _, err := s.Get(context.Background(), "dcr_live"); err != nil {
 		t.Errorf("live client deleted by GC: %v", err)
+	}
+}
+
+// A never-used row goes at the shorter cutoff; a used one of the same age
+// stays until the longer one, and a zero cutoff deletes nothing.
+func TestGCDropsUnusedEarlier(t *testing.T) {
+	s := newTestStore(t)
+	for _, id := range []string{"dcr_unused", "dcr_used", "dcr_fresh"} {
+		if _, err := s.Register(context.Background(), Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}, 10, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Touch("dcr_used"); err != nil {
+		t.Fatal(err)
+	}
+	rewind(t, s, "dcr_unused", 48*time.Hour)
+	rewind(t, s, "dcr_used", 48*time.Hour)
+
+	if err := s.GC(time.Time{}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_unused"); err != nil {
+		t.Fatalf("zero cutoffs deleted a row: %v", err)
+	}
+
+	now := time.Now()
+	if err := s.GC(now.Add(-90*24*time.Hour), now.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_unused"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unused client survived the shorter cutoff: %v", err)
+	}
+	for _, id := range []string{"dcr_used", "dcr_fresh"} {
+		if _, err := s.Get(context.Background(), id); err != nil {
+			t.Errorf("client %s deleted: %v", id, err)
+		}
+	}
+}
+
+// admit is asked only for a registration that creates the row: once for
+// concurrent registrations of one id, never for a repeat. A refusal stores and
+// trims nothing.
+func TestRegisterAdmitsOnlyCreations(t *testing.T) {
+	s := newTestStore(t)
+	client := func(id string) Client {
+		return Client{ClientID: id, RedirectURIs: []string{"https://a.test/cb"}}
+	}
+	var asked atomic.Int32
+	admit := func() bool { asked.Add(1); return true }
+	errs := make(chan error, 8)
+	for range 8 {
+		go func() {
+			_, err := s.Register(context.Background(), client("dcr_same"), 10, admit)
+			errs <- err
+		}()
+	}
+	for range 8 {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent registration: %v", err)
+		}
+	}
+	if _, err := s.Register(context.Background(), client("dcr_same"), 10, admit); err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if n := asked.Load(); n != 1 {
+		t.Errorf("admit asked %d times, want 1", n)
+	}
+
+	refuse := func() bool { return false }
+	if _, err := s.Register(context.Background(), client("dcr_refused"), 1, refuse); !errors.Is(err, ErrNotAdmitted) {
+		t.Fatalf("refused registration: err = %v, want ErrNotAdmitted", err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_refused"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("refused client stored: %v", err)
+	}
+	if _, err := s.Get(context.Background(), "dcr_same"); err != nil {
+		t.Errorf("refused registration trimmed a row: %v", err)
+	}
+	if _, err := s.Register(context.Background(), client("dcr_same"), 10, refuse); err != nil {
+		t.Errorf("repeat of a stored client was put to admit: %v", err)
+	}
+}
+
+// A row being deleted while it is registered again is created anew, so it is
+// put to admit: the decision is made by the write, not by an earlier read.
+func TestRegisterDuringDeleteIsACreation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	c := Client{ClientID: "dcr_gc", RedirectURIs: []string{"https://a.test/cb"}}
+	if _, err := s.Register(context.Background(), c, 10, nil); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM oauth_registered_clients WHERE client_id = $1`, c.ClientID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Register(context.Background(), c, 10, func() bool { return false })
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("registration did not wait for the delete: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrNotAdmitted) {
+		t.Errorf("err = %v, want ErrNotAdmitted", err)
+	}
+}
+
+// admit is asked before the cap trim: at that point the row the trim would
+// delete is not locked yet.
+func TestRegisterAdmitsBeforeTrim(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Register(context.Background(), Client{ClientID: "dcr_old", RedirectURIs: []string{"https://a.test/cb"}}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	var locked error
+	admit := func() bool {
+		_, locked = s.pool.Exec(ctx, `SELECT 1 FROM oauth_registered_clients WHERE client_id = 'dcr_old' FOR UPDATE NOWAIT`)
+		return false
+	}
+	_, err := s.Register(context.Background(), Client{ClientID: "dcr_new", RedirectURIs: []string{"https://a.test/cb"}}, 1, admit)
+	if !errors.Is(err, ErrNotAdmitted) {
+		t.Fatalf("err = %v, want ErrNotAdmitted", err)
+	}
+	if locked != nil {
+		t.Errorf("trim ran before admit: %v", locked)
+	}
+}
+
+// A commit the server rolled back is marked as not stored. A commit that got
+// no answer is not: it may have succeeded.
+func TestCommitError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		notStored bool
+	}{
+		{"server error", &pgconn.PgError{Severity: "ERROR", Code: "40001"}, true},
+		{"rolled back", pgx.ErrTxCommitRollback, true},
+		{"session ended", &pgconn.PgError{Severity: "FATAL", Code: "57P01"}, false},
+		{"resolution unknown", &pgconn.PgError{Severity: "ERROR", Code: "08007"}, false},
+		{"completion unknown", &pgconn.PgError{Severity: "ERROR", Code: "40003"}, false},
+		{"connection lost", io.ErrUnexpectedEOF, false},
+		{"deadline", context.DeadlineExceeded, false},
+	} {
+		got := commitError(tc.err)
+		if errors.Is(got, ErrNotStored) != tc.notStored || !errors.Is(got, tc.err) {
+			t.Errorf("%s: commitError = %v, not stored want %v", tc.name, got, tc.notStored)
+		}
+	}
+}
+
+// Failures after admission against a real server: a rejected commit and a
+// failed trim are both marked as not stored.
+func TestRegisterFailureAfterAdmitIsNotStored(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	exec := func(sql string) {
+		t.Helper()
+		if _, err := s.pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const drop = `DROP TRIGGER IF EXISTS reject_write ON oauth_registered_clients;
+		DROP FUNCTION IF EXISTS reject_write()`
+	exec(drop)
+	t.Cleanup(func() { exec(drop) })
+	if _, err := s.Register(context.Background(), Client{ClientID: "dcr_old", RedirectURIs: []string{"https://a.test/cb"}}, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	exec(`CREATE FUNCTION reject_write() RETURNS trigger LANGUAGE plpgsql
+		AS $$ BEGIN RAISE EXCEPTION 'rejected'; END $$`)
+
+	for name, trigger := range map[string]string{
+		"trim": `CREATE TRIGGER reject_write BEFORE DELETE ON oauth_registered_clients
+			FOR EACH ROW EXECUTE FUNCTION reject_write()`,
+		"commit": `CREATE CONSTRAINT TRIGGER reject_write AFTER INSERT ON oauth_registered_clients
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_write()`,
+	} {
+		exec(trigger)
+		asked := false
+		_, err := s.Register(context.Background(), Client{ClientID: "dcr_" + name, RedirectURIs: []string{"https://a.test/cb"}}, 1,
+			func() bool { asked = true; return true })
+		if !asked || !errors.Is(err, ErrNotStored) {
+			t.Errorf("%s: asked = %v, err = %v, want ErrNotStored after admission", name, asked, err)
+		}
+		exec(`DROP TRIGGER reject_write ON oauth_registered_clients`)
+	}
+}
+
+// The caller's context bounds the write: cancelling it releases a registration
+// that is waiting, and nothing is stored.
+func TestRegisterStopsWhenCallerIsGone(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `LOCK TABLE oauth_registered_clients IN EXCLUSIVE MODE`); err != nil {
+		t.Fatal(err)
+	}
+	caller, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.Register(caller, Client{ClientID: "dcr_gone", RedirectURIs: []string{"https://a.test/cb"}}, 10, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("err = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Error("registration outlived its caller")
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(ctx, "dcr_gone"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("client of a gone caller stored: %v", err)
 	}
 }

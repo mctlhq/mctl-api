@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mctlhq/mctl-api/internal/pgshared"
 )
@@ -93,12 +94,12 @@ func createSchema(ctx context.Context, pool *pgxpool.Pool) error {
 }
 
 // Register implements Store.
-func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
+func (s *PostgresStore) Register(ctx context.Context, c Client, maxClients int, admit func() bool) (Client, error) {
 	uris, err := json.Marshal(c.RedirectURIs)
 	if err != nil {
 		return Client{}, fmt.Errorf("oauth client store: marshal redirect_uris: %w", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
 	tx, err := s.pool.Begin(ctx)
@@ -112,6 +113,12 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 	// Only last_seen_at moves: the stored name, redirect set and created_at are
 	// the record of the first registration, and a racing duplicate cannot
 	// rewrite them.
+	//
+	// The one statement also decides whether this call creates the row (xmax is
+	// zero only for an inserted one). Postgres makes a concurrent insert of the
+	// same id, or a concurrent GC of the row, wait for this transaction or be
+	// waited for, so the answer cannot go stale before the commit.
+	var created bool
 	var out Client
 	var storedURIs []byte
 	var usedAt *time.Time
@@ -120,9 +127,9 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 		   (client_id, client_name, redirect_uris, created_at, last_seen_at)
 		 VALUES ($1, $2, $3, NOW(), NOW())
 		 ON CONFLICT (client_id) DO UPDATE SET last_seen_at = NOW()
-		 RETURNING client_id, client_name, redirect_uris, created_at, last_seen_at, used_at`,
+		 RETURNING client_id, client_name, redirect_uris, created_at, last_seen_at, used_at, (xmax = 0)`,
 		c.ClientID, c.ClientName, uris,
-	).Scan(&out.ClientID, &out.ClientName, &storedURIs, &out.CreatedAt, &out.LastSeenAt, &usedAt)
+	).Scan(&out.ClientID, &out.ClientName, &storedURIs, &out.CreatedAt, &out.LastSeenAt, &usedAt, &created)
 	if err != nil {
 		return Client{}, fmt.Errorf("oauth client store: upsert: %w", err)
 	}
@@ -131,6 +138,12 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 	}
 	if usedAt != nil {
 		out.UsedAt = *usedAt
+	}
+
+	// Asked before the trim, so a refused registration costs no more than it
+	// has to; the deferred rollback undoes the row.
+	if created && admit != nil && !admit() {
+		return Client{}, ErrNotAdmitted
 	}
 
 	if maxClients > 0 {
@@ -148,14 +161,30 @@ func (s *PostgresStore) Register(c Client, maxClients int) (Client, error) {
 			     LIMIT $2)`,
 			out.ClientID, maxClients,
 		); err != nil {
-			return Client{}, fmt.Errorf("oauth client store: trim: %w", err)
+			// COMMIT was never sent, so nothing was stored.
+			return Client{}, fmt.Errorf("oauth client store: trim: %w: %w", ErrNotStored, err)
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return Client{}, fmt.Errorf("oauth client store: commit: %w", err)
+		return Client{}, commitError(err)
 	}
 	return out, nil
+}
+
+// commitError wraps a failed COMMIT. The write is known not to have happened
+// only when the server answered that it rolled back. Anything else, a lost
+// connection above all, may have followed a successful commit.
+func commitError(err error) error {
+	var pgErr *pgconn.PgError
+	rolledBack := errors.Is(err, pgx.ErrTxCommitRollback) ||
+		// FATAL and PANIC end the session, and 08007 and 40003 say that the
+		// outcome is unknown.
+		(errors.As(err, &pgErr) && pgErr.Severity == "ERROR" && pgErr.Code != "08007" && pgErr.Code != "40003")
+	if rolledBack {
+		return fmt.Errorf("oauth client store: commit: %w: %w", ErrNotStored, err)
+	}
+	return fmt.Errorf("oauth client store: commit: %w", err)
 }
 
 // Get implements Store.
@@ -203,14 +232,20 @@ func (s *PostgresStore) Touch(clientID string) error {
 }
 
 // GC implements Store.
-func (s *PostgresStore) GC(cutoff time.Time) error {
+func (s *PostgresStore) GC(cutoff, unusedCutoff time.Time) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := s.pool.Exec(ctx,
-		`DELETE FROM oauth_registered_clients WHERE last_seen_at < $1`,
-		cutoff.UTC(),
-	); err != nil {
+	tag, err := s.pool.Exec(ctx,
+		`DELETE FROM oauth_registered_clients
+		 WHERE last_seen_at < $1
+		    OR (used_at IS NULL AND last_seen_at < $2)`,
+		cutoff.UTC(), unusedCutoff.UTC(),
+	)
+	if err != nil {
 		return fmt.Errorf("oauth client store: gc: %w", err)
+	}
+	if n := tag.RowsAffected(); n > 0 {
+		slog.Info("oauth client store: stale registrations deleted", "count", n)
 	}
 	return nil
 }

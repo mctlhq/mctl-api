@@ -32,6 +32,13 @@ import (
 // ErrNotFound is returned by Get when no client with that id is stored.
 var ErrNotFound = errors.New("oauth client not found")
 
+// ErrNotAdmitted is returned by Register when admit refused a new client.
+var ErrNotAdmitted = errors.New("new oauth client not admitted")
+
+// ErrNotStored marks a Register error after which the write is certain not to
+// have happened. An error without it leaves the outcome unknown.
+var ErrNotStored = errors.New("oauth client not stored")
+
 // Client is one persisted dynamic registration.
 type Client struct {
 	ClientID     string
@@ -66,7 +73,19 @@ type Store interface {
 	// completed a GitHub sign-in would let anonymous traffic evict exactly
 	// the record this store exists to keep. Used rows are bounded by
 	// retention (GC) and by each one having needed a real sign-in.
-	Register(c Client, maxClients int) (Client, error)
+	//
+	// ctx bounds the write: a caller that has gone stops waiting for it. A
+	// write cancelled during COMMIT has an unknown outcome.
+	//
+	// admit, when not nil, is asked only if this call would create the row, as
+	// part of the same atomic write: a stored client is never put to it, and of
+	// concurrent registrations of one new id only the one that creates the row
+	// is. When it returns false, nothing is stored or trimmed and Register
+	// returns ErrNotAdmitted. It must not call back into the Store.
+	//
+	// A failure after admit has returned true matches ErrNotStored when it is
+	// certain that nothing was stored.
+	Register(ctx context.Context, c Client, maxClients int, admit func() bool) (Client, error)
 
 	// Get returns the stored client, or ErrNotFound. ctx bounds the lookup;
 	// callers on unauthenticated paths pass a short deadline.
@@ -78,6 +97,8 @@ type Store interface {
 	// for an unknown id.
 	Touch(clientID string) error
 
-	// GC hard-deletes clients not seen since cutoff.
-	GC(cutoff time.Time) error
+	// GC hard-deletes clients not seen since cutoff, and clients that were
+	// never used (UsedAt zero) and not seen since unusedCutoff. A zero time
+	// deletes nothing for that condition.
+	GC(cutoff, unusedCutoff time.Time) error
 }
