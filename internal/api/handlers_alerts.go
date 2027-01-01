@@ -15,14 +15,17 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/mctlhq/mctl-api/internal/alerts"
@@ -404,44 +407,30 @@ func (h *Handlers) UpdateIncident(w http.ResponseWriter, r *http.Request) {
 		Confidence  *string         `json:"confidence"`
 		TraceID     json.RawMessage `json:"trace_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+	raw, err := readIncidentMetadata(r.Body, false)
+	if err != nil || json.Unmarshal(raw, &patch) != nil {
+		writeError(w, http.StatusBadRequest, "invalid incident patch")
 		return
 	}
 
 	previousStatus := existing.Status
-	if patch.Status != nil {
-		existing.Status = *patch.Status
+	delta := alerts.MetadataDelta{Status: patch.Status, Analysis: patch.Analysis, ProposedFix: patch.ProposedFix, PRURL: patch.PRURL, PRNumber: patch.PRNumber, Confidence: patch.Confidence, TraceID: validIncidentTraceID(patch.TraceID), Resolver: principalOf(user)}
+	if patch.Status != nil && *patch.Status == alerts.StatusAcknowledged {
+		actor := user.ID
+		delta.AckBy = &actor
 	}
-	// A PATCH that resolves is a resolve: it records who and when, the same
-	// as POST .../resolve, so the resolver is never lost by taking this path.
-	if existing.Status == alerts.StatusResolved && previousStatus != alerts.StatusResolved {
-		now := time.Now().UTC()
-		existing.ResolvedAt = &now
-		existing.ResolvedBy = principalOf(user)
+	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
+	if errors.Is(err, alerts.ErrTransition) {
+		writeError(w, http.StatusConflict, "invalid incident status transition")
+		return
 	}
-	if patch.Analysis != nil {
-		existing.Analysis = *patch.Analysis
+	if errors.Is(err, alerts.ErrMetadataConflict) {
+		writeError(w, http.StatusConflict, "incident changed; reload before retrying")
+		return
 	}
-	if patch.ProposedFix != nil {
-		existing.ProposedFix = *patch.ProposedFix
-	}
-	if patch.PRURL != nil {
-		existing.PRURL = *patch.PRURL
-	}
-	if patch.PRNumber != nil {
-		existing.PRNumber = *patch.PRNumber
-	}
-	if patch.Confidence != nil {
-		existing.Confidence = *patch.Confidence
-	}
-
-	if id := validIncidentTraceID(patch.TraceID); id != "" {
-		existing.TraceID = id
-	}
-
-	if err := h.opts.AlertStore.Update(r.Context(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to update incident: "+err.Error())
+	if err != nil {
+		slog.Error("incident metadata update failed", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
 	h.auditIncidentChange(r, user, "incident-update", incidentChange{
@@ -484,13 +473,19 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 	userID := user.ID
 	previousStatus := existing.Status
 
-	now := time.Now().UTC()
-	existing.AcknowledgedBy = userID
-	existing.AcknowledgedAt = &now
-	existing.Status = alerts.StatusAcknowledged
-
-	if err := h.opts.AlertStore.Update(r.Context(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to acknowledge incident: "+err.Error())
+	delta := alerts.MetadataDelta{AckBy: &userID}
+	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
+	if errors.Is(err, alerts.ErrTransition) {
+		writeError(w, http.StatusConflict, "invalid incident status transition")
+		return
+	}
+	if errors.Is(err, alerts.ErrMetadataConflict) {
+		writeError(w, http.StatusConflict, "incident changed; reload before retrying")
+		return
+	}
+	if err != nil {
+		slog.Error("incident metadata update failed", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
 	h.auditIncidentChange(r, user, "incident-ack", incidentChange{
@@ -500,6 +495,105 @@ func (h *Handlers) AcknowledgeIncident(w http.ResponseWriter, r *http.Request) {
 
 	labelStoredTrace(existing, traceNotDerived)
 	writeJSON(w, http.StatusOK, existing)
+}
+
+// Validate before encoding/json can replace invalid UTF-8 or unpaired
+// surrogates with U+FFFD. PostgreSQL text cannot represent NUL.
+func readIncidentMetadata(r io.Reader, optional bool) ([]byte, error) {
+	const limit = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil || len(raw) > limit || !utf8.Valid(raw) || !validIncidentEscapes(raw) {
+		return nil, errors.New("invalid incident metadata")
+	}
+	if optional && len(bytes.Trim(raw, " \t\r\n")) == 0 {
+		return nil, nil
+	}
+	// encoding/json matches struct fields case-insensitively and lets the
+	// last value win. Check the decoded keys before binding either request.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return nil, errors.New("expected metadata object")
+	}
+	seen := make(map[string]bool)
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok {
+			return nil, errors.New("invalid metadata field")
+		}
+		name = strings.ToUpper(name)
+		if seen[name] {
+			return nil, errors.New("duplicate metadata field")
+		}
+		seen[name] = true
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+	}
+	if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+		return nil, errors.New("invalid metadata object")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("unexpected trailing data")
+	}
+	return raw, nil
+}
+
+// JSON syntax is checked by the caller. Skip escaped backslashes so a
+// literal sequence such as "\\u0000" remains ordinary text.
+func validIncidentEscapes(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) || raw[i] != 'u' {
+			continue
+		}
+		if i+5 > len(raw) {
+			return false
+		}
+		unit, err := strconv.ParseUint(string(raw[i+1:i+5]), 16, 16)
+		if err != nil || unit == 0 || (unit >= 0xdc00 && unit <= 0xdfff) {
+			return false
+		}
+		i += 4
+		if unit >= 0xd800 && unit <= 0xdbff {
+			if i+7 > len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return false
+			}
+			low, err := strconv.ParseUint(string(raw[i+3:i+7]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return false
+			}
+			i += 6
+		}
+	}
+	return true
+}
+
+// An empty body is valid. Otherwise accept one object with an optional
+// string reason. Skip unknown fields for older clients.
+func decodeResolveReason(r io.Reader) (string, error) {
+	raw, err := readIncidentMetadata(r, true)
+	if err != nil || raw == nil {
+		return "", err
+	}
+	var body struct {
+		Reason json.RawMessage `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return "", err
+	}
+	if body.Reason == nil {
+		return "", nil
+	}
+	var reason *string
+	if json.Unmarshal(body.Reason, &reason) != nil || reason == nil {
+		return "", errors.New("expected string reason")
+	}
+	return *reason, nil
 }
 
 // ResolveIncident handles POST /api/v1/incidents/{id}/resolve.
@@ -530,33 +624,32 @@ func (h *Handlers) ResolveIncident(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var body struct {
-		Reason string `json:"reason"`
+	reason, err := decodeResolveReason(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid resolve request")
+		return
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
 
 	previousStatus := existing.Status
-	if previousStatus == alerts.StatusResolved {
-		// Already resolved: the first resolver and time stand. A repeat
-		// with nothing to add changes nothing and records nothing; one
-		// with a reason only appends it, and is audited as that.
-		if body.Reason == "" {
-			labelStoredTrace(existing, traceNotDerived)
-			writeJSON(w, http.StatusOK, existing)
-			return
-		}
-	} else {
-		now := time.Now().UTC()
-		existing.Status = alerts.StatusResolved
-		existing.ResolvedAt = &now
-		existing.ResolvedBy = principalOf(user)
+	if previousStatus == alerts.StatusResolved && reason == "" {
+		labelStoredTrace(existing, traceNotDerived)
+		writeJSON(w, http.StatusOK, existing)
+		return
 	}
-	if body.Reason != "" {
-		existing.Analysis = existing.Analysis + "\n\nResolution: " + body.Reason
+	status := alerts.StatusResolved
+	delta := alerts.MetadataDelta{Status: &status, Resolver: principalOf(user), Reason: reason}
+	existing, err = h.opts.AlertStore.UpdateMetadata(r.Context(), existing.Tenant, existing.ID, existing.Revision, delta)
+	if errors.Is(err, alerts.ErrTransition) {
+		writeError(w, http.StatusConflict, "invalid incident status transition")
+		return
 	}
-
-	if err := h.opts.AlertStore.Update(r.Context(), existing); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to resolve incident: "+err.Error())
+	if errors.Is(err, alerts.ErrMetadataConflict) {
+		writeError(w, http.StatusConflict, "incident changed; reload before retrying")
+		return
+	}
+	if err != nil {
+		slog.Error("incident metadata update failed", "id", id, "error", err)
+		writeError(w, http.StatusInternalServerError, "failed to update incident metadata")
 		return
 	}
 	h.auditIncidentChange(r, user, "incident-resolve", incidentChange{

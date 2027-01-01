@@ -373,6 +373,9 @@ type Options struct {
 	// for POST /api/v1/agent-run-tokens/exchange (mctlhq/mctl-agents#737).
 	// Optional: nil makes that route 503.
 	AgentRunBinder AgentRunBinder
+	// PrivateRunNamespace is set only when the private exchange is ready.
+	// A missing or mismatched namespace disables private dispatch.
+	PrivateRunNamespace string
 	// Evidence is the durable execution-evidence store (mctl-api#409, Tier B
 	// of evidence.mctl.ai/v1alpha1). Optional — nil makes every
 	// /api/v1/evidence* route (and GET /api/v1/work-items/{id}/evidence)
@@ -541,11 +544,13 @@ type Handlers struct {
 	releaseWindowApproval *windowDecider
 	// cloudflareApplyApproval is the cloudflare-apply grant page; nil when not mounted.
 	cloudflareApplyApproval *cloudflareApplyDecider
+	// newClients limits how many dynamic clients one address may create.
+	newClients *newClientLimiter
 }
 
 // NewRouter creates the HTTP router with all API routes.
 func NewRouter(opts Options) http.Handler {
-	h := &Handlers{opts: opts}
+	h := &Handlers{opts: opts, newClients: newRegistrationLimiter()}
 	if opts.Connect != nil && opts.Connect.Collab == nil && opts.CollabStore != nil {
 		// Copy, so the caller's ConnectRoutes is not mutated.
 		c := *opts.Connect
@@ -755,6 +760,8 @@ func NewRouter(opts Options) http.Handler {
 		// registration map was unbounded. That is now capped and evicting
 		// (OAuthServer.MaxRegisteredClients), so this can be sized for real
 		// client behaviour and still stay far below what abuse would need.
+		// Sustained creation of new clients has its own hourly limit in the
+		// handler (newClientsPerHour).
 		r.Use(httprate.Limit(30, 1*time.Minute, httprate.WithKeyFuncs(keyByTrustedIP)))
 		r.Post("/oauth/register", h.handleOAuthRegister)
 	})

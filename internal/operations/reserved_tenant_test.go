@@ -57,6 +57,7 @@ var reservedCases = []struct {
 	{"system-upgrade", true, "exact"},
 	{"observability-eval", true, "exact"},
 	{"tracing", true, "exact"},
+	{"photos", true, "exact"},
 
 	// Prefix patterns.
 	{"kube-system-team", true, "prefix kube-"},

@@ -1,5 +1,79 @@
 # Changelog
 
+## [4.190.3](https://github.com/mctlhq/mctl-api/compare/4.190.2...4.190.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **oauth:** limit new dynamic clients per hour, drop unused ones after a day ([919c29d](https://github.com/mctlhq/mctl-api/commit/919c29d0818423569815dde7f10d6cbf189feee6))
+
+## [4.190.2](https://github.com/mctlhq/mctl-api/compare/4.190.1...4.190.2) (2026-12-31)
+
+
+### Bug Fixes
+
+* **alerts:** address cleanup and error handling lint failures ([9f53b91](https://github.com/mctlhq/mctl-api/commit/9f53b91956a4b90a866ee573ced61ac6e413e4a6))
+* **alerts:** gate schema rollout with a Helm hook and preserve edits across duplicate alerts ([0c406c0](https://github.com/mctlhq/mctl-api/commit/0c406c0c376b0020c9123c8a4e10cd55e4f66a2d))
+* **alerts:** isolate incident metadata writes and serialize schema migration ([bf7f692](https://github.com/mctlhq/mctl-api/commit/bf7f692f0131cb14a50036f5e1ebf4f374881d53))
+* **alerts:** preserve evidence on metadata edits and serialize schema migration ([398a66f](https://github.com/mctlhq/mctl-api/commit/398a66ff579d24dc1e2443095d5c8bf7e73c9fd6))
+* **incidents:** preserve existing triggers, isolate hook names and reject invalid text ([594c07c](https://github.com/mctlhq/mctl-api/commit/594c07c7338479925a652724365d41479909dc42))
+* **incidents:** reject ambiguous metadata objects before binding fields ([a736776](https://github.com/mctlhq/mctl-api/commit/a7367760992c4a464b7fb0821adc8d399828b287))
+* **incidents:** reject malformed resolve bodies and pin external migration images ([243d3da](https://github.com/mctlhq/mctl-api/commit/243d3da1d3152432ba89fdaf79a17e1f144bb32a))
+* **incidents:** validate raw resolve bytes and handle legacy Helm values ([9f571ba](https://github.com/mctlhq/mctl-api/commit/9f571ba26b2760a6b3fef3e5c0368a7cbfb69a4d))
+* **incidents:** verify writable revisions and validate Unicode metadata before decoding ([85f8f57](https://github.com/mctlhq/mctl-api/commit/85f8f5742dcf3f36437a8f38803274f305851f5c))
+
+## [4.190.1](https://github.com/mctlhq/mctl-api/compare/4.190.0...4.190.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **oauth:** compare the CIMD callback host in its browser ASCII form ([a5b2389](https://github.com/mctlhq/mctl-api/commit/a5b238908da81c50f3751f9453bef9d65548b26a))
+* **oauth:** refuse a CIMD callback whose host is not ASCII ([b8255f2](https://github.com/mctlhq/mctl-api/commit/b8255f2a71d3b3bb8c61ba5c9f811e9ba3f9cc6a))
+* **oauth:** refuse Cloudflare's shared callback for CIMD clients ([c4a020f](https://github.com/mctlhq/mctl-api/commit/c4a020f938c049e9a5a47aee07457e0003edea7b))
+* **oauth:** refuse Cloudflare's shared callback for CIMD clients ([b040e46](https://github.com/mctlhq/mctl-api/commit/b040e46bdc245d51bb7b97e999576aef5bfa8328))
+* **tenants:** reserve the photos namespace name ([75fdcb8](https://github.com/mctlhq/mctl-api/commit/75fdcb8fa89001f613b90be60b841a8d42dac914))
+* **tenants:** reserve the photos namespace name ([1e87279](https://github.com/mctlhq/mctl-api/commit/1e8727900ed1db3c400cdcdfa20c286d1c64867e))
+
+## [4.190.0](https://github.com/mctlhq/mctl-api/compare/4.189.0...4.190.0) (2026-12-23)
+
+
+### Features
+
+* bind private proposal admission to a verified workflow and pod ([c7a160c](https://github.com/mctlhq/mctl-api/commit/c7a160c2e8e66077387092e544932fbe3ba6d1bc))
+* bound and drain per-job source grant listeners ([56eb626](https://github.com/mctlhq/mctl-api/commit/56eb626d51492e8b36e8e05edf28220c6def4286))
+* **streamline:** check installation policy against active tenant membership ([6e05451](https://github.com/mctlhq/mctl-api/commit/6e0545189cb6b5bfddd26eabdb3fa4d301d75d1c))
+* **streamline:** isolate private membership authority and revocation lifecycle ([4f0d352](https://github.com/mctlhq/mctl-api/commit/4f0d3524d937e2623ade09c6c7d870b72212c6de))
+* **streamline:** isolate private membership authority and revocation lifecycle ([64f89de](https://github.com/mctlhq/mctl-api/commit/64f89de0f311cd9839efddaa0f4634f703abbd98))
+* **streamline:** validate explicit installation policy against tenant membership and linked identity ([9705b8b](https://github.com/mctlhq/mctl-api/commit/9705b8bea42a2dceb165830cc13014e10c6e0b6c))
+* verify private launcher permits against Temporal execution history ([788dc29](https://github.com/mctlhq/mctl-api/commit/788dc299f879c79f9388546a2e61ebcb2bd03a68))
+
+
+### Bug Fixes
+
+* bind private implementation access to the dispatch run ([eaa5130](https://github.com/mctlhq/mctl-api/commit/eaa51300f0eb310d9ccabb3f70c02be612d92101))
+* **gitops:** fetch the configured branch by its full ref ([83d0e12](https://github.com/mctlhq/mctl-api/commit/83d0e12e2d2fbf570dd3908f104460fcf33be8de))
+* **gitops:** fetch the configured branch by its full ref ([ea3fd39](https://github.com/mctlhq/mctl-api/commit/ea3fd39ee8a3fe019477081055acfc9705310eb9))
+* **gitops:** init the checkout on the configured branch ([d18f3e1](https://github.com/mctlhq/mctl-api/commit/d18f3e1de2317b168005f725adea68c61a99d1f1))
+* **gitops:** require the fetched ref to be the branch itself ([05355c1](https://github.com/mctlhq/mctl-api/commit/05355c117e3e54840c4905c59bd10ab76511efde))
+* **oauth:** harden stored authorization code validation ([b64c9c0](https://github.com/mctlhq/mctl-api/commit/b64c9c004bfed32db523baf5418e1d7161d7d571))
+* park executions whose token links name a lost run grant ([8d6cba1](https://github.com/mctlhq/mctl-api/commit/8d6cba1b66964ff1da41f45abfed03c3b7c7c688))
+* park private executions whose restored records imply lost ones ([7deeb6f](https://github.com/mctlhq/mctl-api/commit/7deeb6f83554d0462ca273fc52645c53d0ad78a6))
+* reject private admission when a surviving token lacks job provenance ([73baac9](https://github.com/mctlhq/mctl-api/commit/73baac9d087d0aaba68b124d7ab5cbc5d9787e67))
+* serialize ordinary issuance with private admission and pin first exchange ([dcbf22c](https://github.com/mctlhq/mctl-api/commit/dcbf22cde4a0e8c6e882ff6068c03423e3ba0d1a))
+* serialize private dispatch with revocation and verify restored jobs ([ae2187f](https://github.com/mctlhq/mctl-api/commit/ae2187f9263233f24d5a878b1bb8a92ac6319ec6))
+* **streamline:** avoid blocking authority requests on Git network operations ([4a05009](https://github.com/mctlhq/mctl-api/commit/4a05009a1f1eea9994b3cffcd5c217ffdb3a1030))
+* **streamline:** close clone and identity gaps in the authority ([c5769be](https://github.com/mctlhq/mctl-api/commit/c5769be7a69843dbe3abaee4d028c88e77ba8bd2))
+* **streamline:** fence interrupted Git updates until checkout succeeds ([ae9292d](https://github.com/mctlhq/mctl-api/commit/ae9292da0c09095d35483a12db89d13a693477a7))
+* **streamline:** pin observed Git tips across interrupted transfers ([455a6a8](https://github.com/mctlhq/mctl-api/commit/455a6a8f3b64a85652318bc1d86ab24319bcd100))
+* **streamline:** precompute scoped tenure and invalidate rolled back grants ([1f94465](https://github.com/mctlhq/mctl-api/commit/1f944652fd0d5cb725ee1d89b4ae14b68a3418d9))
+* **streamline:** reject partial fetches and read membership freshness atomically ([a6c9123](https://github.com/mctlhq/mctl-api/commit/a6c9123255ce64292fdb13796bf6fb380e6428f0))
+* **streamline:** reject unverifiable owner history without resetting grants ([8e68b0f](https://github.com/mctlhq/mctl-api/commit/8e68b0fcb6aef7c1c144b416d81d2b89269543d8))
+* **streamline:** snapshot active identity and principal together and require an active installation ([311c50c](https://github.com/mctlhq/mctl-api/commit/311c50cc00f18205644f2e40f23050158d4061df))
+* **streamline:** suspend grants before discovery and match the exact branch ref ([6fc85d6](https://github.com/mctlhq/mctl-api/commit/6fc85d60b7f4e10cbe6f3bdf2eb71334b81203d3))
+* **streamline:** use canonical human kind and avoid copying identity records ([45fb618](https://github.com/mctlhq/mctl-api/commit/45fb6189ef9d52f56682e5a7ef6859154ce100aa))
+* validate admission history across roles and require signing leaves ([971c099](https://github.com/mctlhq/mctl-api/commit/971c099e9f86caa8ba2f5ca5d072077f339237d6))
+* verify reserved successors before admission and preserve intact job rotations ([f3e57df](https://github.com/mctlhq/mctl-api/commit/f3e57dff10e3505d7857a423700020bbd49a5473))
+
 ## [4.189.0](https://github.com/mctlhq/mctl-api/compare/4.188.0...4.189.0) (2026-12-14)
 
 

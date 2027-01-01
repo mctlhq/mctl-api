@@ -3516,6 +3516,78 @@ paths:
         '200':
           description: Sync result
 
+  /api/v1/sync-windows:
+    get:
+      summary: Read Argo CD sync windows of one AppProject
+      description: >-
+        Admin-only and read-only. Returns the windows configured in the
+        project (spec.syncWindows) and, when an application is named, whether
+        it may sync right now. Either read failing fails the whole request.
+        Windows are changed only through a GitOps pull request.
+      tags: [Sync windows]
+      parameters:
+        - name: project
+          in: query
+          required: true
+          schema: {type: string}
+        - name: application
+          in: query
+          required: false
+          schema: {type: string}
+      responses:
+        '200':
+          description: Configured windows, plus application state when requested
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project, windows]
+                properties:
+                  project: {type: string}
+                  windows:
+                    type: array
+                    description: Empty when the project has no windows configured.
+                    items:
+                      type: object
+                      required: [kind, schedule, duration, manualSync]
+                      properties:
+                        kind: {type: string}
+                        schedule: {type: string}
+                        duration: {type: string}
+                        timeZone: {type: string}
+                        applications: {type: array, items: {type: string}}
+                        namespaces: {type: array, items: {type: string}}
+                        clusters: {type: array, items: {type: string}}
+                        manualSync: {type: boolean}
+                        andOperator: {type: boolean}
+                        description: {type: string}
+                  application:
+                    type: object
+                    description: Present only when the application parameter is given.
+                    properties:
+                      name: {type: string}
+                      canSync: {type: boolean}
+                      activeWindows:
+                        type: array
+                        nullable: true
+                        items: &appSyncWindow
+                          type: object
+                          properties:
+                            kind: {type: string}
+                            schedule: {type: string}
+                            duration: {type: string}
+                            manualSync: {type: boolean}
+                      assignedWindows:
+                        type: array
+                        nullable: true
+                        items: *appSyncWindow
+        '400': {description: project is missing}
+        '401': {description: Authentication required}
+        '403': {description: Caller is not an admin}
+        '404': {description: Project or application not found}
+        '502': {description: Argo CD refused or failed the read}
+        '503': {description: Argo CD sync windows reader not configured}
+
   /api/v1/operations:
     get:
       summary: List available operations
@@ -8530,6 +8602,8 @@ tags:
     description: Service deployment and monitoring
   - name: Workflows
     description: Argo Workflow status
+  - name: Sync windows
+    description: Read-only Argo CD sync windows
   - name: Resources
     description: Resource quota monitoring
   - name: Audit

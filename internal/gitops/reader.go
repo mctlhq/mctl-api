@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/url"
@@ -79,6 +80,12 @@ func gitCredentialArgs(repoURL, token string) (args []string, env []string, err 
 // Reader provides read access to the GitOps mono-repo state.
 // It clones the repo locally and refreshes periodically.
 type Reader struct {
+	fullHistory    bool
+	pendingTip     string
+	retryDiscovery bool
+	ownerScope     func() (string, string)
+	ownerSnapshot  ownerSnapshot
+	historyBroken  bool
 	repoURL        string
 	branch         string
 	localPath      string
@@ -503,35 +510,113 @@ func (r *Reader) refresh(ctx context.Context) error {
 		}()
 	}
 
+	depth := []string{"--depth=1"}
+	if r.fullHistory {
+		depth = nil
+	}
+	observed := time.Now()
+	// Set once the worktree holds what was fetched; a shallow first sync that
+	// ends without it leaves nothing behind.
+	checkedOut := false
 	gitDir := filepath.Join(r.localPath, ".git")
-	if _, err := os.Stat(gitDir); os.IsNotExist(err) {
+	clone := false
+	if r.fullHistory {
+		unused, err := r.neverAdopted()
+		if err != nil {
+			return errors.Join(errHistory, err)
+		}
+		if unused {
+			if err := r.emptyCheckout(); err != nil {
+				return err
+			}
+			clone = true
+		}
+	} else {
+		_, err := os.Stat(gitDir)
+		clone = os.IsNotExist(err)
+	}
+	if clone {
 		slog.Info("cloning gitops repo", "url", r.repoURL, "branch", r.branch, "path", r.localPath)
 		cloneCtx, cancel := context.WithTimeout(ctx, gitCommandTimeout)
 		defer cancel()
-		cloneArgs := append(append([]string{}, credArgs...), "clone", "--depth=1", "--branch="+r.branch, "--single-branch", cloneURL, r.localPath)
+		cloneArgs := append(append([]string{}, credArgs...), "clone")
+		cloneArgs = append(cloneArgs, depth...)
+		if !r.fullHistory {
+			// `clone --branch` falls back to a tag when the branch is missing,
+			// so nothing reaches the worktree until the fetch below has proved
+			// the branch.
+			cloneArgs = append(cloneArgs, "--no-checkout", "--no-tags")
+		}
+		cloneArgs = append(cloneArgs, "--branch="+r.branch, "--single-branch", cloneURL, r.localPath)
 		cmd := exec.CommandContext(cloneCtx, "git", cloneArgs...) //nolint:gosec // args are from trusted config
 		cmd.WaitDelay = gitWaitDelay
 		cmd.Env = append(append(os.Environ(), sshEnv...), credEnv...)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("git clone failed: %w\n%s", err, r.redactTokenLocked(bytes.TrimSpace(out)))
 		}
+		if r.fullHistory {
+			if err := r.requireClonedBranch(ctx); err != nil {
+				return err
+			}
+			if err := r.newHistoryGeneration(); err != nil {
+				return err
+			}
+		}
 		slog.Info("gitops repo cloned successfully")
-	} else {
-		if _, err := r.gitOutputWith(ctx, credArgs, append(append([]string{}, sshEnv...), credEnv...), "fetch", "--depth=1", cloneURL, r.branch); err != nil {
+		if !r.fullHistory {
+			defer func() {
+				if !checkedOut {
+					if err := r.emptyCheckout(); err != nil {
+						slog.Error("could not remove the incomplete gitops checkout", "path", r.localPath, "error", err)
+					}
+				}
+			}()
+		}
+	}
+	// A history clone has checked its branch above. A shallow one has not yet
+	// written the worktree and goes through the same fetch as a later sync.
+	if !clone || !r.fullHistory {
+		target := "FETCH_HEAD"
+		env := append(append([]string{}, sshEnv...), credEnv...)
+		if r.fullHistory {
+			tip, err := r.fetchOwnerTip(ctx, credArgs, env, cloneURL)
+			if err != nil {
+				return err
+			}
+			target = tip
+			if !r.checkMainline(ctx, target) {
+				return errHistory
+			}
+		} else if err := r.fetchBranch(ctx, credArgs, env, cloneURL); err != nil {
 			return fmt.Errorf("git fetch failed: %w", err)
 		}
-		if err := r.runGit(ctx, sshEnv, "reset", "--hard", "FETCH_HEAD"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "reset", "--hard", target); err != nil {
 			return fmt.Errorf("git reset failed: %w", err)
 		}
-		if err := r.runGit(ctx, sshEnv, "checkout", "-B", r.branch, "FETCH_HEAD"); err != nil {
+		if err := r.runGit(ctx, sshEnv, "checkout", "-B", r.branch, target); err != nil {
 			return fmt.Errorf("git checkout failed: %w", err)
 		}
 		if err := r.runGit(ctx, sshEnv, "clean", "-fd"); err != nil {
 			return fmt.Errorf("git clean failed: %w", err)
 		}
+		if r.fullHistory && r.resumeGeneration() != nil {
+			return errHistory
+		}
+		checkedOut = true
 	}
 
+	if r.fullHistory {
+		head, err := r.gitOutput(ctx, nil, "rev-parse", "HEAD")
+		if err != nil {
+			r.lastSync.Store(0)
+			return errHistory
+		}
+		r.prepareOwner(ctx, strings.TrimSpace(string(head)))
+	}
 	synced := time.Now()
+	if r.fullHistory {
+		synced = observed
+	}
 	r.lastSync.Store(synced.UnixNano())
 	// The principal snapshot of this sync becomes visible with it, while
 	// the write lock is still held: no request sees the new lastSync
@@ -548,6 +633,25 @@ func (r *Reader) refresh(ctx context.Context) error {
 		)
 	} else {
 		slog.Info("gitops refreshed", "branch", r.branch, "path", r.localPath, "lastSync", synced)
+	}
+	return nil
+}
+
+// fetchBranch leaves the tip of the configured branch, and of nothing else, in
+// FETCH_HEAD. A bare name resolves to a tag of that name first. Even the full
+// name is expanded when the branch is missing, so a ref literally named
+// refs/heads/<branch> could answer: FETCH_HEAD says which one did, in its third
+// tab-separated field. The URL that ends the line is not evidence.
+func (r *Reader) fetchBranch(ctx context.Context, auth, env []string, remote string) error {
+	if _, err := r.gitOutputWith(ctx, auth, env, "fetch", "--depth=1", "--no-tags", remote, "refs/heads/"+r.branch); err != nil {
+		return err
+	}
+	fetched, err := os.ReadFile(filepath.Join(r.localPath, ".git", "FETCH_HEAD")) //nolint:gosec // inside the reader's own checkout
+	if err != nil {
+		return fmt.Errorf("reading FETCH_HEAD: %w", err)
+	}
+	if f := strings.SplitN(string(fetched), "\t", 3); len(f) != 3 || !strings.HasPrefix(f[2], "branch '"+r.branch+"' of ") {
+		return fmt.Errorf("the remote has no branch %q", r.branch)
 	}
 	return nil
 }
@@ -682,7 +786,15 @@ func (r *Reader) gitOutputWith(ctx context.Context, preArgs, extraEnv []string, 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...) //nolint:gosec // args are from trusted config
 	cmd.WaitDelay = gitWaitDelay
 	cmd.Env = append(os.Environ(), extraEnv...)
-	out, err := cmd.CombinedOutput()
+	var out []byte
+	var err error
+	if r.fullHistory && len(args) > 0 && args[0] == "ls-remote" {
+		// Only stdout is branch data. A transport warning is not a tip.
+		cmd.Stderr = io.Discard
+		out, err = cmd.Output()
+	} else {
+		out, err = cmd.CombinedOutput()
+	}
 	// Redact the slice itself, not just the error string built from it.
 	// Redacting only inside fmt.Errorf makes the guarantee depend on every
 	// caller agreeing to ignore the []byte on the error path — true of both
@@ -1146,6 +1258,10 @@ func (r *Reader) readTenant(name string) (*Tenant, error) {
 		return nil, fmt.Errorf("reading %s: %w", valuesPath, err)
 	}
 
+	return parseTenant(data, name, valuesPath)
+}
+
+func parseTenant(data []byte, name, valuesPath string) (*Tenant, error) {
 	var raw struct {
 		Tenant struct {
 			Name         string `yaml:"name"`

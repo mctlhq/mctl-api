@@ -41,6 +41,7 @@ import (
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 	"github.com/mctlhq/mctl-api/internal/auth/refreshstore"
 	"github.com/mctlhq/mctl-api/internal/auth/teamgrant"
+	"golang.org/x/net/idna"
 )
 
 // ErrServerError is returned by OAuth server operations that fail due to a
@@ -316,8 +317,18 @@ type OAuthServer struct {
 	// refresh). It replaces ClientRegistrationTTL for the persistent store:
 	// that TTL runs from registration, which would drop a client that
 	// registered once and has been using its tokens ever since. 0 selects
-	// defaultPersistedClientRetention; negative disables it.
+	// defaultPersistedClientRetention; negative disables it, and with it the
+	// GC of unused registrations.
 	PersistedClientRetention time.Duration
+
+	// UnusedClientRetention is the shorter retention of a persisted
+	// registration that has never completed a token exchange, counted from
+	// when it was last registered. Anyone can create such a row, and nothing
+	// is lost with it: /oauth/register accepts only callbacks that the
+	// allowlist or the loopback rule already admits, so a client that comes
+	// back later with its cached client_id can still sign in. 0 selects
+	// defaultUnusedClientRetention; negative disables it.
+	UnusedClientRetention time.Duration
 
 	// MaxRegisteredClients caps how many RFC 7591 dynamic registrations are
 	// held at once. /oauth/register is unauthenticated, so without a ceiling
@@ -386,6 +397,11 @@ const defaultClientRegistrationTTL = 24 * time.Hour
 // has been gone for three months is not worth a row.
 const defaultPersistedClientRetention = 90 * 24 * time.Hour
 
+// defaultUnusedClientRetention bounds how long a persisted registration that
+// never completed a sign-in is kept. A registration only has to outlive one
+// authorization flow, as with defaultClientRegistrationTTL.
+const defaultUnusedClientRetention = 24 * time.Hour
+
 // persistedClientRetention resolves the configured value; negative means
 // "never expire".
 func (s *OAuthServer) persistedClientRetention() time.Duration {
@@ -393,6 +409,15 @@ func (s *OAuthServer) persistedClientRetention() time.Duration {
 		return defaultPersistedClientRetention
 	}
 	return s.PersistedClientRetention
+}
+
+// unusedClientRetention resolves the configured value; negative means "no
+// shorter retention for unused registrations".
+func (s *OAuthServer) unusedClientRetention() time.Duration {
+	if s.UnusedClientRetention == 0 {
+		return defaultUnusedClientRetention
+	}
+	return s.UnusedClientRetention
 }
 
 // ErrClientIDTaken is returned by RegisterDynamicClient when the id derived
@@ -672,7 +697,29 @@ func (s *OAuthServer) RegisterClient(name string, redirectURIs []string) Registe
 // its existing record back rather than a new row, and the record outlives the
 // process. The caller must have validated the redirect URIs already.
 func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) (RegisteredClient, error) {
+	return s.RegisterDynamicClientWithin(context.Background(), name, redirectURIs, nil)
+}
+
+// DynamicClientMissing reports that registering name with redirectURIs would
+// create a client. A failed lookup is not an absence: it reports false.
+func (s *OAuthServer) DynamicClientMissing(ctx context.Context, name string, redirectURIs []string) bool {
 	if s.ClientStore == nil {
+		return true
+	}
+	_, err := s.ClientStore.Get(ctx, derivedClientID(name, canonicalRedirectURIs(redirectURIs)))
+	return errors.Is(err, clientstore.ErrNotFound)
+}
+
+// RegisterDynamicClientWithin is RegisterDynamicClient under a limit on new
+// clients: admit, when not nil, is asked only when the registration would
+// create a client (see clientstore.Store.Register; without a ClientStore every
+// one does), and when it returns false the error is clientstore.ErrNotAdmitted.
+// ctx bounds the store write.
+func (s *OAuthServer) RegisterDynamicClientWithin(ctx context.Context, name string, redirectURIs []string, admit func() bool) (RegisteredClient, error) {
+	if s.ClientStore == nil {
+		if admit != nil && !admit() {
+			return RegisteredClient{}, clientstore.ErrNotAdmitted
+		}
 		return s.RegisterClient(name, redirectURIs), nil
 	}
 	uris := canonicalRedirectURIs(redirectURIs)
@@ -688,13 +735,19 @@ func (s *OAuthServer) RegisterDynamicClient(name string, redirectURIs []string) 
 	if max <= 0 {
 		max = defaultMaxRegisteredClients
 	}
-	stored, err := s.ClientStore.Register(clientstore.Client{
+	stored, err := s.ClientStore.Register(ctx, clientstore.Client{
 		ClientID:     clientID,
 		ClientName:   name,
 		RedirectURIs: uris,
-	}, max)
+	}, max, admit)
+	if errors.Is(err, clientstore.ErrNotAdmitted) {
+		return RegisteredClient{}, err
+	}
 	if err != nil {
 		slog.Error("oauth: client store register failed", "error", err)
+		if errors.Is(err, clientstore.ErrNotStored) {
+			return RegisteredClient{}, fmt.Errorf("register client: %w: %w", ErrServerError, clientstore.ErrNotStored)
+		}
 		return RegisteredClient{}, fmt.Errorf("register client: %w", ErrServerError)
 	}
 	// The store returns the first registration's record on a repeat. With a
@@ -731,14 +784,24 @@ func (s *OAuthServer) touchClient(clientID string) {
 }
 
 // GCPersistedClients deletes persisted registrations past
-// PersistedClientRetention. A no-op without a ClientStore or with retention
-// disabled.
+// PersistedClientRetention, and never-used ones past UnusedClientRetention. A
+// no-op without a ClientStore or with a negative PersistedClientRetention,
+// which turns off all deletion by age.
 func (s *OAuthServer) GCPersistedClients() error {
-	r := s.persistedClientRetention()
+	r, unused := s.persistedClientRetention(), s.unusedClientRetention()
 	if s.ClientStore == nil || r < 0 {
 		return nil
 	}
-	return s.ClientStore.GC(time.Now().Add(-r))
+	// A zero cutoff is older than any row, so it deletes nothing.
+	var cutoff, unusedCutoff time.Time
+	now := time.Now()
+	if r > 0 {
+		cutoff = now.Add(-r)
+	}
+	if unused > 0 {
+		unusedCutoff = now.Add(-unused)
+	}
+	return s.ClientStore.GC(cutoff, unusedCutoff)
 }
 
 // clientLookupTimeout bounds a persistent-store lookup made by GetClient. It
@@ -789,6 +852,8 @@ func (s *OAuthServer) GetClient(clientID string) (RegisteredClient, bool) {
 	}
 	// Read as absent once past retention, without waiting for the GC
 	// ticker, for the same reason the in-memory registry expires on read.
+	// UnusedClientRetention is enforced by GC alone: the row is only a record
+	// of the client's name and callbacks, so it serves until it is deleted.
 	if r := s.persistedClientRetention(); r > 0 && time.Since(stored.LastSeenAt) > r {
 		return RegisteredClient{}, false
 	}
@@ -1265,6 +1330,35 @@ func parseRedirectPrefix(entry string) (*url.URL, error) {
 	return pu, nil
 }
 
+// sharedTenantCallbackHost serves one OAuth callback for all Cloudflare
+// accounts (MCP server portals). The MCP portal's client metadata document
+// lists it, but anyone with a Cloudflare account can configure their own
+// portal to send this server's users there under that client_id. Portal users
+// sign in through the portal's own /servers-callback, which is per hostname.
+const sharedTenantCallbackHost = "oauth-callbacks.cloudflareaccess.com"
+
+// callbackHostProfile maps a host name the way a browser does before looking
+// it up (UTS 46). Underscores and the like stay allowed, as browsers allow
+// them.
+var callbackHostProfile = idna.New(idna.MapForLookup(), idna.StrictDomainName(false))
+
+// isSharedTenantCallback reports whether uri is on sharedTenantCallbackHost,
+// however the host is spelled: it is compared in the ASCII form a browser
+// would visit, which maps U+3002 to "." and fullwidth letters to ASCII ones.
+// An unparsable uri, or a host with no such form, counts as shared: it must
+// not be accepted on the strength of this check.
+func isSharedTenantCallback(uri string) bool {
+	u, err := url.Parse(uri)
+	if err != nil {
+		return true
+	}
+	host, err := callbackHostProfile.ToASCII(u.Hostname())
+	if err != nil {
+		return true
+	}
+	return strings.EqualFold(strings.TrimRight(host, "."), sharedTenantCallbackHost)
+}
+
 // IsRedirectURIAllowed returns true if uri is in the static whitelist, is a
 // loopback callback, or was registered by the client identified by clientID.
 // Allowlist entries ending with "/*" are treated as prefix matches
@@ -1307,6 +1401,13 @@ func (s *OAuthServer) IsRedirectURIAllowedCtx(ctx context.Context, clientID, uri
 				dropped[i] = clipForLog(d)
 			}
 			slog.Warn("oauth: redirect_uri not in the client metadata document", "client_id", clientID, "redirect_uri", clipForLog(uri), "redirect_uri_len", len(uri), "dropped_redirect_uris", dropped)
+			return false
+		}
+		// A document can name a callback every account of a hosting provider
+		// shares, so the document vouching for it says nothing about who
+		// receives the code.
+		if isSharedTenantCallback(uri) {
+			slog.Warn("oauth: redirect_uri is a callback shared between tenants", "client_id", clientID, "redirect_uri", clipForLog(uri))
 			return false
 		}
 		return true
@@ -1728,15 +1829,55 @@ func (s *OAuthServer) takeCodeIf(ctx context.Context, code string, keep func(aut
 // has (JSON null, {}, or a null client, redirect URI or PKCE challenge), is
 // a failed read, not a code: the token endpoint requires a redirect_uri and
 // a code_verifier, so a code without them was never one it could redeem.
+// The writer omits Resource for the default API resource and writes it once
+// otherwise, so a Resource that is present must be a single non-empty string:
+// a null would otherwise decode as the default, and of two the last would
+// silently win.
 func decodeCodeEntry(p []byte) (authCodeEntry, error) {
 	var e authCodeEntry
 	if err := decodeFlow(flowstore.KindCode, p, &e); err != nil {
 		return authCodeEntry{}, err
 	}
+	resource, err := storedResource(p)
+	if err != nil {
+		return authCodeEntry{}, fmt.Errorf("decode %s: %w", flowstore.KindCode, err)
+	}
+	if resource != nil && (e.Resource == "" || string(resource) == "null") {
+		return authCodeEntry{}, fmt.Errorf("decode %s: malformed resource", flowstore.KindCode)
+	}
 	if e.ClientID == "" || e.RedirectURI == "" || e.CodeChallenge == "" {
 		return authCodeEntry{}, fmt.Errorf("decode %s: entry lacks a client, redirect URI or PKCE challenge", flowstore.KindCode)
 	}
 	return e, nil
+}
+
+// storedResource returns the raw value of the Resource member of the JSON
+// object p, nil if it has none, and an error if it has more than one. Names
+// are matched as encoding/json matches them to a field, ignoring case. p must
+// already have decoded into a struct.
+func storedResource(p []byte) (json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(p))
+	if _, err := dec.Token(); err != nil { // the opening brace
+		return nil, err
+	}
+	var resource json.RawMessage
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		if name, ok := key.(string); ok && strings.EqualFold(name, "Resource") {
+			if resource != nil {
+				return nil, errors.New("duplicate resource")
+			}
+			resource = value
+		}
+	}
+	return resource, nil
 }
 
 // flowStoreTimeout bounds one shared-store round trip on the sign-in path.
@@ -1852,10 +1993,9 @@ func (s *OAuthServer) exchangeCode(ctx context.Context, code, codeVerifier, clie
 			(len(requested) > 0 && wantResource != e.Resource) {
 			return nil
 		}
-		// A grant whose bound scope no longer matches its resource's policy
-		// is refused below whatever scope is asked for, so keeping the code
-		// would only invite a retry that cannot succeed.
-		if !s.codeScopeStillBound(e) {
+		// A grant that is refused below whatever scope is asked for is not
+		// kept: that would only invite a retry that cannot succeed.
+		if !s.codeGrantStillEligible(e, method) {
 			return nil
 		}
 		if err := s.CheckBridgeReadRequest(e.Resource, clientID, scopes); errors.Is(err, ErrInvalidScope) {
@@ -1926,14 +2066,32 @@ func (s *OAuthServer) exchangeCode(ctx context.Context, code, codeVerifier, clie
 	return accessToken, refreshToken, nil
 }
 
-// codeScopeStillBound reports whether the scope a code was issued with
-// still agrees with its resource's current Bridge policy.
-func (s *OAuthServer) codeScopeStillBound(e authCodeEntry) bool {
+// codeGrantStillEligible reports whether the grant behind a code could be
+// redeemed, by a client authenticating with method, if only the requested
+// scope were acceptable. The scope bound at consent must still agree with the
+// resource's Bridge policy, and a Bridge grant must also still pass that
+// policy's owner, client and authentication checks, the downstream principal
+// rule and the resource resolution the mint applies.
+func (s *OAuthServer) codeGrantStillEligible(e authCodeEntry, method string) bool {
 	bridge := e.Scope == BridgeReadScope
 	if e.Scope != "" && !bridge {
 		return false
 	}
-	return s.checkBridgeGrantBinding(e.Resource, bridge) == nil
+	if s.checkBridgeGrantBinding(e.Resource, bridge) != nil {
+		return false
+	}
+	if !bridge {
+		return true
+	}
+	// No scopes: the default, so only the grant itself is judged.
+	if s.checkBridgeReadGrant(e.Resource, e.PrincipalID, e.ClientID, method, nil) != nil {
+		return false
+	}
+	if _, err := s.checkDownstreamPrincipal(e.Resource, e.PrincipalID); err != nil {
+		return false
+	}
+	_, err := s.sessionAudience(e.Resource)
+	return err == nil
 }
 
 func (s *OAuthServer) checkMintPrincipal(pid string) error {

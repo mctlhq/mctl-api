@@ -50,9 +50,12 @@ func New() *MemoryStore {
 }
 
 // Register implements clientstore.Store.
-func (m *MemoryStore) Register(c clientstore.Client, maxClients int) (clientstore.Client, error) {
+func (m *MemoryStore) Register(ctx context.Context, c clientstore.Client, maxClients int, admit func() bool) (clientstore.Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return clientstore.Client{}, err
+	}
 	if m.Err != nil {
 		return clientstore.Client{}, m.Err
 	}
@@ -60,6 +63,9 @@ func (m *MemoryStore) Register(c clientstore.Client, maxClients int) (clientstor
 	m.LastMax = maxClients
 	now := time.Now()
 	stored, ok := m.clients[c.ClientID]
+	if !ok && admit != nil && !admit() {
+		return clientstore.Client{}, clientstore.ErrNotAdmitted
+	}
 	if ok {
 		stored.LastSeenAt = now
 	} else {
@@ -133,18 +139,30 @@ func (m *MemoryStore) Touch(clientID string) error {
 }
 
 // GC implements clientstore.Store.
-func (m *MemoryStore) GC(cutoff time.Time) error {
+func (m *MemoryStore) GC(cutoff, unusedCutoff time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.Err != nil {
 		return m.Err
 	}
 	for id := range m.clients {
-		if m.clients[id].LastSeenAt.Before(cutoff) {
+		c := m.clients[id]
+		if c.LastSeenAt.Before(cutoff) || (c.UsedAt.IsZero() && c.LastSeenAt.Before(unusedCutoff)) {
 			delete(m.clients, id)
 		}
 	}
 	return nil
+}
+
+// AgeAll moves every client's LastSeenAt into the past.
+func (m *MemoryStore) AgeAll(by time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range m.clients {
+		c := m.clients[id]
+		c.LastSeenAt = c.LastSeenAt.Add(-by)
+		m.clients[id] = c
+	}
 }
 
 // Len reports how many clients are stored.

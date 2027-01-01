@@ -428,7 +428,7 @@ const (
 // mctlAgentsServices is the single source of truth for the services
 // mctl-agents knows (mirror of SERVICES in mctl-agents config/settings.py).
 // Every service enum in this repository is derived from it.
-var mctlAgentsServices = []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "newton-mcp-gateway", "mctl-claude-remote", "mctl-alice", "mctl-support"}
+var mctlAgentsServices = []string{"mctl-web", "mctl-docs", "mctl-api", "mctl-portal", "mctl-agent", "mctl-gitops", "mctl-agents", "mctl-telegram", "mctl-design", "mctl-pairdesk", "mctl-academy", "seerrsense", "portfolio", ".github", "mctl-claude-remote", "mctl-alice", "mctl-support"}
 
 // mctlAgentsSingleServiceServices is the deliberately shorter list of
 // rotating service-agent targets for mctl-agents-single-service: only the

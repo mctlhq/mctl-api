@@ -110,6 +110,7 @@ func (h *Handlers) auditAgentRunTokenRefusalBy(r *http.Request, iss agentRunIssu
 // principal minting directly, or a verified agent pod exchanging its
 // ServiceAccount token (handlers_agent_run_token_exchange.go).
 type agentRunIssuer struct {
+	sourceJob   *workitems.SourceJob
 	UserID      string
 	Actor       string
 	PrincipalID string
@@ -133,6 +134,8 @@ func issuerOf(user *auth.User) agentRunIssuer {
 // and typed code.
 func agentRunTokenErrorCode(err error) (code string, status int) {
 	switch {
+	case errors.Is(err, workitems.ErrSourceForbidden):
+		return artCodeExchangeRefused, http.StatusForbidden
 	case errors.Is(err, workitems.ErrNotFound):
 		return artCodeExecutionNotFound, http.StatusNotFound
 	case errors.Is(err, workitems.ErrExecutionTerminal):
@@ -394,12 +397,25 @@ func (h *Handlers) issueAgentRunToken(w http.ResponseWriter, r *http.Request, is
 	if body.Tenant != "" {
 		viaPrincipal = iss.PrincipalID
 	}
-	row, secret, err := h.opts.WorkItems.MintAgentRunToken(r.Context(), workitems.MintAgentRunTokenInput{
+	in := workitems.MintAgentRunTokenInput{
 		Agent: body.Agent, AgentPrincipalID: agentUser.PrincipalID(), ExecutionID: body.ExecutionID,
 		Permissions: body.Permissions, Scope: body.Scope, TTL: ttl, IssuedByPrincipalID: iss.PrincipalID,
 		WithoutExecution: body.WithoutExecution, Tenant: body.Tenant, ViaPrincipalID: viaPrincipal,
 		GrantID: body.GrantID,
-	})
+	}
+	var row *workitems.AgentRunToken
+	var secret string
+	var err error
+	if iss.sourceJob != nil {
+		row, secret, err = h.mintPrivateJob(r, in, *iss.sourceJob)
+		if err != nil {
+			h.auditAgentRunTokenRefusalBy(r, iss, body.Agent, artCodeExchangeRefused)
+			sourceFailure(w, err)
+			return
+		}
+	} else {
+		row, secret, err = h.opts.WorkItems.MintAgentRunToken(r.Context(), in)
+	}
 	if err != nil {
 		code, status := agentRunTokenErrorCode(err)
 		h.auditAgentRunTokenRefusalBy(r, iss, body.Agent, code)

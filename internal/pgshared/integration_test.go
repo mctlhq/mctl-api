@@ -42,6 +42,9 @@ func TestStoresShareOnePoolAgainstPostgres(t *testing.T) {
 		t.Fatalf("principals.NewStore: %v", err)
 	}
 	defer ps.Close()
+	if err := alerts.Migrate(ctx, connStr); err != nil {
+		t.Fatal(err)
+	}
 	as, err := alerts.NewStore(ctx, connStr)
 	if err != nil {
 		t.Fatalf("alerts.NewStore: %v", err)

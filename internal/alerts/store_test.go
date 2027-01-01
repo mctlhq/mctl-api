@@ -34,6 +34,9 @@ func newTestStore(t *testing.T) *Store {
 	}
 
 	ctx := context.Background()
+	if err := Migrate(ctx, connStr); err != nil {
+		t.Fatal(err)
+	}
 	s, err := NewStore(ctx, connStr)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)

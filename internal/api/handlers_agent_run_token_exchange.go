@@ -96,6 +96,15 @@ func (h *Handlers) ExchangeAgentRunToken(w http.ResponseWriter, r *http.Request)
 
 	actor := "k8s:system:serviceaccount:" + binding.Namespace + ":" + binding.ServiceAccount
 	iss := agentRunIssuer{UserID: actor, Actor: actor, Exchange: true}
+	if binding.ServiceAccount == PrivateRunAccount || binding.Template == PrivateInvestigateTemplate || binding.Template == PrivateImplementTemplate {
+		job, ok := privateExchangeJob(binding)
+		if !ok || !h.opts.SourceSchemaRequired || h.opts.SourcePolicyFile == "" {
+			h.auditAgentRunTokenRefusalBy(r, iss, binding.Agent, artCodeExchangeRefused)
+			sourceFailure(w, workitems.ErrSourceForbidden)
+			return
+		}
+		iss.sourceJob = &job
+	}
 	ttl := MaxExchangedAgentRunTokenTTL
 	if !binding.Deadline.IsZero() {
 		if left := time.Until(binding.Deadline); left < ttl {

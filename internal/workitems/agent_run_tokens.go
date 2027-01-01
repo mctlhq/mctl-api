@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/mctlhq/mctl-api/internal/auth"
 )
@@ -126,6 +127,66 @@ type MintAgentRunTokenInput struct {
 // once; it is never recoverable afterwards. WorkItemID is taken from the
 // execution, never from the caller.
 func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput) (*AgentRunToken, string, error) {
+	if in.ExecutionID == "" || (in.Scope != "investigate" && in.Scope != "implement") {
+		return s.mintAgentRunToken(ctx, s.pool, in)
+	}
+	// Serialize generic issuance with private reservation. An ordinary row
+	// for a reserved execution would be indistinguishable from a restored
+	// bearer whose private admission links have disappeared.
+	var row *AgentRunToken
+	var secret string
+	err := s.withTx(ctx, "source-job:"+in.ExecutionID, func(tx pgx.Tx) error {
+		if err := s.refusePrivateExecution(ctx, tx, in.ExecutionID); err != nil {
+			return err
+		}
+		var err error
+		row, secret, err = s.mintAgentRunToken(ctx, tx, in)
+		return err
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	return row, secret, nil
+}
+
+// refusePrivateExecution fails when any private record names the execution.
+// A missing table is absence only on a schema sourceSchema accepts: a partial
+// one is unknown. Each table is evidence on its own, because a partial
+// restore can lose the reservation and keep the rest.
+func (s *Store) refusePrivateExecution(ctx context.Context, tx pgx.Tx, execution string) error {
+	installed, err := sourceSchema(ctx, tx, s.requireSourceSchema)
+	if err != nil || !installed {
+		return err
+	}
+	var private bool
+	// An S2-only schema has proposals and none of the job tables.
+	if err := tx.QueryRow(ctx, "SELECT to_regclass('source_submissions') IS NOT NULL").Scan(&private); err != nil {
+		return ErrSourceUnknown
+	}
+	query := "SELECT EXISTS (SELECT 1 FROM source_proposals WHERE execution_id=$1)"
+	if private {
+		query += ` OR EXISTS (SELECT 1 FROM source_submissions WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_jobs WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_job_tokens WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_run_grants WHERE execution_id=$1)
+ OR EXISTS (SELECT 1 FROM source_token_grants WHERE execution_id=$1)`
+	}
+	var recorded bool
+	if err := tx.QueryRow(ctx, query, execution).Scan(&recorded); err != nil {
+		return ErrSourceUnknown
+	}
+	if recorded {
+		return ErrSourceForbidden
+	}
+	return nil
+}
+
+type tokenDB interface {
+	querier
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+
+func (s *Store) mintAgentRunToken(ctx context.Context, db tokenDB, in MintAgentRunTokenInput) (*AgentRunToken, string, error) {
 	ttl := in.TTL
 	if ttl <= 0 {
 		ttl = DefaultAgentRunTokenTTL
@@ -145,7 +206,7 @@ func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput
 	default:
 		// An empty ExecutionID finds no row: it never means "unbound".
 		var phase string
-		err := s.pool.QueryRow(ctx,
+		err := db.QueryRow(ctx,
 			`SELECT work_item_id, phase FROM work_item_executions WHERE id=$1`, in.ExecutionID,
 		).Scan(&workItemID, &phase)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -174,7 +235,7 @@ func (s *Store) MintAgentRunToken(ctx context.Context, in MintAgentRunTokenInput
 	if row.Permissions == nil {
 		row.Permissions = []string{}
 	}
-	_, err = s.pool.Exec(ctx,
+	_, err = db.Exec(ctx,
 		`INSERT INTO agent_run_tokens
 			(id, token_hash, agent, agent_principal_id, execution_id, work_item_id, permissions,
 			 issued_by_principal_id, created_at, expires_at, scope, tenant, via_principal_id, grant_id)

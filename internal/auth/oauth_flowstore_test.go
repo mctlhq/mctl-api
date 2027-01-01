@@ -9,8 +9,92 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mctlhq/mctl-api/internal/auth/cimd"
 	"github.com/mctlhq/mctl-api/internal/auth/flowstore"
 )
+
+// The writer omits Resource for the default API resource and writes it as a
+// non-empty string otherwise; both decode as written. Only top-level members
+// count towards a duplicate.
+func TestDecodeCodeEntryStoredResource(t *testing.T) {
+	const valid = `{"ClientID":"c","RedirectURI":"https://client.example/cb","CodeChallenge":"ch"`
+	for payload, want := range map[string]string{
+		valid + `}`: "",
+		valid + `,"Resource":"https://bridge.fixture.invalid/mcp"}`: "https://bridge.fixture.invalid/mcp",
+		valid + `,"resource":"https://bridge.fixture.invalid/mcp"}`: "https://bridge.fixture.invalid/mcp",
+		valid + `,"Other":{"Resource":"a","resource":"b"}}`:         "",
+	} {
+		e, err := decodeCodeEntry([]byte(payload))
+		if err != nil || e.Resource != want {
+			t.Fatalf("decodeCodeEntry(%s) = %q, %v; want %q", payload, e.Resource, err, want)
+		}
+	}
+}
+
+// A code is kept over a refused scope only while its grant could still be
+// redeemed with an acceptable one.
+func TestCodeGrantStillEligible(t *testing.T) {
+	const (
+		resource = "https://bridge.fixture.invalid/mcp"
+		client   = "https://chatgpt.com/oauth/client.json"
+		pkjwt    = cimd.AuthMethodPrivateKeyJWT
+	)
+	server := func(t *testing.T) *OAuthServer {
+		o, _ := newDownstreamServer(t)
+		o.CIMD = cimd.NewResolver(cimd.Options{AllowedHosts: []string{"chatgpt.com"}})
+		o.DownstreamResources = append(o.DownstreamResources, DownstreamResource{
+			Resource:   resource,
+			BridgeRead: &BridgeReadPolicy{OwnerPrincipal: testUserPID, ClientID: client},
+		})
+		return o
+	}
+	policy := func(o *OAuthServer) *DownstreamResource {
+		return &o.DownstreamResources[len(o.DownstreamResources)-1]
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(o *OAuthServer, e *authCodeEntry, method *string)
+		want   bool
+	}{
+		{"current Bridge grant", nil, true},
+		{"admin-only, owner is an admin", func(o *OAuthServer, e *authCodeEntry, _ *string) {
+			policy(o).AdminOnly, policy(o).BridgeRead.OwnerPrincipal, e.PrincipalID = true, testAdminPID, testAdminPID
+		}, true},
+		{"admin-only, owner is not an admin", func(o *OAuthServer, _ *authCodeEntry, _ *string) {
+			policy(o).AdminOnly = true
+		}, false},
+		{"owner changed", func(o *OAuthServer, _ *authCodeEntry, _ *string) {
+			policy(o).BridgeRead.OwnerPrincipal = testAdminPID
+		}, false},
+		{"no principal", func(_ *OAuthServer, e *authCodeEntry, _ *string) { e.PrincipalID = "" }, false},
+		{"policy client changed", func(o *OAuthServer, _ *authCodeEntry, _ *string) {
+			policy(o).BridgeRead.ClientID = client + "/other"
+		}, false},
+		{"no private_key_jwt", func(_ *OAuthServer, _ *authCodeEntry, method *string) { *method = "" }, false},
+		{"resource no longer exact", func(_ *OAuthServer, e *authCodeEntry, _ *string) { e.Resource += "/" }, false},
+		{"policy removed", func(o *OAuthServer, _ *authCodeEntry, _ *string) { policy(o).BridgeRead = nil }, false},
+		{"policy added after consent", func(_ *OAuthServer, e *authCodeEntry, _ *string) { e.Scope = "" }, false},
+		{"unknown bound scope", func(_ *OAuthServer, e *authCodeEntry, _ *string) { e.Scope = "mctl" }, false},
+		{"default API resource", func(_ *OAuthServer, e *authCodeEntry, method *string) {
+			e.Resource, e.Scope, e.PrincipalID, *method = "", "", "", ""
+		}, true},
+		{"downstream resource without a policy", func(o *OAuthServer, e *authCodeEntry, method *string) {
+			policy(o).BridgeRead, e.Scope, *method = nil, "", ""
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := server(t)
+			e := authCodeEntry{ClientID: client, PrincipalID: testUserPID, Resource: resource, Scope: BridgeReadScope}
+			method := pkjwt
+			if tc.change != nil {
+				tc.change(o, &e, &method)
+			}
+			if got := o.codeGrantStillEligible(e, method); got != tc.want {
+				t.Fatalf("codeGrantStillEligible = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 // memFlowStore is a shared in-memory flowstore.Store: two OAuthServers
 // holding the same instance behave like two replicas on one database.
@@ -336,12 +420,34 @@ func TestTakeCodeIfKeepsRefusedCode(t *testing.T) {
 	}
 }
 
-// A stored null or client-less code is a failed read on both take paths,
-// never a zero-value code that fails later as a client mismatch.
+// A stored null or client-less code, or one with a malformed resource, is a
+// failed read on both take paths, never a zero-value code that fails later
+// as a client mismatch or passes for the default API resource.
 func TestTakeCodeMalformedEntryIsAFailedRead(t *testing.T) {
+	const valid = `{"ClientID":"c","RedirectURI":"https://client.example/cb","CodeChallenge":"ch",`
 	for _, payload := range []string{"null", " null ", "{}",
 		`{"ClientID":"c","RedirectURI":null,"CodeChallenge":"ch"}`,
 		`{"ClientID":"c","RedirectURI":"https://client.example/cb","CodeChallenge":null}`,
+		valid + `"Resource":null}`,
+		valid + `"Resource":""}`,
+		valid + `"Resource":7}`,
+		valid + `"Resource":false}`,
+		valid + `"Resource":["https://bridge.fixture.invalid/mcp"]}`,
+		valid + `"Resource":{}}`,
+		valid + `"resource":null}`,
+		valid + `"Resource":"https://bridge.fixture.invalid/mcp","Resource":null}`,
+		// Two Resource members, whatever their values, order or spelling.
+		valid + `"Resource":"https://a.fixture.invalid/mcp","Resource":"https://a.fixture.invalid/mcp"}`,
+		valid + `"Resource":"https://a.fixture.invalid/mcp","Resource":"https://b.fixture.invalid/mcp"}`,
+		valid + `"Resource":null,"Resource":"https://a.fixture.invalid/mcp"}`,
+		valid + `"Resource":"","Resource":"https://a.fixture.invalid/mcp"}`,
+		valid + `"resource":"https://a.fixture.invalid/mcp","Resource":"https://b.fixture.invalid/mcp"}`,
+		valid + `"Resource":"https://a.fixture.invalid/mcp","RESOURCE":"https://b.fixture.invalid/mcp"}`,
+		valid + `"Resource":"https://a.fixture.invalid/mcp","rEsOuRcE":null}`,
+		// The second name spelled with a JSON escape (\x5c is a backslash).
+		valid + `"Resource":"https://a.fixture.invalid/mcp",` + "\"\x5cu0052esource\":\"https://b.fixture.invalid/mcp\"}",
+		valid + `"Resource":"https://a.fixture.invalid/mcp","Re` + "ſ" + `ource":"https://b.fixture.invalid/mcp"}`,
+		`{"Resource":"https://a.fixture.invalid/mcp",` + valid[1:] + `"resource":"https://b.fixture.invalid/mcp"}`,
 	} {
 		for _, path := range []string{"take", "take-if"} {
 			t.Run(path+" "+strings.ReplaceAll(payload, "/", "_"), func(t *testing.T) {

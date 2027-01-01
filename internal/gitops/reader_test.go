@@ -1984,3 +1984,232 @@ func TestBaseServiceChartValuesAt(t *testing.T) {
 	}
 
 }
+
+// A tag named like the branch must never be what the reader serves, on the
+// first sync or on a later one, whether or not the branch exists.
+func TestRefreshIgnoresTagNamedLikeBranch(t *testing.T) {
+	setup := func(t *testing.T) (work string, r *Reader) {
+		t.Helper()
+		root := t.TempDir()
+		remote := filepath.Join(root, "remote.git")
+		work = filepath.Join(root, "work")
+		runGit(t, root, "init", "--bare", remote)
+		runGit(t, root, "clone", remote, work)
+		runGit(t, work, "checkout", "-b", "main")
+		runGit(t, work, "config", "user.email", "test@example.com")
+		runGit(t, work, "config", "user.name", "Test User")
+		writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+		commitAll(t, work, "branch content")
+		runGit(t, work, "push", "origin", "refs/heads/main")
+		return work, &Reader{repoURL: remote, branch: "main", localPath: filepath.Join(root, "cache")}
+	}
+	// pushTag puts a tag named main on an unrelated commit with its own tenant.
+	pushTag := func(t *testing.T, work string) {
+		t.Helper()
+		runGit(t, work, "checkout", "--orphan", "other")
+		runGit(t, work, "rm", "-rfq", ".")
+		writeTenantYAML(t, work, "tagged", `tenant: {name: tagged, quotas: {}}`)
+		commitAll(t, work, "tag content")
+		runGit(t, work, "tag", "main")
+		runGit(t, work, "push", "origin", "refs/tags/main")
+	}
+	assertBranchContent := func(t *testing.T, r *Reader) {
+		t.Helper()
+		if _, err := r.GetTenant("alpha"); err != nil {
+			t.Errorf("GetTenant(alpha): %v", err)
+		}
+		if _, err := r.GetTenant("tagged"); err == nil {
+			t.Error("the tag's content was checked out")
+		}
+	}
+
+	t.Run("tag and branch, first sync", func(t *testing.T) {
+		work, r := setup(t)
+		pushTag(t, work)
+		if err := r.refresh(context.Background()); err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+		assertBranchContent(t, r)
+	})
+	t.Run("tag added after first sync", func(t *testing.T) {
+		work, r := setup(t)
+		if err := r.refresh(context.Background()); err != nil {
+			t.Fatalf("initial refresh: %v", err)
+		}
+		pushTag(t, work)
+		if err := r.refresh(context.Background()); err != nil {
+			t.Fatalf("refresh: %v", err)
+		}
+		assertBranchContent(t, r)
+	})
+	t.Run("only the tag, first sync", func(t *testing.T) {
+		work, r := setup(t)
+		pushTag(t, work)
+		runGit(t, r.repoURL, "update-ref", "-d", "refs/heads/main")
+		if err := r.refresh(context.Background()); err == nil {
+			t.Fatal("refresh succeeded without the branch")
+		}
+		if _, err := r.GetTenant("tagged"); err == nil {
+			t.Error("the tag's content was checked out")
+		}
+		if !r.LastSync().IsZero() {
+			t.Error("a failed refresh recorded a sync")
+		}
+		if left, err := os.ReadDir(r.localPath); err != nil || len(left) != 0 {
+			t.Errorf("a failed first sync left %v behind (%v)", left, err)
+		}
+	})
+	t.Run("branch removed after first sync", func(t *testing.T) {
+		work, r := setup(t)
+		if err := r.refresh(context.Background()); err != nil {
+			t.Fatalf("initial refresh: %v", err)
+		}
+		pushTag(t, work)
+		runGit(t, r.repoURL, "update-ref", "-d", "refs/heads/main")
+		if err := r.refresh(context.Background()); err == nil {
+			t.Fatal("refresh succeeded without the branch")
+		}
+		assertBranchContent(t, r)
+	})
+}
+
+func TestRefreshKeepsNonEmptyDirectoryThatIsNotACheckout(t *testing.T) {
+	dir := t.TempDir()
+	keep := filepath.Join(dir, "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := &Reader{repoURL: filepath.Join(t.TempDir(), "remote.git"), branch: "main", localPath: dir}
+	if err := r.refresh(context.Background()); err == nil {
+		t.Fatal("refresh succeeded into a non-empty directory")
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("existing file: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf(".git was created: %v", err)
+	}
+}
+
+// The unborn branch git init picks must not stand in the way of the configured
+// one: with a default of master, refs/heads/master blocks master/release.
+func TestRefreshBranchUnderGitDefaultBranchName(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "init.defaultBranch")
+	t.Setenv("GIT_CONFIG_VALUE_0", "master")
+
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	runGit(t, root, "init", "--bare", remote)
+	runGit(t, root, "clone", remote, work)
+	runGit(t, work, "checkout", "-b", "master/release")
+	runGit(t, work, "config", "user.email", "test@example.com")
+	runGit(t, work, "config", "user.name", "Test User")
+	writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+	commitAll(t, work, "release content")
+	runGit(t, work, "push", "origin", "refs/heads/master/release")
+
+	r := &Reader{repoURL: remote, branch: "master/release", localPath: filepath.Join(root, "cache")}
+	for _, sync := range []string{"first", "second"} {
+		if err := r.refresh(context.Background()); err != nil {
+			t.Fatalf("%s refresh: %v", sync, err)
+		}
+	}
+	if _, err := r.GetTenant("alpha"); err != nil {
+		t.Fatalf("GetTenant(alpha): %v", err)
+	}
+	if got := strings.TrimSpace(runGit(t, r.localPath, "symbolic-ref", "HEAD")); got != "refs/heads/master/release" {
+		t.Fatalf("HEAD = %q", got)
+	}
+}
+
+// Without the branch, git expands even a full ref name (refs/tags/%s,
+// refs/heads/%s, ...), so a ref literally named after it would be fetched.
+func TestRefreshRefusesRefNamedAfterTheFullBranchRef(t *testing.T) {
+	for _, decoy := range []string{
+		"refs/heads/refs/heads/main",
+		"refs/tags/refs/heads/main",
+		"refs/refs/heads/main",
+	} {
+		t.Run(decoy, func(t *testing.T) {
+			root := t.TempDir()
+			remote := filepath.Join(root, "remote.git")
+			work := filepath.Join(root, "work")
+			runGit(t, root, "init", "--bare", remote)
+			runGit(t, root, "clone", remote, work)
+			runGit(t, work, "checkout", "-b", "main")
+			runGit(t, work, "config", "user.email", "test@example.com")
+			runGit(t, work, "config", "user.name", "Test User")
+			writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+			commitAll(t, work, "branch content")
+			runGit(t, work, "push", "origin", "refs/heads/main")
+
+			r := &Reader{repoURL: remote, branch: "main", localPath: filepath.Join(root, "cache")}
+			if err := r.refresh(context.Background()); err != nil {
+				t.Fatalf("initial refresh: %v", err)
+			}
+
+			writeTenantYAML(t, work, "decoy", `tenant: {name: decoy, quotas: {}}`)
+			commitAll(t, work, "decoy content")
+			runGit(t, work, "push", "origin", "HEAD:"+decoy)
+			runGit(t, remote, "update-ref", "-d", "refs/heads/main")
+
+			if err := r.refresh(context.Background()); err == nil {
+				t.Error("refresh succeeded without the branch")
+			}
+			if _, err := r.GetTenant("decoy"); err == nil {
+				t.Errorf("the content of %s was checked out", decoy)
+			}
+		})
+	}
+}
+
+// The URL ends the FETCH_HEAD line and must not count as naming the branch.
+func TestRefreshIgnoresBranchTextInRemotePath(t *testing.T) {
+	root := t.TempDir()
+	name := "x\tbranch 'main' of mirror.git"
+	remote := filepath.Join(root, name)
+	work := filepath.Join(root, "work")
+	runGit(t, root, "init", "--bare", remote)
+	runGit(t, root, "clone", remote, work)
+	runGit(t, work, "checkout", "-b", "main")
+	runGit(t, work, "config", "user.email", "test@example.com")
+	runGit(t, work, "config", "user.name", "Test User")
+	writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+	commitAll(t, work, "branch content")
+	runGit(t, work, "push", "origin", "refs/heads/main")
+
+	r := &Reader{repoURL: remote, branch: "main", localPath: filepath.Join(root, "cache")}
+	if err := r.refresh(context.Background()); err != nil {
+		t.Fatalf("initial refresh: %v", err)
+	}
+	runGit(t, work, "push", "origin", "HEAD:refs/heads/refs/heads/main")
+	runGit(t, remote, "update-ref", "-d", "refs/heads/main")
+	if err := r.refresh(context.Background()); err == nil {
+		t.Fatal("refresh succeeded without the branch")
+	}
+}
+
+// A first clone takes the remote's object format.
+func TestRefreshSHA256Remote(t *testing.T) {
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	work := filepath.Join(root, "work")
+	runGit(t, root, "init", "--bare", "--object-format=sha256", remote)
+	runGit(t, root, "clone", remote, work)
+	runGit(t, work, "checkout", "-b", "main")
+	runGit(t, work, "config", "user.email", "test@example.com")
+	runGit(t, work, "config", "user.name", "Test User")
+	writeTenantYAML(t, work, "alpha", `tenant: {name: alpha, quotas: {}}`)
+	commitAll(t, work, "branch content")
+	runGit(t, work, "push", "origin", "refs/heads/main")
+
+	r := &Reader{repoURL: remote, branch: "main", localPath: filepath.Join(root, "cache")}
+	if err := r.refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if _, err := r.GetTenant("alpha"); err != nil {
+		t.Fatalf("GetTenant(alpha): %v", err)
+	}
+}

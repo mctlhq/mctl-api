@@ -47,7 +47,7 @@ func NewReconnecting(ctx context.Context, hostPort, namespace string) *Reconnect
 		if err != nil {
 			return nil, fmt.Errorf("temporalclient: dial %s (namespace %s): %w", hostPort, namespace, err)
 		}
-		return &Client{temporal: c}, nil
+		return &Client{temporal: c, namespace: namespace}, nil
 	})
 }
 
