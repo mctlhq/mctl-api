@@ -557,8 +557,8 @@ func (h *Handlers) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 		// Both values are caller-controlled and length-bounded by nothing but
 		// the 16 KiB body cap: clientID is a raw form value that never has to
-		// match the registry to reach this line, and client_name is not
-		// length-validated at registration either (see handleOAuthRegister).
+		// match the registry to reach this line, and a client_name stored
+		// before registration bounded it (or pre-registered) can be long.
 		// This endpoint is unauthenticated at 60 req/min/IP, so an unbounded
 		// echo would let one IP write ~1 MB/min of WARN lines. Hence
 		// truncateEchoedValue, which is what maxEchoedValueLen exists for and
@@ -772,6 +772,19 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if desc := validateOAuthRegistrationMetadata(req.ClientName, req.RedirectURIs); desc != "" {
+		oauthClientRegistrations.WithLabelValues("invalid_metadata").Inc()
+		slog.Warn("OAuth client registration rejected: metadata out of bounds",
+			append([]any{"reason", desc}, registrationCallerAttrs(r)...)...)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"error":             "invalid_client_metadata",
+			"error_description": desc,
+		})
+		return
+	}
+
 	// Registration must not mint a client for an arbitrary attacker callback.
 	// Empty clientID means only the static allowlist and RFC 8252 loopback
 	// URIs count — not some other client's previously registered URIs.
@@ -788,7 +801,8 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			shown := truncateEchoedValue(uri)
 			oauthClientRegistrations.WithLabelValues("redirect_rejected").Inc()
 			slog.Warn("OAuth client registration rejected: redirect_uri not allowed",
-				"redirect_uri", shown, "client_name", truncateEchoedValue(req.ClientName))
+				append([]any{"redirect_uri", shown, "client_name", truncateEchoedValue(req.ClientName)},
+					registrationCallerAttrs(r)...)...)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -806,7 +820,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	if limited {
 		oauthClientRegistrations.WithLabelValues("rate_limited").Inc()
 		slog.Warn("OAuth client registration rejected: too many new clients from this address",
-			"client_name", truncateEchoedValue(req.ClientName))
+			append([]any{"client_name", truncateEchoedValue(req.ClientName)}, registrationCallerAttrs(r)...)...)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Retry-After", newClientsRetryAfter)
 		w.WriteHeader(http.StatusTooManyRequests)
@@ -818,7 +832,8 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		oauthClientRegistrations.WithLabelValues("error").Inc()
-		slog.Error("OAuth client registration failed", "error", err)
+		slog.Error("OAuth client registration failed",
+			append([]any{"error", err}, registrationCallerAttrs(r)...)...)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusInternalServerError)
 		_ = json.NewEncoder(w).Encode(map[string]string{
@@ -828,22 +843,24 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Bounded on the success path too: neither client_name nor the redirect
-	// URIs are length-validated before registration succeeds, so leaving them
-	// raw here would reintroduce on success the oversized log line the
-	// rejection path now avoids. A loopback URI passes the allowlist with an
-	// arbitrary path, so redirect_uris is attacker-influenced even on success.
+	// Bounded on the success path too: client_name and redirect_uris are
+	// capped, but those caps are still longer than a log line should be.
+	// A loopback URI passes the allowlist with an arbitrary path, so
+	// redirect_uris is attacker-influenced even on success.
 	loggedURIs := make([]string, 0, len(client.RedirectURIs))
 	for _, uri := range client.RedirectURIs {
 		loggedURIs = append(loggedURIs, truncateEchoedValue(uri))
 	}
-	slog.Info("OAuth client registered", "client_id", client.ClientID, "client_name", truncateEchoedValue(client.ClientName), "redirect_uris", loggedURIs)
+	slog.Info("OAuth client registered",
+		append([]any{"client_id", client.ClientID, "client_name", truncateEchoedValue(client.ClientName), "redirect_uris", loggedURIs},
+			registrationCallerAttrs(r)...)...)
 	oauthClientRegistrations.WithLabelValues("registered").Inc()
 	// The registration is an unauthenticated write, so the durable record is
 	// what an operator reads after a spike (mctl-api#200). Only bounded,
-	// non-secret fields: the client id, a truncated name, and the count and
-	// schemes of the redirect URIs -- never the URIs themselves, whose paths
-	// and queries are caller-controlled.
+	// non-secret fields: the client id, a truncated name, and the count,
+	// schemes and hosts of the redirect URIs -- never the URIs themselves,
+	// whose paths and queries are caller-controlled. logAudit stamps the
+	// source IP and user agent onto the row.
 	h.logAudit(r, audit.Entry{
 		UserID:    audit.UserOAuthRegistration,
 		Operation: audit.OperationOAuthClientRegister,
@@ -852,6 +869,7 @@ func (h *Handlers) handleOAuthRegister(w http.ResponseWriter, r *http.Request) {
 			"client_name":         truncateEchoedValue(client.ClientName),
 			"redirect_uri_count":  strconv.Itoa(len(client.RedirectURIs)),
 			"redirect_uri_scheme": redirectSchemes(client.RedirectURIs),
+			"redirect_uri_host":   redirectHosts(client.RedirectURIs),
 		},
 		Status:    "succeeded",
 		RiskLevel: string(operations.RiskLow),

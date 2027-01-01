@@ -102,20 +102,6 @@ func TestTruncateEchoedValue(t *testing.T) {
 	}
 }
 
-func TestOAuthRegister_BoundsOversizedClientNameInLog(t *testing.T) {
-	router := NewRouter(Options{OAuthServer: newTestOAuth()})
-	name := strings.Repeat("n", maxEchoedValueLen*4)
-	rec := postRegister(router, `{"client_name":"`+name+`","redirect_uris":["https://evil.com/cb"]}`, "")
-	// client_name is unbounded in RFC 7591 just as redirect_uris is, so the
-	// rejection path must bound it too or the log line is oversized anyway.
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, want 400 body=%s", rec.Code, rec.Body.String())
-	}
-	if got := truncateEchoedValue(name); len(got) > maxEchoedValueLen+8 {
-		t.Errorf("logged client_name length = %d, want it bounded near %d", len(got), maxEchoedValueLen)
-	}
-}
-
 func TestOAuthRegister_RejectsOversizedBody(t *testing.T) {
 	router := NewRouter(Options{OAuthServer: newTestOAuth()})
 	// The body cap must reject before the decoder buffers the whole document;
@@ -288,11 +274,15 @@ func TestOAuthRegister_AuditsAndCountsRegistrations(t *testing.T) {
 	}
 	row := rows[0]
 	if row.Parameters["client_id"] != resp.ClientID || row.Parameters["client_name"] != "cli" ||
-		row.Parameters["redirect_uri_count"] != "1" || row.Parameters["redirect_uri_scheme"] != "http" {
+		row.Parameters["redirect_uri_count"] != "1" || row.Parameters["redirect_uri_scheme"] != "http" ||
+		row.Parameters["redirect_uri_host"] != "127.0.0.1" {
 		t.Errorf("audit parameters = %v", row.Parameters)
 	}
 	if row.UserID != audit.UserOAuthRegistration || row.Status != "succeeded" {
 		t.Errorf("audit row user/status = %q/%q", row.UserID, row.Status)
+	}
+	if row.ClientIP != "192.0.2.1" {
+		t.Errorf("audit client_ip = %q, want the registration source IP", row.ClientIP)
 	}
 	if b, _ := json.Marshal(row); strings.Contains(string(b), "hunter2") || strings.Contains(string(b), "127.0.0.1:9") {
 		t.Errorf("audit row leaks the redirect URI: %s", b)
