@@ -107,7 +107,7 @@ func TestOAuthRegister_NewClientsPerHour(t *testing.T) {
 // another bucket.
 func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 	var failure error
-	hosts := newProxyHosts(context.Background(), "ingress.example.test",
+	hosts := newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local",
 		func(_ context.Context, network, _ string) ([]net.IP, error) {
 			if network == "ip6" {
 				return nil, nil
@@ -243,7 +243,7 @@ func TestOAuthRegister_UnrecognisedIngressSharesABucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	var failure error
-	hosts := newProxyHosts(context.Background(), "ingress.example.test",
+	hosts := newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local",
 		func(_ context.Context, network, _ string) ([]net.IP, error) {
 			if network == "ip6" {
 				return nil, nil
@@ -295,7 +295,7 @@ func TestProxyDeclared(t *testing.T) {
 		{"  ", "", false},
 		{"10.0.0.0/99", "", true},
 		{"", ".", true},
-		{"", "ingress.example.test", true},
+		{"", "ingress.ns.svc.cluster.local", true},
 	} {
 		if got := ProxyDeclared(tc.cidrs, tc.hosts); got != tc.want {
 			t.Errorf("ProxyDeclared(%q, %q) = %v, want %v", tc.cidrs, tc.hosts, got, tc.want)
@@ -307,14 +307,14 @@ func TestProxyDeclared(t *testing.T) {
 func TestNewProxyHostsLooksUpEachNameOnce(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
-	newProxyHosts(context.Background(), "ingress.example.test, Ingress.Example.Test.,ingress.example.test,",
+	newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local, Ingress.NS.svc.Cluster.Local.,ingress.ns.svc.cluster.local,",
 		func(_ context.Context, network, host string) ([]net.IP, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			calls[network+" "+host]++
 			return nil, nil
 		}, time.Now)
-	want := map[string]int{"ip4 ingress.example.test.": 1, "ip6 ingress.example.test.": 1}
+	want := map[string]int{"ip4 ingress.ns.svc.cluster.local.": 1, "ip6 ingress.ns.svc.cluster.local.": 1}
 	if !maps.Equal(calls, want) {
 		t.Errorf("lookups = %v, want %v", calls, want)
 	}

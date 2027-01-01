@@ -342,7 +342,7 @@ func TestClientMetaIgnoresForgedLoopbackHeaders(t *testing.T) {
 		t.Errorf("wrong secret = %+v", got)
 	}
 
-	remote := httptest.NewRequest(http.MethodGet, "https://api.example.test/x", nil)
+	remote := httptest.NewRequest(http.MethodGet, "https://api.ns.svc.cluster.local/x", nil)
 	remote = remote.WithContext(real.Context())
 	accesslog.ForwardLoopback(remote)
 	if len(remote.Header) != 0 {
@@ -439,9 +439,9 @@ func TestProxyHostsLooksUpSideBySide(t *testing.T) {
 	healthy := make(chan struct{})
 	var once sync.Once
 	var held atomic.Bool
-	p := newProxyHosts(context.Background(), "slow.example.test,ingress.example.test",
+	p := newProxyHosts(context.Background(), "slow.ns.svc.cluster.local,ingress.ns.svc.cluster.local",
 		func(ctx context.Context, _, host string) ([]net.IP, error) {
-			if host == "ingress.example.test." {
+			if host == "ingress.ns.svc.cluster.local." {
 				once.Do(func() { close(healthy) })
 				return []net.IP{net.ParseIP("10.0.0.1")}, nil
 			}
@@ -466,12 +466,12 @@ func TestProxyHostsAfterAFailedLookup(t *testing.T) {
 		want string
 	}{
 		"failed":    {context.DeadlineExceeded, "lookup failed"},
-		"not found": {&net.DNSError{Err: "no such host", Name: "ingress.example.test", IsNotFound: true}, "no such host"},
+		"not found": {&net.DNSError{Err: "no such host", Name: "ingress.ns.svc.cluster.local", IsNotFound: true}, "no such host"},
 	} {
 		var logs bytes.Buffer
 		prev := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-		p := newProxyHosts(context.Background(), "ingress.example.test",
+		p := newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local",
 			func(context.Context, string, string) ([]net.IP, error) { return nil, c.err }, time.Now)
 		p.refresh(context.Background())
 		slog.SetDefault(prev)
@@ -485,7 +485,7 @@ func TestProxyHostsAfterAFailedLookup(t *testing.T) {
 func TestProxyHostsAsksAgainAfterOneFailure(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
-	p := newProxyHosts(context.Background(), "ingress.example.test",
+	p := newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local",
 		func(_ context.Context, network, _ string) ([]net.IP, error) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -504,14 +504,14 @@ func TestProxyHostsAsksAgainAfterOneFailure(t *testing.T) {
 func TestProxyHostsLooksUpRootedNames(t *testing.T) {
 	var mu sync.Mutex
 	seen := map[string]bool{}
-	newProxyHosts(context.Background(), "ingress.ns, ingress.example.test.",
+	newProxyHosts(context.Background(), "other.ns.svc.cluster.local, ingress.ns.svc.cluster.local.",
 		func(_ context.Context, _, host string) ([]net.IP, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			seen[host] = true
 			return nil, nil
 		}, time.Now)
-	want := map[string]bool{"ingress.ns.": true, "ingress.example.test.": true}
+	want := map[string]bool{"other.ns.svc.cluster.local.": true, "ingress.ns.svc.cluster.local.": true}
 	if !reflect.DeepEqual(seen, want) {
 		t.Errorf("looked up %v, want %v", seen, want)
 	}
@@ -521,7 +521,7 @@ func TestProxyHosts(t *testing.T) {
 	now := time.Unix(1000, 0)
 	answer, failure := []net.IP{net.ParseIP("10.0.0.1")}, error(nil)
 	answer6, failure6 := []net.IP{net.ParseIP("fd00::1")}, error(nil)
-	p := newProxyHosts(context.Background(), "ingress.example.test",
+	p := newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local",
 		func(_ context.Context, network, _ string) ([]net.IP, error) {
 			if network == "ip6" {
 				return answer6, failure6

@@ -67,8 +67,8 @@ const (
 	proxyHostsMaxAge = 30 * time.Second
 )
 
-// ProxyHosts is the set of addresses behind one or more DNS names (a headless
-// Service of the ingress), kept current by Run.
+// ProxyHosts is the set of addresses behind one or more cluster Services (the
+// ingress's headless one), kept current by Run.
 type ProxyHosts struct {
 	positions map[string]int // name -> 1-based place in the setting
 	names     []string
@@ -96,8 +96,8 @@ type proxyHostEntry struct {
 	failed bool
 }
 
-// NewProxyHosts parses a comma-separated list of fully qualified DNS names
-// and resolves them once. An entry that is not a DNS name is logged and left
+// NewProxyHosts parses a comma-separated list of cluster Service names
+// and resolves them once. An entry that is not one is logged and left
 // out. A list with no name yields nil, which trusts nothing.
 //
 // Every name is looked up rooted (with a trailing dot). With the resolver's
@@ -118,10 +118,9 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 		if n = strings.TrimSpace(n); n == "" {
 			continue
 		}
-		// The resolver refuses such a name itself, without asking anyone,
-		// and reports "not found", which would read as an answer.
-		if !isDNSName(n) {
-			slog.Error("TRUSTED_PROXY_HOSTS entry is not a fully qualified DNS name and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "position", i+1)
+		// Anything else is never looked up.
+		if !isClusterServiceName(n) {
+			slog.Error("TRUSTED_PROXY_HOSTS entry is not a cluster Service name (name.namespace.svc.cluster.local) and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "position", i+1)
 			continue
 		}
 		// DNS names are case-insensitive.
@@ -132,7 +131,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	}
 	if len(names) == 0 {
 		if strings.TrimSpace(raw) != "" {
-			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no fully qualified DNS name; no proxy is trusted by name")
+			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no cluster Service name; no proxy is trusted by name")
 		}
 		return nil
 	}
@@ -141,37 +140,35 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	return p
 }
 
-// isDNSName reports whether s is a fully qualified name the Go resolver would
-// send a query for: at least two labels, so that a dotless token pasted into
-// the setting is never sent to a name server, each of
-// 1 to 63 letters, digits, "_" or "-" with no "-" at either end, 253 characters
-// in all, not counting a trailing dot, not digits and dots alone, and not under
-// ".onion", which the resolver never asks about.
-func isDNSName(s string) bool {
-	s = strings.TrimSuffix(s, ".")
-	if len(s) > 253 || strings.HasSuffix(strings.ToLower(s), ".onion") {
+// clusterSuffix ends the name of every Service in the cluster.
+const clusterSuffix = ".svc.cluster.local"
+
+// isClusterServiceName reports whether s is the full name of a Service in this
+// cluster ("name.namespace.svc.cluster.local", with or without the trailing
+// dot). The setting is for the ingress's headless Service, and accepting
+// nothing else keeps a value pasted into it by mistake, such as a token, from
+// being sent to an outside name server as a query. Labels are 1 to 63 letters,
+// digits, "_" or "-" with no "-" at either end, 253 characters in all.
+func isClusterServiceName(s string) bool {
+	s = strings.ToLower(strings.TrimSuffix(s, "."))
+	if len(s) > 253 || !strings.HasSuffix(s, clusterSuffix) {
 		return false
 	}
-	labels := strings.Split(s, ".")
+	labels := strings.Split(strings.TrimSuffix(s, clusterSuffix), ".")
 	if len(labels) < 2 {
 		return false
 	}
-	numeric := true
 	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
 		for _, c := range []byte(label) {
-			switch {
-			case c >= '0' && c <= '9':
-			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '-':
-				numeric = false
-			default:
+			if (c < '0' || c > '9') && (c < 'a' || c > 'z') && c != '_' && c != '-' {
 				return false
 			}
 		}
 	}
-	return !numeric
+	return true
 }
 
 // Run refreshes the addresses until ctx is done.

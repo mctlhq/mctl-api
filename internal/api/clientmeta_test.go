@@ -266,7 +266,7 @@ func TestKeyByTrustedIP_FallsBackToPeer(t *testing.T) {
 // A DNS answer names no interface, so a link-local address is not the named
 // ingress, neither as the peer nor as a forwarded entry.
 func TestClientIP_LinkLocalIsNotTrustedByName(t *testing.T) {
-	hosts := newProxyHosts(context.Background(), "ingress.example.test",
+	hosts := newProxyHosts(context.Background(), "ingress.ns.svc.cluster.local",
 		func(context.Context, string, string) ([]net.IP, error) {
 			return []net.IP{mustIP("fe80::9"), mustIP("10.0.0.9")}, nil
 		}, time.Now)
@@ -321,7 +321,7 @@ func TestParseTrustedProxyCIDRsMappedAddress(t *testing.T) {
 
 // A token pasted into the host setting is a well-formed name.
 func TestProxyHostNamesAreNotLogged(t *testing.T) {
-	const raw = "svc-example.name"
+	const raw = "svc-example.ns.svc.cluster.local"
 	var logs bytes.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
@@ -353,12 +353,12 @@ func TestParseTrustedProxyCIDRsRefusesAValueWithNothingInIt(t *testing.T) {
 	}
 }
 
-// The resolver refuses a name that is none with "not found", without asking
-// anyone. Such a name is never looked up.
-func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
+// Only a cluster Service name is ever looked up.
+func TestNewProxyHostsRefusesWhatIsNoClusterServiceName(t *testing.T) {
 	long := strings.Repeat("a", 64)
 	for _, raw := range []string{
-		"svc-example-secret", "ingress", "ingress.", "bad name.example", "10.0.0.1", "10.0.0.0/24", "::1", "fe80::9%eth0",
+		"svc-example-secret", "svc-example.name", "ingress.example", "ingress", "ingress.",
+		"svc.cluster.local", "ns.svc.cluster.local", "a.ns.svc.cluster.local.example", "-a.ns.svc.cluster.local", "bad name.example", "10.0.0.1", "10.0.0.0/24", "::1", "fe80::9%eth0",
 		"http://ingress.example", "ingress.example:80", "-a.example", "a-.example",
 		"a..example", "a.example..", ".", ",", "ингресс.example", long + ".example", "ingress.onion", "Ingress.ONION.",
 		strings.Repeat("a.", 127) + "a",
@@ -379,8 +379,8 @@ func TestNewProxyHostsRefusesWhatIsNoDNSName(t *testing.T) {
 			t.Errorf("%q: logs = %s", raw, logs.String())
 		}
 	}
-	for _, name := range []string{"ingress.example", "traefik-headless.traefik.svc.cluster.local.", "_a.Example", "1.a"} {
-		if !isDNSName(name) {
+	for _, name := range []string{"traefik-headless.traefik.svc.cluster.local.", "_a.NS.SVC.Cluster.Local", "1.a.svc.cluster.local"} {
+		if !isClusterServiceName(name) {
 			t.Errorf("%q refused", name)
 		}
 	}
