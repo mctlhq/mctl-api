@@ -189,7 +189,7 @@ func newClientLimitKey(r *http.Request, behindProxy bool) (key string, ok bool) 
 func (h *Handlers) registerDynamicClient(r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
 	var admit func() bool
 	var slot uint64 // zero while none is taken
-	key, counted := newClientLimitKey(r, h.opts.proxyTrust().declared())
+	key, counted := newClientLimitKey(r, h.opts.proxyDeclared())
 	if counted {
 		if h.newClients.full(key) && h.opts.OAuthServer.DynamicClientMissing(r.Context(), name, redirectURIs) {
 			return client, true, nil

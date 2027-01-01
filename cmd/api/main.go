@@ -1757,6 +1757,7 @@ func main() {
 		OAuthRegistrationToken:      cfg.OAuthRegistrationToken,
 		TrustedProxyCIDRs:           trustedProxies,
 		TrustedProxyHosts:           trustedProxyHosts,
+		ProxyDeclared:               mctlapi.ProxyDeclared(cfg.TrustedProxyCIDRs, cfg.TrustedProxyHosts),
 		TrustedEdgeCIDRs:            trustedEdge,
 	}
 	connect.apply(&options)

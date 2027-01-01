@@ -19,6 +19,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,9 +37,18 @@ func (o Options) proxyTrust() ProxyTrust {
 	return ProxyTrust{CIDRs: o.TrustedProxyCIDRs, Hosts: o.TrustedProxyHosts, Edge: o.TrustedEdgeCIDRs}
 }
 
-// declared reports whether any proxy is configured, whether or not it is
-// currently recognised.
-func (t ProxyTrust) declared() bool { return len(t.CIDRs) > 0 || t.Hosts != nil }
+// ProxyDeclared reports whether the deployment's proxy settings say there is a
+// proxy in front, from their raw values: a value that does not parse still
+// says so.
+func ProxyDeclared(rawCIDRs, rawHosts string) bool {
+	return strings.TrimSpace(rawCIDRs) != "" || strings.TrimSpace(rawHosts) != ""
+}
+
+// proxyDeclared is whether a proxy is configured, whether or not it is
+// currently recognised or its setting could be read.
+func (o Options) proxyDeclared() bool {
+	return o.ProxyDeclared || len(o.TrustedProxyCIDRs) > 0 || o.TrustedProxyHosts != nil
+}
 
 func (t ProxyTrust) isProxy(ip net.IP) bool {
 	return ipIn(t.CIDRs, ip) || t.Hosts.Contains(ip)
@@ -94,10 +104,16 @@ func NewProxyHosts(ctx context.Context, raw string) *ProxyHosts {
 }
 
 func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func() time.Time) *ProxyHosts {
+	// One lookup worker per name: two for the same one could finish out of
+	// order and put an older answer back.
 	var names []string
 	for _, n := range strings.Split(raw, ",") {
-		if n = strings.TrimSuffix(strings.TrimSpace(n), "."); n != "" {
-			names = append(names, n+".")
+		if n = strings.TrimSpace(n); n == "" {
+			continue
+		}
+		// DNS names are case-insensitive.
+		if n = strings.ToLower(strings.TrimSuffix(n, ".")) + "."; !slices.Contains(names, n) {
+			names = append(names, n)
 		}
 	}
 	if len(names) == 0 {

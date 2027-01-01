@@ -19,10 +19,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -260,6 +262,7 @@ func TestOAuthRegister_UnrecognisedIngressSharesABucket(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newLimitedHandlers(clientstoretest.New())
 			h.opts.TrustedProxyCIDRs, h.opts.TrustedProxyHosts = opts.TrustedProxyCIDRs, opts.TrustedProxyHosts
+			h.opts.ProxyDeclared = opts.ProxyDeclared
 			for i := range newClientsPerHourUnidentified {
 				if code := register(h, opts.proxyTrust(), remote, 20000+i); code != http.StatusCreated {
 					t.Fatalf("new client %d: status = %d, want 201", i+1, code)
@@ -271,6 +274,8 @@ func TestOAuthRegister_UnrecognisedIngressSharesABucket(t *testing.T) {
 		})
 	}
 	named := Options{TrustedProxyHosts: hosts}
+	// A setting nothing could be read from still declares a proxy.
+	check("unreadable setting", Options{ProxyDeclared: ProxyDeclared("10.0.0.0/99", "")}, "10.0.0.2")
 	// The names are confirmed, and the request still comes from a pod that
 	// replaced the ingress since the last lookup.
 	check("replaced pod", named, "10.0.0.10")
@@ -279,6 +284,40 @@ func TestOAuthRegister_UnrecognisedIngressSharesABucket(t *testing.T) {
 	hosts.refresh(context.Background())
 	check("failed lookup", named, "10.0.0.9")
 	check("loopback proxy", named, "127.0.0.1")
+}
+
+func TestProxyDeclared(t *testing.T) {
+	for _, tc := range []struct {
+		cidrs, hosts string
+		want         bool
+	}{
+		{"", "", false},
+		{"  ", "", false},
+		{"10.0.0.0/99", "", true},
+		{"", ".", true},
+		{"", "ingress.example.test", true},
+	} {
+		if got := ProxyDeclared(tc.cidrs, tc.hosts); got != tc.want {
+			t.Errorf("ProxyDeclared(%q, %q) = %v, want %v", tc.cidrs, tc.hosts, got, tc.want)
+		}
+	}
+}
+
+// One name written several ways is looked up by one worker per family.
+func TestNewProxyHostsLooksUpEachNameOnce(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	newProxyHosts(context.Background(), "ingress.example.test, Ingress.Example.Test.,ingress.example.test,",
+		func(_ context.Context, network, host string) ([]net.IP, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls[network+" "+host]++
+			return nil, nil
+		}, time.Now)
+	want := map[string]int{"ip4 ingress.example.test.": 1, "ip6 ingress.example.test.": 1}
+	if !maps.Equal(calls, want) {
+		t.Errorf("lookups = %v, want %v", calls, want)
+	}
 }
 
 // A platform that registers the same client for each of its users, from one

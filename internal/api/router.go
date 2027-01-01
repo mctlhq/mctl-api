@@ -513,6 +513,9 @@ type Options struct {
 	// TrustedProxyHosts follows the addresses of the ingress by DNS name, for
 	// an ingress whose pod addresses change. Nil trusts only the CIDRs.
 	TrustedProxyHosts *ProxyHosts
+	// ProxyDeclared says a proxy setting was given (see ProxyDeclared), even
+	// when nothing usable could be read from it.
+	ProxyDeclared bool
 	// TrustedEdgeCIDRs are the CDN's ranges. Cf-Connecting-Ip is used only for
 	// a request the ingress received from one of them. Empty never reads it.
 	TrustedEdgeCIDRs []*net.IPNet
