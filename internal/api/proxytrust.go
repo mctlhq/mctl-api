@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -36,6 +35,10 @@ type ProxyTrust struct {
 func (o Options) proxyTrust() ProxyTrust {
 	return ProxyTrust{CIDRs: o.TrustedProxyCIDRs, Hosts: o.TrustedProxyHosts, Edge: o.TrustedEdgeCIDRs}
 }
+
+// declared reports whether any proxy is configured, whether or not it is
+// currently recognised.
+func (t ProxyTrust) declared() bool { return len(t.CIDRs) > 0 || t.Hosts != nil }
 
 func (t ProxyTrust) isProxy(ip net.IP) bool {
 	return ipIn(t.CIDRs, ip) || t.Hosts.Contains(ip)
@@ -133,7 +136,7 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 // trusted: a pod address can be given to another pod, which could then write
 // the forwarding headers itself. Until a lookup succeeds, a request through
 // that ingress is attributed to the ingress pod, as with no trusted proxy, the
-// failure is logged, and Unconfirmed bounds new OAuth clients. Lookups run side by side, so one that hangs does not
+// failure is logged. Lookups run side by side, so one that hangs does not
 // delay the others.
 func (p *ProxyHosts) refresh(ctx context.Context) {
 	var wg sync.WaitGroup
@@ -195,44 +198,6 @@ func (p *ProxyHosts) answeredEmpty(name string) bool {
 		}
 	}
 	return true
-}
-
-// snapshot is a copy that neither a later refresh nor the passing of time
-// changes. An entry is replaced, never modified, so a shallow copy will do.
-func (p *ProxyHosts) snapshot() *ProxyHosts {
-	if p == nil {
-		return nil
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	now := p.now()
-	return &ProxyHosts{names: p.names, now: func() time.Time { return now }, entries: maps.Clone(p.entries)}
-}
-
-// Unconfirmed reports whether the addresses of some name are not all known: a
-// lookup failed or is older than proxyHostsMaxAge, or the name has no address.
-// Traffic through that ingress may then not be recognised as proxied. Without
-// names there is nothing to confirm.
-func (p *ProxyHosts) Unconfirmed() bool {
-	if p == nil {
-		return false
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, name := range p.names {
-		addresses := 0
-		for _, network := range proxyFamilies {
-			e := p.entries[proxyHostKey{name, network}]
-			if e.failed || p.now().Sub(e.seenAt) > proxyHostsMaxAge {
-				return true
-			}
-			addresses += len(e.ips)
-		}
-		if addresses == 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // Contains reports whether ip is a current address of one of the names.

@@ -187,8 +187,9 @@ func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 		}()
 		store := clientstoretest.New()
 		limited := newLimitedHandlers(store)
+		limited.opts.TrustedProxyHosts = hosts
 		h := clientMetaMiddleware(trust)(http.HandlerFunc(limited.handleOAuthRegister))
-		for i := range newClientsPerHourUnconfirmed {
+		for i := range newClientsPerHourUnidentified {
 			if code := do(h, fmt.Sprintf("198.51.100.%d", i%200), "", cliRegistration(20000+i)); code != http.StatusCreated {
 				t.Fatalf("new client %d: status = %d, want 201", i+1, code)
 			}
@@ -199,8 +200,8 @@ func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 		if code := do(h, other, "", cliRegistration(20000)); code != http.StatusCreated {
 			t.Errorf("repeat of a stored client: status = %d, want 201", code)
 		}
-		if store.Len() != newClientsPerHourUnconfirmed {
-			t.Errorf("stored clients = %d, want %d", store.Len(), newClientsPerHourUnconfirmed)
+		if store.Len() != newClientsPerHourUnidentified {
+			t.Errorf("stored clients = %d, want %d", store.Len(), newClientsPerHourUnidentified)
 		}
 
 		// Confirmed again, the client the edge saw has its own bucket.
@@ -230,85 +231,54 @@ func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 	})
 }
 
-// An ingress followed by name can be on loopback, and is then as unable to
-// identify a caller as a private one while its name does not resolve.
-func TestNewClientLimitKey_UnconfirmedProxy(t *testing.T) {
+// Behind a declared proxy an address that identifies no caller is an ingress
+// not recognised (a failed or outdated lookup, a replaced pod, a stale range)
+// or an in-cluster peer. Those registrations share one bounded bucket; with no
+// proxy declared they are not counted.
+func TestOAuthRegister_UnrecognisedIngressSharesABucket(t *testing.T) {
+	ranges, err := ParseTrustedProxyCIDRs("10.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var failure error
 	hosts := newProxyHosts(context.Background(), "ingress.example.test",
 		func(_ context.Context, network, _ string) ([]net.IP, error) {
 			if network == "ip6" {
 				return nil, nil
 			}
-			return []net.IP{net.ParseIP("127.0.0.1")}, failure
+			return []net.IP{net.ParseIP("10.0.0.9")}, failure
 		}, time.Now)
-	keyFor := func(remote string, after func()) string {
-		var key string
-		req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
+	register := func(h *Handlers, trust ProxyTrust, remote string, port int) int {
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(cliRegistration(port)))
 		req.RemoteAddr = net.JoinHostPort(remote, "1234")
 		req.Header.Set("X-Forwarded-For", "198.51.100.7")
-		clientMetaMiddleware(ProxyTrust{Hosts: hosts})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-			after()
-			key, _ = newClientLimitKey(r)
-		})).ServeHTTP(httptest.NewRecorder(), req)
-		return key
+		rec := httptest.NewRecorder()
+		clientMetaMiddleware(trust)(http.HandlerFunc(h.handleOAuthRegister)).ServeHTTP(rec, req)
+		return rec.Code
 	}
-	refresh := func(err error) {
-		failure = err
-		hosts.refresh(context.Background())
-	}
-
-	refresh(context.DeadlineExceeded)
-	for _, remote := range []string{"127.0.0.1", "::1", "10.0.0.9", "fd00::9", "100.64.0.9", "169.254.0.9"} {
-		if got := keyFor(remote, func() {}); got != unconfirmedProxyKey {
-			t.Errorf("unconfirmed, %s: key = %q, want the shared bucket", remote, got)
-		}
-	}
-	// The address was resolved during the failure: a recovery before the
-	// limit is applied does not make it a caller's own.
-	if got := keyFor("127.0.0.1", func() { refresh(nil) }); got != unconfirmedProxyKey {
-		t.Errorf("recovered mid-request: key = %q, want the shared bucket", got)
-	}
-	// And the other way round: resolved as proxied, a later failure changes
-	// nothing.
-	if got := keyFor("127.0.0.1", func() { refresh(context.DeadlineExceeded) }); got != "198.51.100.7" {
-		t.Errorf("failed mid-request: key = %q, want the forwarded client", got)
-	}
-}
-
-// The address and whether every name was confirmed are read at one instant:
-// an answer that ages out in between does not split them.
-func TestClientMetaMiddleware_JudgesProxyAtOneInstant(t *testing.T) {
-	start := time.Now()
-	readings := 0
-	expiring := false
-	hosts := newProxyHosts(context.Background(), "ingress.example.test",
-		func(_ context.Context, network, _ string) ([]net.IP, error) {
-			if network == "ip6" {
-				return nil, nil
+	check := func(name string, opts Options, remote string) {
+		t.Run(name, func(t *testing.T) {
+			h := newLimitedHandlers(clientstoretest.New())
+			h.opts.TrustedProxyCIDRs, h.opts.TrustedProxyHosts = opts.TrustedProxyCIDRs, opts.TrustedProxyHosts
+			for i := range newClientsPerHourUnidentified {
+				if code := register(h, opts.proxyTrust(), remote, 20000+i); code != http.StatusCreated {
+					t.Fatalf("new client %d: status = %d, want 201", i+1, code)
+				}
 			}
-			return []net.IP{net.ParseIP("10.0.0.9")}, nil
-		}, func() time.Time {
-			if !expiring {
-				return start
+			if code := register(h, opts.proxyTrust(), remote, 30000); code != http.StatusTooManyRequests {
+				t.Errorf("over the shared limit: status = %d, want 429", code)
 			}
-			if readings++; readings == 1 {
-				return start
-			}
-			return start.Add(2 * proxyHostsMaxAge)
 		})
-	expiring = true
-
-	req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
-	req.RemoteAddr = "10.0.0.9:1234"
-	req.Header.Set("X-Forwarded-For", "198.51.100.7")
-	clientMetaMiddleware(ProxyTrust{Hosts: hosts})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		if m, _ := ClientMetaFromContext(r.Context()); m.IP != "198.51.100.7" {
-			t.Errorf("client = %q, want the forwarded one", m.IP)
-		}
-		if proxyUnconfirmed(r.Context()) {
-			t.Error("unconfirmed, but the address was resolved through a confirmed proxy")
-		}
-	})).ServeHTTP(httptest.NewRecorder(), req)
+	}
+	named := Options{TrustedProxyHosts: hosts}
+	// The names are confirmed, and the request still comes from a pod that
+	// replaced the ingress since the last lookup.
+	check("replaced pod", named, "10.0.0.10")
+	check("stale range", Options{TrustedProxyCIDRs: ranges}, "10.0.0.2")
+	failure = context.DeadlineExceeded
+	hosts.refresh(context.Background())
+	check("failed lookup", named, "10.0.0.9")
+	check("loopback proxy", named, "127.0.0.1")
 }
 
 // A platform that registers the same client for each of its users, from one
@@ -533,9 +503,17 @@ func TestNewClientLimitKey(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
 		req.RemoteAddr = net.JoinHostPort(tc.remote, "1234")
-		got, ok := newClientLimitKey(req)
+		got, ok := newClientLimitKey(req, false)
 		if got != tc.want || ok != (tc.want != "") {
 			t.Errorf("newClientLimitKey(%s) = %q, %v; want %q", tc.remote, got, ok, tc.want)
+		}
+		// Behind a proxy the ones that identify no caller share a bucket.
+		want := tc.want
+		if want == "" {
+			want = unidentifiedKey
+		}
+		if got, ok := newClientLimitKey(req, true); got != want || !ok {
+			t.Errorf("behind a proxy, newClientLimitKey(%s) = %q, %v; want %q", tc.remote, got, ok, want)
 		}
 	}
 }

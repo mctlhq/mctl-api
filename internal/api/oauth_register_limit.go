@@ -35,20 +35,19 @@ import (
 // connectors from few addresses.
 const newClientsPerHour = 60
 
-// newClientsPerHourUnconfirmed caps the one bucket that stands in for all
-// callers who cannot be told apart because a trusted proxy name is
-// unconfirmed (see newClientLimitKey). It is shared, so it is larger than one
-// caller's.
-const newClientsPerHourUnconfirmed = 5 * newClientsPerHour
+// newClientsPerHourUnidentified caps the one bucket that stands in for all
+// callers who cannot be told apart behind a proxy (see newClientLimitKey). It
+// is shared, so it is larger than one caller's.
+const newClientsPerHourUnidentified = 5 * newClientsPerHour
 
-// unconfirmedProxyKey is that bucket. It is not an address, so it cannot
-// collide with a caller's.
-const unconfirmedProxyKey = "unconfirmed-proxy"
+// unidentifiedKey is that bucket. It is not an address, so it cannot collide
+// with a caller's.
+const unidentifiedKey = "unidentified"
 
 // newClientLimit is the number of slots of key.
 func newClientLimit(key string) int {
-	if key == unconfirmedProxyKey {
-		return newClientsPerHourUnconfirmed
+	if key == unidentifiedKey {
+		return newClientsPerHourUnidentified
 	}
 	return newClientsPerHour
 }
@@ -142,26 +141,30 @@ func (l *newClientLimiter) keep(key string, slots []newClientSlot) []newClientSl
 var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net.CIDRMask(10, 32)}
 
 // newClientLimitKey returns the bucket r's new registrations count against.
-// ok is false when the address does not identify one caller: a private,
-// shared, loopback or unparseable address is an in-cluster peer or an ingress that is
-// not a trusted proxy, and an hourly budget shared by everyone behind it would
-// let one caller lock the others out for an hour. The per-minute limit still
-// covers those requests. An IPv6 caller is counted by /64, the smallest block
-// normally assigned to one subscriber.
+// ok is false when they count against none. A private, shared, loopback,
+// link-local or unparseable address does not identify one caller: it is an
+// in-cluster peer or an ingress that is not recognised as a proxy. An IPv6
+// caller is counted by /64, the smallest block normally assigned to one
+// subscriber.
 //
-// The exception is such an address while a trusted proxy name was unconfirmed
-// when it was resolved: it may then be the ingress itself, with every public
-// caller behind it, so those registrations count against one bounded bucket
-// instead of against nothing.
-func newClientLimitKey(r *http.Request) (key string, ok bool) {
+// With no proxy declared, such an address is not counted: every caller may be
+// behind it, and an hourly budget shared by all of them would let one lock the
+// others out for an hour. The per-minute limit still covers those requests.
+//
+// With a proxy declared (behindProxy), callers are expected to arrive with
+// their own addresses, and one that does not may be any public caller behind
+// an ingress the configuration does not recognise yet or any more: a failed
+// or not yet repeated lookup, a replaced pod, a stale range. Those count
+// against one bounded bucket instead of against nothing.
+func newClientLimitKey(r *http.Request, behindProxy bool) (key string, ok bool) {
 	addr, err := keyByTrustedIP(r)
 	if err != nil {
 		return "", false
 	}
 	ip := net.ParseIP(addr)
 	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
-		if proxyUnconfirmed(r.Context()) {
-			return unconfirmedProxyKey, true
+		if behindProxy {
+			return unidentifiedKey, true
 		}
 		return "", false
 	}
@@ -186,7 +189,7 @@ func newClientLimitKey(r *http.Request) (key string, ok bool) {
 func (h *Handlers) registerDynamicClient(r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
 	var admit func() bool
 	var slot uint64 // zero while none is taken
-	key, counted := newClientLimitKey(r)
+	key, counted := newClientLimitKey(r, h.opts.proxyTrust().declared())
 	if counted {
 		if h.newClients.full(key) && h.opts.OAuthServer.DynamicClientMissing(r.Context(), name, redirectURIs) {
 			return client, true, nil

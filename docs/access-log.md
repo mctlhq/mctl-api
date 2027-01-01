@@ -47,13 +47,15 @@ record of its `POST /mcp`.
 
 While the ingress name does not resolve, no forwarding header is believed
 through it: the recorded client is the ingress pod and per-IP rate limits are
-shared by everyone behind that pod. A private, shared, loopback or link-local
-address identifies no caller, so while any configured name is unconfirmed (a
-lookup failed, or it has no address) new OAuth clients from such addresses
-count against one
-bucket of 300 per hour per process, instead of 60 per client. A repeat of a
-stored client does not count. The failure is logged as
+shared by everyone behind that pod. The failure is logged as
 `trusted proxy lookup failed`.
+
+A private, shared, loopback or link-local address identifies no caller. With a
+proxy declared (`TRUSTED_PROXY_HOSTS` or `TRUSTED_PROXY_CIDRS`), new OAuth
+clients from such addresses count against one bucket of 300 per hour per
+process, instead of 60 per client: the ingress may be unrecognised (a failed
+or outdated lookup, a replaced pod, a stale range). A repeat of a stored
+client does not count. With no proxy declared they have no hourly limit.
 
 `X-Forwarded-For` is read from the right. An entry that is not an IP address
 ends the walk, and the proxy is then recorded. An address in both

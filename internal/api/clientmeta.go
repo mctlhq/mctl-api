@@ -65,23 +65,9 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 	return out, nil
 }
 
-// proxyUnconfirmedKey marks a request whose address was resolved while some
-// trusted proxy name was unconfirmed.
-type proxyUnconfirmedKey struct{}
-
-func proxyUnconfirmed(ctx context.Context) bool {
-	v, _ := ctx.Value(proxyUnconfirmedKey{}).(bool)
-	return v
-}
-
 func clientMetaMiddleware(trust ProxyTrust) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// One view of the proxy names for the whole request: a refresh
-			// must not change what is known between resolving the address
-			// and judging it.
-			trust := trust
-			trust.Hosts = trust.Hosts.snapshot()
 			var meta ClientMeta
 			if fwd, ok := accesslog.Forwarded(r); ok && isLoopbackRemote(r) {
 				// An MCP tool's loopback call: the origin is the outer
@@ -94,11 +80,7 @@ func clientMetaMiddleware(trust ProxyTrust) func(http.Handler) http.Handler {
 					RequestID: accesslog.SafeRequestID(withoutCredential(r, middleware.GetReqID(r.Context()))),
 				}
 			}
-			ctx := accesslog.WithClientMeta(r.Context(), meta)
-			if trust.Hosts.Unconfirmed() {
-				ctx = context.WithValue(ctx, proxyUnconfirmedKey{}, true)
-			}
-			next.ServeHTTP(w, r.WithContext(ctx))
+			next.ServeHTTP(w, r.WithContext(accesslog.WithClientMeta(r.Context(), meta)))
 		})
 	}
 }

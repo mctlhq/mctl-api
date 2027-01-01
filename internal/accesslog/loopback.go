@@ -36,8 +36,8 @@ var loopbackSecret = rand.Text()
 
 // ForwardLoopback stamps req with the client meta of its context. A request
 // whose target is not loopback is left alone, so the secret never leaves the
-// process, and so is one that followed a redirect to another host or port,
-// where something other than this API may be listening.
+// process, and so is one that followed a redirect to another scheme, host or
+// port, where something other than this API may be listening.
 func ForwardLoopback(req *http.Request) {
 	m, ok := ClientMetaFrom(req.Context())
 	if !ok || !isLoopbackHost(req.URL.Hostname()) || redirectedAway(req) {
@@ -50,7 +50,8 @@ func ForwardLoopback(req *http.Request) {
 }
 
 // redirectedAway reports whether req is a redirect that no longer goes to the
-// host and port of the request first sent, or whose origin cannot be told.
+// scheme, host and port of the request first sent, or whose origin cannot be
+// told.
 func redirectedAway(req *http.Request) bool {
 	first := req
 	for first.Response != nil {
@@ -58,7 +59,7 @@ func redirectedAway(req *http.Request) bool {
 			return true
 		}
 	}
-	return first.URL.Host != req.URL.Host
+	return first.URL.Scheme != req.URL.Scheme || first.URL.Host != req.URL.Host
 }
 
 // Forwarded returns the client meta ForwardLoopback put on r. The caller must

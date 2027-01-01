@@ -18,6 +18,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"testing"
 )
 
@@ -32,15 +34,18 @@ func (stampingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // A redirect keeps the caller's meta only while it stays on the host and port
 // first asked: another loopback port may be something other than this API.
 func TestForwardLoopback_Redirect(t *testing.T) {
+	// The handlers run on server goroutines.
+	var mu sync.Mutex
 	var stamped []bool
 	record := func(r *http.Request) {
 		_, ok := Forwarded(r)
+		mu.Lock()
+		defer mu.Unlock()
 		stamped = append(stamped, ok)
 	}
 	other := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { record(r) }))
 	defer other.Close()
-	var api *httptest.Server
-	api = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		record(r)
 		switch r.URL.Path {
 		case "/same":
@@ -60,7 +65,9 @@ func TestForwardLoopback_Redirect(t *testing.T) {
 		{api.URL + "/same", []bool{true, true}},
 		{api.URL + "/away", []bool{true, false}},
 	} {
+		mu.Lock()
 		stamped = nil
+		mu.Unlock()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, tc.url, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -70,8 +77,27 @@ func TestForwardLoopback_Redirect(t *testing.T) {
 			t.Fatal(err)
 		}
 		_ = resp.Body.Close()
-		if len(stamped) != len(tc.want) || stamped[0] != tc.want[0] || stamped[1] != tc.want[1] {
+		mu.Lock()
+		if !slices.Equal(stamped, tc.want) {
 			t.Errorf("%s: stamped = %v, want %v", tc.url, stamped, tc.want)
+		}
+		mu.Unlock()
+	}
+}
+
+// The same host and port under another scheme is another listener to the
+// client, so it is not stamped either.
+func TestRedirectedAway(t *testing.T) {
+	first := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8080/a", nil)
+	for url, want := range map[string]bool{
+		"http://127.0.0.1:8080/b":  false,
+		"https://127.0.0.1:8080/b": true,
+		"http://127.0.0.1:8081/b":  true,
+	} {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.Response = &http.Response{Request: first}
+		if got := redirectedAway(req); got != want {
+			t.Errorf("redirectedAway(%s) = %v, want %v", url, got, want)
 		}
 	}
 }
