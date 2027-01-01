@@ -393,6 +393,18 @@ func TestClientMetaNeverRepeatsTheCredential(t *testing.T) {
 	}
 }
 
+// The header is secret however the scheme is written, and however short the
+// credential is: a refused request is logged too.
+func TestClientMetaRedactsAnyAuthorizationValue(t *testing.T) {
+	for _, header := range []string{"bearer s3cr3t-value", "BEARER  s3cr3t-value", "token\ts3cr3t-value", "s3cr3t-value", "Bearer s3", "s3"} {
+		req := httptest.NewRequest(http.MethodGet, "/x", nil)
+		req.Header.Set("Authorization", header)
+		if got := withoutCredential(req, "client s3cr3t-value"); got != "redacted" {
+			t.Errorf("%q: got %q", header, got)
+		}
+	}
+}
+
 // A credential the request did not authenticate with is just as secret. The
 // values are built here so that no scanner reads them as real ones.
 func TestClientMetaRedactsCredentialShapes(t *testing.T) {

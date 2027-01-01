@@ -94,7 +94,8 @@ type proxyHostEntry struct {
 }
 
 // NewProxyHosts parses a comma-separated list of fully qualified DNS names
-// and resolves them once. An empty list yields nil, which trusts nothing.
+// and resolves them once. An entry that is not a DNS name is logged and left
+// out. A list with no name yields nil, which trusts nothing.
 //
 // Every name is looked up rooted (with a trailing dot). With the resolver's
 // search list, a failure on the candidate that does exist can be reported as
@@ -111,12 +112,21 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 		if n = strings.TrimSpace(n); n == "" {
 			continue
 		}
+		// The resolver refuses such a name itself, without asking anyone,
+		// and reports "not found", which would read as an answer.
+		if !isDNSName(n) {
+			slog.Error("TRUSTED_PROXY_HOSTS entry is not a DNS name and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "entry", n)
+			continue
+		}
 		// DNS names are case-insensitive.
 		if n = strings.ToLower(strings.TrimSuffix(n, ".")) + "."; !slices.Contains(names, n) {
 			names = append(names, n)
 		}
 	}
 	if len(names) == 0 {
+		if strings.TrimSpace(raw) != "" {
+			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no DNS name; no proxy is trusted by name", "value", raw)
+		}
 		return nil
 	}
 	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
@@ -127,6 +137,32 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 		}
 	}
 	return p
+}
+
+// isDNSName reports whether the Go resolver would send a query for s: labels of
+// 1 to 63 letters, digits, "_" or "-" with no "-" at either end, 253 characters
+// in all, not counting a trailing dot, and not digits and dots alone.
+func isDNSName(s string) bool {
+	s = strings.TrimSuffix(s, ".")
+	if len(s) > 253 {
+		return false
+	}
+	numeric := true
+	for _, label := range strings.Split(s, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range []byte(label) {
+			switch {
+			case c >= '0' && c <= '9':
+			case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '-':
+				numeric = false
+			default:
+				return false
+			}
+		}
+	}
+	return !numeric
 }
 
 // Run refreshes the addresses until ctx is done.
@@ -186,7 +222,7 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 }
 
 // resolve looks key up, asking again after a failure. "Not found" is returned
-// as an empty answer.
+// as an empty answer: newProxyHosts keeps only names that reach a server.
 func (p *ProxyHosts) resolve(ctx context.Context, key proxyHostKey) (ips []net.IP, err error) {
 	for range proxyHostsAttempts {
 		lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)

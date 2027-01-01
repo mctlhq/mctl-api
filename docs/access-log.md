@@ -41,7 +41,7 @@ record of its `POST /mcp`.
 
 | Variable | Meaning |
 |---|---|
-| `TRUSTED_PROXY_HOSTS` | DNS names (a headless Service of the ingress) whose addresses may set `X-Forwarded-For`; resolved every 10s. A lookup that fails twice in a row within one refresh drops the addresses until it succeeds again. Names must be fully qualified: they are looked up rooted, without the resolver's search list |
+| `TRUSTED_PROXY_HOSTS` | DNS names (a headless Service of the ingress) whose addresses may set `X-Forwarded-For`; resolved every 10s. An entry that is not a DNS name (an address, a range, a URL) is logged as an error and ignored. A lookup that fails twice in a row within one refresh drops the addresses until it succeeds again. Names must be fully qualified: they are looked up rooted, without the resolver's search list |
 | `TRUSTED_PROXY_CIDRS` | the same, as fixed ranges |
 | `TRUSTED_EDGE_CIDRS` | CDN ranges; `Cf-Connecting-Ip` is read only when the address the ingress saw is inside one |
 
@@ -56,6 +56,9 @@ clients from such addresses count against one bucket of 300 per hour per
 process, instead of 60 per client: the ingress may be unrecognised (a failed
 or outdated lookup, a replaced pod, a stale range). A repeat of a stored
 client does not count. With no proxy declared they have no hourly limit.
+
+A link-local peer with an interface zone is matched against
+`TRUSTED_PROXY_CIDRS` only: a DNS answer names no interface.
 
 `X-Forwarded-For` is read from the right. An entry that is not an IP address
 ends the walk, and the proxy is then recorded. An address in both

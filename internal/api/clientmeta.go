@@ -62,6 +62,9 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 		}
 		out = append(out, n)
 	}
+	if len(out) == 0 && strings.TrimSpace(raw) != "" {
+		return nil, fmt.Errorf("trusted proxy CIDRs %q: no address or range", raw)
+	}
 	return out, nil
 }
 
@@ -127,13 +130,15 @@ const cfConnectingIP = "Cf-Connecting-Ip"
 func clientIP(r *http.Request, trust ProxyTrust) string {
 	host := remoteHost(r.RemoteAddr)
 	// A link-local peer carries the interface it came in on ("fe80::9%eth0"),
-	// which net.ParseIP refuses. The zone is no part of the address.
-	addr, _, _ := strings.Cut(host, "%")
+	// which net.ParseIP refuses. A range holds the address on any interface.
+	// A DNS answer carries no zone, so it cannot say which interface its
+	// address is on, and a zoned peer is never trusted by name.
+	addr, _, zoned := strings.Cut(host, "%")
 	ip := net.ParseIP(addr)
 	if ip == nil {
 		return host
 	}
-	if !trust.isProxy(ip) {
+	if !ipIn(trust.CIDRs, ip) && (zoned || !trust.Hosts.Contains(ip)) {
 		return ip.String()
 	}
 	hop := forwardedHop(strings.Join(r.Header.Values("X-Forwarded-For"), ","), trust)
@@ -195,10 +200,6 @@ func ipIn(nets []*net.IPNet, ip net.IP) bool {
 // such as "smart_client-..." readable.
 var agentRunTokenShape = regexp.MustCompile(auth.AgentRunTokenPrefix + `[A-Za-z0-9_-]{43}|\b` + auth.AgentRunTokenPrefix + `[A-Za-z0-9_-]{20,}`)
 
-// minCredentialLen keeps a trivially short Authorization value from matching
-// ordinary text; no credential AuthMiddleware accepts is that short.
-const minCredentialLen = 8
-
 // withoutCredential replaces a value that repeats the request's bearer token or
 // holds something shaped like a credential: the user agent and the request id
 // are the caller's own text, and both are written to the access log and to
@@ -206,9 +207,17 @@ const minCredentialLen = 8
 // a part of a token behind. A secret of no known shape that is not the
 // request's own token cannot be told from ordinary text.
 func withoutCredential(r *http.Request, v string) string {
-	token := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
-	if len(token) >= minCredentialLen && strings.Contains(v, token) {
-		return "redacted"
+	for _, h := range r.Header.Values("Authorization") {
+		// The credential follows the scheme, however it is written; with no
+		// scheme, the whole value is the credential. One of any length counts:
+		// the static service token has no minimum.
+		token := strings.TrimSpace(h)
+		if i := strings.IndexAny(token, " \t"); i >= 0 {
+			token = strings.TrimSpace(token[i:])
+		}
+		if token != "" && strings.Contains(v, token) {
+			return "redacted"
+		}
 	}
 	if _, found := secretscan.Scan([]byte(v)); found || agentRunTokenShape.MatchString(v) {
 		return "redacted"
