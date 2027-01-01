@@ -135,7 +135,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	p.refresh(ctx)
 	for _, name := range p.names {
 		if p.answeredEmpty(name) {
-			slog.Warn("trusted proxy name has no address; is it fully qualified?", "host", name)
+			slog.Warn("trusted proxy lookup returned no address (no such name, or no address record reachable, for instance an alias the server did not follow); is the name fully qualified?", "host", name)
 		}
 	}
 	return p
@@ -186,7 +186,8 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 }
 
 // refresh replaces the addresses of every name and family. The resolver's
-// "not found" is an answer: the name has no address of that family. Any other
+// "not found" is an answer: no address of that family was returned. It does not
+// say why: Go reports an alias with no address record the same way. Any other
 // failure leaves the family unknown, and its earlier addresses stop being
 // trusted: a pod address can be given to another pod, which could then write
 // the forwarding headers itself. Until a lookup succeeds, a request through
@@ -219,7 +220,7 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 	case e.failed:
 		slog.Info("trusted proxy lookup recovered", "host", key.name, "network", key.network)
 	case len(e.ips) > 0 && len(ips) == 0:
-		slog.Warn("trusted proxy name no longer has an address", "host", key.name, "network", key.network)
+		slog.Warn("trusted proxy lookup no longer returns an address", "host", key.name, "network", key.network)
 	}
 	p.entries[key] = proxyHostEntry{ips: ips, seenAt: p.now()}
 }
