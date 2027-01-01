@@ -1,5 +1,12 @@
 # Changelog
 
+## [4.190.3](https://github.com/mctlhq/mctl-api/compare/4.190.2...4.190.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **oauth:** limit new dynamic clients per hour, drop unused ones after a day ([919c29d](https://github.com/mctlhq/mctl-api/commit/919c29d0818423569815dde7f10d6cbf189feee6))
+
 ## [4.190.2](https://github.com/mctlhq/mctl-api/compare/4.190.1...4.190.2) (2026-12-31)
 
 
