@@ -1,5 +1,32 @@
 # Changelog
 
+## [4.191.0](https://github.com/mctlhq/mctl-api/compare/4.190.3...4.191.0) (2027-01-01)
+
+
+### Features
+
+* **api:** access log for authenticated requests and real client IP ([8473bd6](https://github.com/mctlhq/mctl-api/commit/8473bd68ba4a1f263221ea2cf3d22d9476bf54bc))
+
+
+### Bug Fixes
+
+* **api:** accept a zoned link-local peer as a trusted proxy ([76d7b12](https://github.com/mctlhq/mctl-api/commit/76d7b1265ea8801bcf185e644b944bcc2427f684))
+* **api:** accept only cluster Service names as proxy hosts ([d81de09](https://github.com/mctlhq/mctl-api/commit/d81de09ba1efc9e246d500355e84250a7126daa0))
+* **api:** bound registrations behind any declared proxy ([9241eba](https://github.com/mctlhq/mctl-api/commit/9241ebad6368d2ece213c079ab2e75749b6d557f))
+* **api:** do not echo proxy settings, treat not found as unknown ([52a9f55](https://github.com/mctlhq/mctl-api/commit/52a9f557426c9b44b1a0f1dbd95648a8b7a9b01f))
+* **api:** drop unconfirmed proxy addresses and catch a glued run token ([103866e](https://github.com/mctlhq/mctl-api/commit/103866e0cfb202a62d62ba95ed26f85626136376))
+* **api:** judge proxy trust at one instant and stop at unreadable hops ([aa6a1e1](https://github.com/mctlhq/mctl-api/commit/aa6a1e1bc1d16f1415ebdf82343ffb43f862f1ec))
+* **api:** keep an hourly client quota while a proxy name is unconfirmed ([32c5164](https://github.com/mctlhq/mctl-api/commit/32c51649f6ce332f74d83768f92396142bef85d8))
+* **api:** log proxy names by position and one lookup failure message ([8bf5475](https://github.com/mctlhq/mctl-api/commit/8bf547507a8ece9619369b9bce8cd60e4cd3f865))
+* **api:** never trust a link-local by name, label a token by its verifier ([7f0fb1d](https://github.com/mctlhq/mctl-api/commit/7f0fb1d7e75ac415d32605af066f7be5282bcdca))
+* **api:** read a declared proxy from the raw settings, look up a name once ([c4ed564](https://github.com/mctlhq/mctl-api/commit/c4ed5646106f31aeff1ea2335259529397a6f1ff))
+* **api:** read a mapped proxy address as IPv4, retry a not-found lookup ([653b909](https://github.com/mctlhq/mctl-api/commit/653b909428b911702cf4451757a917ddf7298740))
+* **api:** report an invalid proxy setting as an error, not as no address ([52a12a0](https://github.com/mctlhq/mctl-api/commit/52a12a0d15d4b4a6a0fc7420fcef8b250fca0251))
+* **api:** require a dot in a proxy host name ([094595a](https://github.com/mctlhq/mctl-api/commit/094595a96651db5c017ff3854394e53c56490e2c))
+* **api:** say what an empty proxy lookup showed, not why ([ee23ab9](https://github.com/mctlhq/mctl-api/commit/ee23ab94a0107109a33121be1c863dc22b99a11f))
+* **oauth:** bound registration metadata and record the caller ([a50c6e4](https://github.com/mctlhq/mctl-api/commit/a50c6e40b1954a04dcc61d2d0de542ff6c5f1677))
+* **oauth:** bound registration metadata and record the caller ([f5651f0](https://github.com/mctlhq/mctl-api/commit/f5651f07854865eb5a9de19b706b329494894539))
+
 ## [4.190.3](https://github.com/mctlhq/mctl-api/compare/4.190.2...4.190.3) (2027-01-01)
 
 
