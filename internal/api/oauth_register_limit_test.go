@@ -187,7 +187,6 @@ func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 		}()
 		store := clientstoretest.New()
 		limited := newLimitedHandlers(store)
-		limited.opts.TrustedProxyHosts = hosts
 		h := clientMetaMiddleware(trust)(http.HandlerFunc(limited.handleOAuthRegister))
 		for i := range newClientsPerHourUnconfirmed {
 			if code := do(h, fmt.Sprintf("198.51.100.%d", i%200), "", cliRegistration(20000+i)); code != http.StatusCreated {
@@ -229,6 +228,87 @@ func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 			t.Errorf("a new Cf-Connecting-Ip through an unconfirmed proxy: status = %d, want 429", code)
 		}
 	})
+}
+
+// An ingress followed by name can be on loopback, and is then as unable to
+// identify a caller as a private one while its name does not resolve.
+func TestNewClientLimitKey_UnconfirmedProxy(t *testing.T) {
+	var failure error
+	hosts := newProxyHosts(context.Background(), "ingress.example.test",
+		func(_ context.Context, network, _ string) ([]net.IP, error) {
+			if network == "ip6" {
+				return nil, nil
+			}
+			return []net.IP{net.ParseIP("127.0.0.1")}, failure
+		}, time.Now)
+	keyFor := func(remote string, after func()) string {
+		var key string
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
+		req.RemoteAddr = net.JoinHostPort(remote, "1234")
+		req.Header.Set("X-Forwarded-For", "198.51.100.7")
+		clientMetaMiddleware(ProxyTrust{Hosts: hosts})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			after()
+			key, _ = newClientLimitKey(r)
+		})).ServeHTTP(httptest.NewRecorder(), req)
+		return key
+	}
+	refresh := func(err error) {
+		failure = err
+		hosts.refresh(context.Background())
+	}
+
+	refresh(context.DeadlineExceeded)
+	for _, remote := range []string{"127.0.0.1", "::1", "10.0.0.9", "fd00::9", "100.64.0.9", "169.254.0.9"} {
+		if got := keyFor(remote, func() {}); got != unconfirmedProxyKey {
+			t.Errorf("unconfirmed, %s: key = %q, want the shared bucket", remote, got)
+		}
+	}
+	// The address was resolved during the failure: a recovery before the
+	// limit is applied does not make it a caller's own.
+	if got := keyFor("127.0.0.1", func() { refresh(nil) }); got != unconfirmedProxyKey {
+		t.Errorf("recovered mid-request: key = %q, want the shared bucket", got)
+	}
+	// And the other way round: resolved as proxied, a later failure changes
+	// nothing.
+	if got := keyFor("127.0.0.1", func() { refresh(context.DeadlineExceeded) }); got != "198.51.100.7" {
+		t.Errorf("failed mid-request: key = %q, want the forwarded client", got)
+	}
+}
+
+// The address and whether every name was confirmed are read at one instant:
+// an answer that ages out in between does not split them.
+func TestClientMetaMiddleware_JudgesProxyAtOneInstant(t *testing.T) {
+	start := time.Now()
+	readings := 0
+	expiring := false
+	hosts := newProxyHosts(context.Background(), "ingress.example.test",
+		func(_ context.Context, network, _ string) ([]net.IP, error) {
+			if network == "ip6" {
+				return nil, nil
+			}
+			return []net.IP{net.ParseIP("10.0.0.9")}, nil
+		}, func() time.Time {
+			if !expiring {
+				return start
+			}
+			if readings++; readings == 1 {
+				return start
+			}
+			return start.Add(2 * proxyHostsMaxAge)
+		})
+	expiring = true
+
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
+	req.RemoteAddr = "10.0.0.9:1234"
+	req.Header.Set("X-Forwarded-For", "198.51.100.7")
+	clientMetaMiddleware(ProxyTrust{Hosts: hosts})(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if m, _ := ClientMetaFromContext(r.Context()); m.IP != "198.51.100.7" {
+			t.Errorf("client = %q, want the forwarded one", m.IP)
+		}
+		if proxyUnconfirmed(r.Context()) {
+			t.Error("unconfirmed, but the address was resolved through a confirmed proxy")
+		}
+	})).ServeHTTP(httptest.NewRecorder(), req)
 }
 
 // A platform that registers the same client for each of its users, from one
@@ -453,7 +533,7 @@ func TestNewClientLimitKey(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
 		req.RemoteAddr = net.JoinHostPort(tc.remote, "1234")
-		got, ok := newClientLimitKey(req, nil)
+		got, ok := newClientLimitKey(req)
 		if got != tc.want || ok != (tc.want != "") {
 			t.Errorf("newClientLimitKey(%s) = %q, %v; want %q", tc.remote, got, ok, tc.want)
 		}

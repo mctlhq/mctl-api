@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"net"
 	"strings"
 	"sync"
@@ -194,6 +195,18 @@ func (p *ProxyHosts) answeredEmpty(name string) bool {
 		}
 	}
 	return true
+}
+
+// snapshot is a copy that neither a later refresh nor the passing of time
+// changes. An entry is replaced, never modified, so a shallow copy will do.
+func (p *ProxyHosts) snapshot() *ProxyHosts {
+	if p == nil {
+		return nil
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := p.now()
+	return &ProxyHosts{names: p.names, now: func() time.Time { return now }, entries: maps.Clone(p.entries)}
 }
 
 // Unconfirmed reports whether the addresses of some name are not all known: a

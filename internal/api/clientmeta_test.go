@@ -80,6 +80,48 @@ func TestClientIP_RejectsGarbageXFF(t *testing.T) {
 	}
 }
 
+// An edge range that a proxy range also holds is still the edge: the address
+// the edge named is the client, not something further left.
+func TestClientIP_EdgeInsideProxyRanges(t *testing.T) {
+	trusted, err := ParseTrustedProxyCIDRs("10.0.0.9,198.18.0.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	edge, err := ParseTrustedProxyCIDRs("198.18.0.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.9:443"
+	req.Header.Set("X-Forwarded-For", "6.6.6.6, 198.18.0.7")
+	req.Header.Set("Cf-Connecting-Ip", "198.51.100.7")
+	trust := ProxyTrust{CIDRs: trusted, Edge: edge}
+	if got := clientIP(req, trust); got != "198.51.100.7" {
+		t.Errorf("got %q, want the client the edge named", got)
+	}
+	req.Header.Del("Cf-Connecting-Ip")
+	if got := clientIP(req, trust); got != "198.18.0.7" {
+		t.Errorf("without the edge header got %q, want the edge address", got)
+	}
+}
+
+// An entry that is not an address ends the walk: what is left of it is the
+// caller's to write.
+func TestClientIP_StopsAtUnparseableEntry(t *testing.T) {
+	trusted, err := ParseTrustedProxyCIDRs("10.0.0.9,10.0.0.10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, xff := range []string{"6.6.6.6, unknown", "6.6.6.6, 203.0.113.9:5555", "6.6.6.6,", "6.6.6.6, unknown, 10.0.0.10"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "10.0.0.9:443"
+		req.Header.Set("X-Forwarded-For", xff)
+		if got := clientIP(req, ProxyTrust{CIDRs: trusted}); got != "10.0.0.9" {
+			t.Errorf("%q: got %q, want the peer", xff, got)
+		}
+	}
+}
+
 func TestLogAudit_RecordsIPAndUA(t *testing.T) {
 	logger := audit.NewLogger()
 	trusted, err := ParseTrustedProxyCIDRs("10.42.4.181/32")

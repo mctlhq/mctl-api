@@ -149,21 +149,18 @@ var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net
 // covers those requests. An IPv6 caller is counted by /64, the smallest block
 // normally assigned to one subscriber.
 //
-// The exception is a private or shared address while a name in hosts is
-// unconfirmed: it may then be the ingress itself, with every public caller
-// behind it, so those registrations count against one bounded bucket instead
-// of against nothing.
-func newClientLimitKey(r *http.Request, hosts *ProxyHosts) (key string, ok bool) {
+// The exception is such an address while a trusted proxy name was unconfirmed
+// when it was resolved: it may then be the ingress itself, with every public
+// caller behind it, so those registrations count against one bounded bucket
+// instead of against nothing.
+func newClientLimitKey(r *http.Request) (key string, ok bool) {
 	addr, err := keyByTrustedIP(r)
 	if err != nil {
 		return "", false
 	}
 	ip := net.ParseIP(addr)
-	if ip == nil || !ip.IsGlobalUnicast() {
-		return "", false
-	}
-	if ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
-		if hosts.Unconfirmed() {
+	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
+		if proxyUnconfirmed(r.Context()) {
 			return unconfirmedProxyKey, true
 		}
 		return "", false
@@ -189,7 +186,7 @@ func newClientLimitKey(r *http.Request, hosts *ProxyHosts) (key string, ok bool)
 func (h *Handlers) registerDynamicClient(r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
 	var admit func() bool
 	var slot uint64 // zero while none is taken
-	key, counted := newClientLimitKey(r, h.opts.TrustedProxyHosts)
+	key, counted := newClientLimitKey(r)
 	if counted {
 		if h.newClients.full(key) && h.opts.OAuthServer.DynamicClientMissing(r.Context(), name, redirectURIs) {
 			return client, true, nil
