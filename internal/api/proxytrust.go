@@ -121,7 +121,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 		// The resolver refuses such a name itself, without asking anyone,
 		// and reports "not found", which would read as an answer.
 		if !isDNSName(n) {
-			slog.Error("TRUSTED_PROXY_HOSTS entry is not a DNS name and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "position", i+1)
+			slog.Error("TRUSTED_PROXY_HOSTS entry is not a fully qualified DNS name and is ignored; an address or range belongs in TRUSTED_PROXY_CIDRS", "position", i+1)
 			continue
 		}
 		// DNS names are case-insensitive.
@@ -132,7 +132,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	}
 	if len(names) == 0 {
 		if strings.TrimSpace(raw) != "" {
-			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no DNS name; no proxy is trusted by name")
+			slog.Error("TRUSTED_PROXY_HOSTS is set but holds no fully qualified DNS name; no proxy is trusted by name")
 		}
 		return nil
 	}
@@ -141,7 +141,9 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	return p
 }
 
-// isDNSName reports whether the Go resolver would send a query for s: labels of
+// isDNSName reports whether s is a fully qualified name the Go resolver would
+// send a query for: at least two labels, so that a dotless token pasted into
+// the setting is never sent to a name server, each of
 // 1 to 63 letters, digits, "_" or "-" with no "-" at either end, 253 characters
 // in all, not counting a trailing dot, not digits and dots alone, and not under
 // ".onion", which the resolver never asks about.
@@ -150,8 +152,12 @@ func isDNSName(s string) bool {
 	if len(s) > 253 || strings.HasSuffix(strings.ToLower(s), ".onion") {
 		return false
 	}
+	labels := strings.Split(s, ".")
+	if len(labels) < 2 {
+		return false
+	}
 	numeric := true
-	for _, label := range strings.Split(s, ".") {
+	for _, label := range labels {
 		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
 			return false
 		}
