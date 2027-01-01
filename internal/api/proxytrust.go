@@ -131,8 +131,8 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 // failure leaves the family unknown, and its earlier addresses stop being
 // trusted: a pod address can be given to another pod, which could then write
 // the forwarding headers itself. Until a lookup succeeds, a request through
-// that ingress is attributed to the ingress pod, as with no trusted proxy, and
-// the failure is logged. Lookups run side by side, so one that hangs does not
+// that ingress is attributed to the ingress pod, as with no trusted proxy, the
+// failure is logged, and Unconfirmed bounds new OAuth clients. Lookups run side by side, so one that hangs does not
 // delay the others.
 func (p *ProxyHosts) refresh(ctx context.Context) {
 	var wg sync.WaitGroup
@@ -194,6 +194,32 @@ func (p *ProxyHosts) answeredEmpty(name string) bool {
 		}
 	}
 	return true
+}
+
+// Unconfirmed reports whether the addresses of some name are not all known: a
+// lookup failed or is older than proxyHostsMaxAge, or the name has no address.
+// Traffic through that ingress may then not be recognised as proxied. Without
+// names there is nothing to confirm.
+func (p *ProxyHosts) Unconfirmed() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, name := range p.names {
+		addresses := 0
+		for _, network := range proxyFamilies {
+			e := p.entries[proxyHostKey{name, network}]
+			if e.failed || p.now().Sub(e.seenAt) > proxyHostsMaxAge {
+				return true
+			}
+			addresses += len(e.ips)
+		}
+		if addresses == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains reports whether ip is a current address of one of the names.

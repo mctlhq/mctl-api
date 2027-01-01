@@ -175,6 +175,43 @@ func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
 		}
 	})
 
+	// With the name unresolved, everyone behind the ingress is one private
+	// address, which has no hourly bucket of its own. They share a bounded one:
+	// the hourly limit does not go away with the lookup.
+	t.Run("proxy name unresolved, new clients per hour", func(t *testing.T) {
+		failure = context.DeadlineExceeded
+		hosts.refresh(context.Background())
+		defer func() {
+			failure = nil
+			hosts.refresh(context.Background())
+		}()
+		store := clientstoretest.New()
+		limited := newLimitedHandlers(store)
+		limited.opts.TrustedProxyHosts = hosts
+		h := clientMetaMiddleware(trust)(http.HandlerFunc(limited.handleOAuthRegister))
+		for i := range newClientsPerHourUnconfirmed {
+			if code := do(h, fmt.Sprintf("198.51.100.%d", i%200), "", cliRegistration(20000+i)); code != http.StatusCreated {
+				t.Fatalf("new client %d: status = %d, want 201", i+1, code)
+			}
+		}
+		if code := do(h, other, "", cliRegistration(30000)); code != http.StatusTooManyRequests {
+			t.Errorf("over the shared limit: status = %d, want 429", code)
+		}
+		if code := do(h, other, "", cliRegistration(20000)); code != http.StatusCreated {
+			t.Errorf("repeat of a stored client: status = %d, want 201", code)
+		}
+		if store.Len() != newClientsPerHourUnconfirmed {
+			t.Errorf("stored clients = %d, want %d", store.Len(), newClientsPerHourUnconfirmed)
+		}
+
+		// Confirmed again, the client the edge saw has its own bucket.
+		failure = nil
+		hosts.refresh(context.Background())
+		if code := do(h, other, "", cliRegistration(30000)); code != http.StatusCreated {
+			t.Errorf("after recovery: status = %d, want 201", code)
+		}
+	})
+
 	// With the name unresolved the headers are not believed: everyone behind
 	// the ingress shares its route bucket, so naming a new client buys nothing.
 	t.Run("proxy name unresolved", func(t *testing.T) {
@@ -416,7 +453,7 @@ func TestNewClientLimitKey(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodPost, "/oauth/register", nil)
 		req.RemoteAddr = net.JoinHostPort(tc.remote, "1234")
-		got, ok := newClientLimitKey(req)
+		got, ok := newClientLimitKey(req, nil)
 		if got != tc.want || ok != (tc.want != "") {
 			t.Errorf("newClientLimitKey(%s) = %q, %v; want %q", tc.remote, got, ok, tc.want)
 		}

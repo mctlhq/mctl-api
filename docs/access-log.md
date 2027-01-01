@@ -46,10 +46,12 @@ record of its `POST /mcp`.
 | `TRUSTED_EDGE_CIDRS` | CDN ranges; `Cf-Connecting-Ip` is read only when the address the ingress saw is inside one |
 
 While the ingress name does not resolve, no forwarding header is believed
-through it: the recorded client is the ingress pod, per-IP rate limits are
-shared by everyone behind that pod, and the hourly limit on new OAuth clients
-does not count them (a private address identifies no caller); the per-minute
-limit on registration still applies. The failure is logged as
+through it: the recorded client is the ingress pod and per-IP rate limits are
+shared by everyone behind that pod. A private address identifies no caller, so
+while any configured name is unconfirmed (a lookup failed, or it has no
+address) new OAuth clients from private or shared addresses count against one
+bucket of 300 per hour per process, instead of 60 per client. A repeat of a
+stored client does not count. The failure is logged as
 `trusted proxy lookup failed`.
 
 A pod that leaves the name stays trusted until the next refresh sees it (10s,

@@ -35,12 +35,30 @@ import (
 // connectors from few addresses.
 const newClientsPerHour = 60
 
+// newClientsPerHourUnconfirmed caps the one bucket that stands in for all
+// callers who cannot be told apart because a trusted proxy name is
+// unconfirmed (see newClientLimitKey). It is shared, so it is larger than one
+// caller's.
+const newClientsPerHourUnconfirmed = 5 * newClientsPerHour
+
+// unconfirmedProxyKey is that bucket. It is not an address, so it cannot
+// collide with a caller's.
+const unconfirmedProxyKey = "unconfirmed-proxy"
+
+// newClientLimit is the number of slots of key.
+func newClientLimit(key string) int {
+	if key == unconfirmedProxyKey {
+		return newClientsPerHourUnconfirmed
+	}
+	return newClientsPerHour
+}
+
 // newClientsRetryAfter is the Retry-After, in seconds, of a refused one.
 var newClientsRetryAfter = strconv.Itoa(int(time.Hour.Seconds()))
 
-// newClientLimiter applies newClientsPerHour as an exact sliding window: it
+// newClientLimiter applies newClientLimit as an exact sliding window: it
 // keeps the time of every slot taken in the last hour, so no hour, wherever it
-// starts, holds more than newClientsPerHour of them. That is at most that many
+// starts, holds more than that many of them. That is at most that many
 // entries for each address that created a client recently.
 type newClientLimiter struct {
 	mu     sync.Mutex
@@ -73,7 +91,7 @@ func (l *newClientLimiter) take(key string) (id uint64, ok bool) {
 		l.swept = now
 	}
 	slots := l.expire(key, now)
-	if len(slots) >= newClientsPerHour {
+	if len(slots) >= newClientLimit(key) {
 		return 0, false
 	}
 	l.lastID++
@@ -85,7 +103,7 @@ func (l *newClientLimiter) take(key string) (id uint64, ok bool) {
 func (l *newClientLimiter) full(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.expire(key, l.now())) >= newClientsPerHour
+	return len(l.expire(key, l.now())) >= newClientLimit(key)
 }
 
 // release gives back the slot take returned as id, and no other. It does
@@ -130,13 +148,24 @@ var sharedAddressSpace = &net.IPNet{IP: net.IPv4(100, 64, 0, 0).To4(), Mask: net
 // let one caller lock the others out for an hour. The per-minute limit still
 // covers those requests. An IPv6 caller is counted by /64, the smallest block
 // normally assigned to one subscriber.
-func newClientLimitKey(r *http.Request) (key string, ok bool) {
+//
+// The exception is a private or shared address while a name in hosts is
+// unconfirmed: it may then be the ingress itself, with every public caller
+// behind it, so those registrations count against one bounded bucket instead
+// of against nothing.
+func newClientLimitKey(r *http.Request, hosts *ProxyHosts) (key string, ok bool) {
 	addr, err := keyByTrustedIP(r)
 	if err != nil {
 		return "", false
 	}
 	ip := net.ParseIP(addr)
-	if ip == nil || !ip.IsGlobalUnicast() || ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
+	if ip == nil || !ip.IsGlobalUnicast() {
+		return "", false
+	}
+	if ip.IsPrivate() || sharedAddressSpace.Contains(ip) {
+		if hosts.Unconfirmed() {
+			return unconfirmedProxyKey, true
+		}
 		return "", false
 	}
 	if ip.To4() == nil {
@@ -145,8 +174,8 @@ func newClientLimitKey(r *http.Request) (key string, ok bool) {
 	return ip.String(), true
 }
 
-// registerDynamicClient registers the client unless r's address has already
-// created newClientsPerHour of them; limited reports that refusal. The limit
+// registerDynamicClient registers the client unless r's bucket (see
+// newClientLimitKey) has no slot left; limited reports that refusal. The limit
 // is applied by the write itself and only to a registration that creates a
 // client: a repeat of a stored one adds no row, and platforms that register
 // the same client for every user do so from a few shared addresses.
@@ -160,7 +189,7 @@ func newClientLimitKey(r *http.Request) (key string, ok bool) {
 func (h *Handlers) registerDynamicClient(r *http.Request, name string, redirectURIs []string) (client auth.RegisteredClient, limited bool, err error) {
 	var admit func() bool
 	var slot uint64 // zero while none is taken
-	key, counted := newClientLimitKey(r)
+	key, counted := newClientLimitKey(r, h.opts.TrustedProxyHosts)
 	if counted {
 		if h.newClients.full(key) && h.opts.OAuthServer.DynamicClientMissing(r.Context(), name, redirectURIs) {
 			return client, true, nil

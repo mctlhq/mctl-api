@@ -464,6 +464,47 @@ func TestProxyHostsAfterAFailedLookup(t *testing.T) {
 }
 
 // One lost lookup must not drop the ingress: the same refresh asks again.
+// Unconfirmed covers every way the addresses of a name can be unknown.
+func TestProxyHostsUnconfirmed(t *testing.T) {
+	now := time.Now()
+	var v4, v6 error
+	empty := false
+	p := newProxyHosts(context.Background(), "ingress.example.test",
+		func(_ context.Context, network, _ string) ([]net.IP, error) {
+			if network == "ip6" {
+				return nil, v6
+			}
+			if empty {
+				return nil, nil
+			}
+			return []net.IP{net.ParseIP("10.0.0.9")}, v4
+		}, func() time.Time { return now })
+	check := func(step string, want bool) {
+		t.Helper()
+		if got := p.Unconfirmed(); got != want {
+			t.Errorf("%s: Unconfirmed() = %v, want %v", step, got, want)
+		}
+	}
+	check("resolved", false)
+	v4 = context.DeadlineExceeded
+	p.refresh(context.Background())
+	check("ip4 lookup failed", true)
+	v4, v6 = nil, context.DeadlineExceeded
+	p.refresh(context.Background())
+	check("ip6 lookup failed", true)
+	v6 = nil
+	p.refresh(context.Background())
+	check("recovered", false)
+	now = now.Add(proxyHostsMaxAge + time.Second)
+	check("no refresh completed", true)
+	empty = true
+	p.refresh(context.Background())
+	check("name without an address", true)
+	if (*ProxyHosts)(nil).Unconfirmed() {
+		t.Error("no names: Unconfirmed() = true, want false")
+	}
+}
+
 func TestProxyHostsAsksAgainAfterOneFailure(t *testing.T) {
 	var mu sync.Mutex
 	calls := map[string]int{}
