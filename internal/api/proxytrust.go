@@ -42,12 +42,13 @@ func (t ProxyTrust) isProxy(ip net.IP) bool {
 
 const (
 	proxyHostsInterval = 10 * time.Second
-	proxyHostsTimeout  = 3 * time.Second
-	// proxyHostsMaxAge bounds how long an address is trusted after the last
-	// successful lookup: a failed lookup does not mean the ingress is gone,
-	// but a pod address can be given to another pod. It covers a few missed
-	// refreshes and no more.
-	proxyHostsMaxAge = time.Minute
+	// One refresh asks proxyHostsAttempts times, so that a single lost
+	// packet does not drop the ingress.
+	proxyHostsTimeout  = 2 * time.Second
+	proxyHostsAttempts = 2
+	// proxyHostsMaxAge bounds how long an answer is trusted when no refresh
+	// completes at all.
+	proxyHostsMaxAge = 30 * time.Second
 )
 
 // ProxyHosts is the set of addresses behind one or more DNS names (a headless
@@ -125,11 +126,14 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 	}
 }
 
-// refresh replaces the addresses of every name and family that answers. The
-// resolver's "not found" is an answer: the name has no address of that family.
-// Any other failure keeps the last answer, which expires after
-// proxyHostsMaxAge. Lookups run side by side, so one that hangs does not delay
-// the others past their expiry.
+// refresh replaces the addresses of every name and family. The resolver's
+// "not found" is an answer: the name has no address of that family. Any other
+// failure leaves the family unknown, and its earlier addresses stop being
+// trusted: a pod address can be given to another pod, which could then write
+// the forwarding headers itself. Until a lookup succeeds, a request through
+// that ingress is attributed to the ingress pod, as with no trusted proxy, and
+// the failure is logged. Lookups run side by side, so one that hangs does not
+// delay the others.
 func (p *ProxyHosts) refresh(ctx context.Context) {
 	var wg sync.WaitGroup
 	for _, name := range p.names {
@@ -141,29 +145,42 @@ func (p *ProxyHosts) refresh(ctx context.Context) {
 }
 
 func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
-	lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)
-	defer cancel()
-	ips, err := p.lookup(lctx, key.network, key.name)
-	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
-		ips, err = nil, nil
-	}
+	ips, err := p.resolve(ctx, key)
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e := p.entries[key]
-	if err != nil {
+	switch {
+	case err != nil:
 		if !e.failed {
-			slog.Warn("trusted proxy lookup failed; keeping the last answer", "host", key.name, "network", key.network, "error", err, "max_age", proxyHostsMaxAge)
+			slog.Warn("trusted proxy lookup failed; its addresses are not trusted until it succeeds", "host", key.name, "network", key.network, "error", err)
 		}
-		e.failed = true
-	} else {
-		if e.failed {
-			slog.Info("trusted proxy lookup recovered", "host", key.name, "network", key.network)
-		}
-		e = proxyHostEntry{ips: ips, seenAt: p.now()}
+		p.entries[key] = proxyHostEntry{failed: true}
+		return
+	case e.failed:
+		slog.Info("trusted proxy lookup recovered", "host", key.name, "network", key.network)
+	case len(e.ips) > 0 && len(ips) == 0:
+		slog.Warn("trusted proxy name no longer has an address", "host", key.name, "network", key.network)
 	}
-	p.entries[key] = e
+	p.entries[key] = proxyHostEntry{ips: ips, seenAt: p.now()}
+}
+
+// resolve looks key up, asking again after a failure. "Not found" is returned
+// as an empty answer.
+func (p *ProxyHosts) resolve(ctx context.Context, key proxyHostKey) (ips []net.IP, err error) {
+	for range proxyHostsAttempts {
+		lctx, cancel := context.WithTimeout(ctx, proxyHostsTimeout)
+		ips, err = p.lookup(lctx, key.network, key.name)
+		cancel()
+		var dnsErr *net.DNSError
+		if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+			return nil, nil
+		}
+		if err == nil {
+			return ips, nil
+		}
+	}
+	return nil, err
 }
 
 // answeredEmpty reports whether every lookup of name was answered and none

@@ -99,6 +99,101 @@ func TestOAuthRegister_NewClientsPerHour(t *testing.T) {
 	}
 }
 
+// Behind the real chain (edge, then an ingress followed by name) both the
+// hourly and the per-minute limit count the client the edge saw, and nothing
+// the client writes into X-Forwarded-For or Cf-Connecting-Ip moves it to
+// another bucket.
+func TestOAuthRegister_LimitsKeyOnTheClientBehindTheProxyChain(t *testing.T) {
+	var failure error
+	hosts := newProxyHosts(context.Background(), "ingress.example.test",
+		func(_ context.Context, network, _ string) ([]net.IP, error) {
+			if network == "ip6" {
+				return nil, nil
+			}
+			return []net.IP{net.ParseIP("10.0.0.9")}, failure
+		}, time.Now)
+	edge, err := ParseTrustedProxyCIDRs("198.18.0.0/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trust := ProxyTrust{Hosts: hosts, Edge: edge}
+	// do sends one request through the edge: the client's own X-Forwarded-For
+	// entries come first and the ingress appends the edge address.
+	do := func(h http.Handler, client, forged, body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(body))
+		req.RemoteAddr = "10.0.0.9:1234"
+		req.Header.Set("X-Forwarded-For", forged+"198.18.0.7")
+		req.Header.Set("Cf-Connecting-Ip", client)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	const caller, other = "198.51.100.7", "198.51.100.8"
+
+	t.Run("new clients per hour", func(t *testing.T) {
+		store := clientstoretest.New()
+		h := clientMetaMiddleware(trust)(http.HandlerFunc(newLimitedHandlers(store).handleOAuthRegister))
+		for i := range newClientsPerHour {
+			forged := fmt.Sprintf("203.0.113.%d, ", i)
+			if code := do(h, caller, forged, cliRegistration(20000+i)); code != http.StatusCreated {
+				t.Fatalf("new client %d: status = %d, want 201", i+1, code)
+			}
+		}
+		if code := do(h, caller, "203.0.113.200, ", cliRegistration(30000)); code != http.StatusTooManyRequests {
+			t.Errorf("over the limit with a forged header: status = %d, want 429", code)
+		}
+		if code := do(h, other, "", cliRegistration(30001)); code != http.StatusCreated {
+			t.Errorf("another client behind the same proxy and edge: status = %d, want 201", code)
+		}
+
+		// A request that did not pass the edge cannot name its address.
+		req := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(cliRegistration(30002)))
+		req.RemoteAddr = "10.0.0.9:1234"
+		req.Header.Set("X-Forwarded-For", other+", "+caller)
+		req.Header.Set("Cf-Connecting-Ip", other)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Errorf("bypassing the edge: status = %d, want 429", rec.Code)
+		}
+	})
+
+	t.Run("route limit", func(t *testing.T) {
+		o := newPortalOAuth(nil)
+		o.ClientStore = clientstoretest.New()
+		router := NewRouter(Options{OAuthServer: o, TrustedProxyHosts: hosts, TrustedEdgeCIDRs: edge})
+		for i := range 30 {
+			if code := do(router, caller, fmt.Sprintf("203.0.113.%d, ", i), portalRegistration); code != http.StatusCreated {
+				t.Fatalf("request %d: status = %d, want 201", i+1, code)
+			}
+		}
+		if code := do(router, caller, "203.0.113.200, ", portalRegistration); code != http.StatusTooManyRequests {
+			t.Errorf("over the limit with a forged header: status = %d, want 429", code)
+		}
+		if code := do(router, other, "", portalRegistration); code != http.StatusCreated {
+			t.Errorf("another client: status = %d, want 201", code)
+		}
+	})
+
+	// With the name unresolved the headers are not believed: everyone behind
+	// the ingress shares its route bucket, so naming a new client buys nothing.
+	t.Run("proxy name unresolved", func(t *testing.T) {
+		failure = context.DeadlineExceeded
+		hosts.refresh(context.Background())
+		o := newPortalOAuth(nil)
+		o.ClientStore = clientstoretest.New()
+		router := NewRouter(Options{OAuthServer: o, TrustedProxyHosts: hosts, TrustedEdgeCIDRs: edge})
+		for i := range 30 {
+			if code := do(router, fmt.Sprintf("198.51.100.%d", i), "", portalRegistration); code != http.StatusCreated {
+				t.Fatalf("request %d: status = %d, want 201", i+1, code)
+			}
+		}
+		if code := do(router, other, "", portalRegistration); code != http.StatusTooManyRequests {
+			t.Errorf("a new Cf-Connecting-Ip through an unconfirmed proxy: status = %d, want 429", code)
+		}
+	})
+}
+
 // A platform that registers the same client for each of its users, from one
 // address, never runs into the hourly limit.
 func TestOAuthRegister_RepeatsDoNotCountAsNew(t *testing.T) {

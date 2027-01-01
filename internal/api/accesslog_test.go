@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"log/slog"
 	"net"
 	"net/http"
@@ -398,10 +397,13 @@ func TestClientMetaNeverRepeatsTheCredential(t *testing.T) {
 // values are built here so that no scanner reads them as real ones.
 func TestClientMetaRedactsCredentialShapes(t *testing.T) {
 	for name, c := range map[string]struct{ in, want string }{
-		"github token":    {"ghp_" + strings.Repeat("A", 36), "redacted"},
-		"jwt":             {"eyJ" + "hbGci.eyJ" + "zdWIi.c2ln", "redacted"},
-		"agent run token": {"run/art_" + strings.Repeat("b", 32), "redacted"},
-		"ordinary text":   {"smart_client-with-a-long-name/1.0", "smart_client-with-a-long-name/1.0"},
+		"github token":         {"ghp_" + strings.Repeat("A", 36), "redacted"},
+		"jwt":                  {"eyJ" + "hbGci.eyJ" + "zdWIi.c2ln", "redacted"},
+		"agent run token":      {"run/art_" + strings.Repeat("b", 43), "redacted"},
+		"token after a letter": {"xart_" + strings.Repeat("b", 43), "redacted"},
+		"token after _":        {"run_art_" + strings.Repeat("b", 43), "redacted"},
+		"part of a token":      {"run/art_" + strings.Repeat("b", 24), "redacted"},
+		"ordinary text":        {"smart_client-with-a-long-name/1.0", "smart_client-with-a-long-name/1.0"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/x", nil)
@@ -444,12 +446,8 @@ func TestProxyHostsLooksUpSideBySide(t *testing.T) {
 	}
 }
 
-// An address outlives a failed lookup by missed refreshes only, and a failed
-// lookup is not reported as a name without addresses.
+// A failed lookup is not reported as a name without addresses.
 func TestProxyHostsAfterAFailedLookup(t *testing.T) {
-	if proxyHostsMaxAge > time.Minute {
-		t.Errorf("an unconfirmed address is trusted for %s", proxyHostsMaxAge)
-	}
 	for name, c := range map[string]struct {
 		err  error
 		want bool
@@ -462,6 +460,24 @@ func TestProxyHostsAfterAFailedLookup(t *testing.T) {
 		if got := p.answeredEmpty("ingress.example.test."); got != c.want {
 			t.Errorf("%s: answeredEmpty = %v, want %v", name, got, c.want)
 		}
+	}
+}
+
+// One lost lookup must not drop the ingress: the same refresh asks again.
+func TestProxyHostsAsksAgainAfterOneFailure(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	p := newProxyHosts(context.Background(), "ingress.example.test",
+		func(_ context.Context, network, _ string) ([]net.IP, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if calls[network]++; calls[network] == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		}, time.Now)
+	if !p.Contains(net.ParseIP("10.0.0.1")) {
+		t.Fatal("one failed lookup dropped the ingress")
 	}
 }
 
@@ -505,27 +521,38 @@ func TestProxyHosts(t *testing.T) {
 	if trusted("10.0.0.1") || !trusted("10.0.0.2") {
 		t.Fatal("a replaced pod address is still trusted, or the new one is not")
 	}
-	// One family failing says nothing about its addresses...
+	// One family failing drops its addresses and leaves the other's.
 	answer6, failure6 = nil, &net.DNSError{Err: "server misbehaving", IsTemporary: true}
 	p.refresh(context.Background())
-	if !trusted("fd00::1") || !trusted("10.0.0.2") {
-		t.Fatal("a failed AAAA lookup dropped the IPv6 addresses")
+	if trusted("fd00::1") || !trusted("10.0.0.2") {
+		t.Fatal("a failed AAAA lookup kept its addresses, or dropped the IPv4 ones")
 	}
-	// ...while "not found" says the name has none.
+	// "Not found" says the name has none.
+	answer6, failure6 = []net.IP{net.ParseIP("fd00::1")}, nil
+	p.refresh(context.Background())
 	failure6 = &net.DNSError{Err: "no such host", IsNotFound: true}
 	p.refresh(context.Background())
 	if trusted("fd00::1") || !trusted("10.0.0.2") {
 		t.Fatal("a not-found AAAA answer kept the old address")
 	}
 	failure6 = nil
-	// A failed lookup is not an empty ingress...
-	answer, failure = nil, errors.New("dns down")
-	now = now.Add(proxyHostsMaxAge)
+	// A timed out lookup confirms nothing: the address may be another pod's
+	// by now.
+	failure = context.DeadlineExceeded
+	p.refresh(context.Background())
+	if trusted("10.0.0.2") {
+		t.Fatal("an address is trusted after the lookup that should confirm it failed")
+	}
+	failure = nil
 	p.refresh(context.Background())
 	if !trusted("10.0.0.2") {
-		t.Fatal("a failed lookup dropped the last answer")
+		t.Fatal("a recovered lookup did not restore the address")
 	}
-	// ...but the last answer does not live for ever.
+	// An answer does not live for ever when nothing refreshes it.
+	now = now.Add(proxyHostsMaxAge)
+	if !trusted("10.0.0.2") {
+		t.Fatal("an answer expired early")
+	}
 	now = now.Add(time.Second)
 	if trusted("10.0.0.2") {
 		t.Fatal("an expired answer is still trusted")

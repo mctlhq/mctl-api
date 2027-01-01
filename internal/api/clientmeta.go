@@ -181,8 +181,11 @@ func ipIn(nets []*net.IPNet, ip net.IP) bool {
 }
 
 // agentRunTokenShape is the one credential format of this service that
-// secretscan does not know.
-var agentRunTokenShape = regexp.MustCompile(`\b` + auth.AgentRunTokenPrefix + `[A-Za-z0-9_-]{20,}`)
+// secretscan does not know. A whole token (32 random bytes, 43 base64url
+// characters) is matched wherever it stands, even glued to other text. A
+// shorter piece of one is matched only at a word boundary, which keeps words
+// such as "smart_client-..." readable.
+var agentRunTokenShape = regexp.MustCompile(auth.AgentRunTokenPrefix + `[A-Za-z0-9_-]{43}|\b` + auth.AgentRunTokenPrefix + `[A-Za-z0-9_-]{20,}`)
 
 // minCredentialLen keeps a trivially short Authorization value from matching
 // ordinary text; no credential AuthMiddleware accepts is that short.
