@@ -126,7 +126,10 @@ const cfConnectingIP = "Cf-Connecting-Ip"
 // name its own address with either header.
 func clientIP(r *http.Request, trust ProxyTrust) string {
 	host := remoteHost(r.RemoteAddr)
-	ip := net.ParseIP(host)
+	// A link-local peer carries the interface it came in on ("fe80::9%eth0"),
+	// which net.ParseIP refuses. The zone is no part of the address.
+	addr, _, _ := strings.Cut(host, "%")
+	ip := net.ParseIP(addr)
 	if ip == nil {
 		return host
 	}

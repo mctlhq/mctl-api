@@ -122,6 +122,19 @@ func TestClientIP_StopsAtUnparseableEntry(t *testing.T) {
 	}
 }
 
+func TestClientIP_ZonedPeerIsStillTheTrustedProxy(t *testing.T) {
+	nets, err := ParseTrustedProxyCIDRs("fe80::/10")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.RemoteAddr = "[fe80::9%eth0]:443"
+	r.Header.Set("X-Forwarded-For", "203.0.113.7")
+	if got := clientIP(r, ProxyTrust{CIDRs: nets}); got != "203.0.113.7" {
+		t.Fatalf("clientIP = %q, want 203.0.113.7", got)
+	}
+}
+
 func TestLogAudit_RecordsIPAndUA(t *testing.T) {
 	logger := audit.NewLogger()
 	trusted, err := ParseTrustedProxyCIDRs("10.42.4.181/32")
