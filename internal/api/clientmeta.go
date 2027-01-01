@@ -16,6 +16,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -58,9 +59,11 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 				part += "/128"
 			}
 		}
-		_, n, err := net.ParseCIDR(part)
-		// A mapped range masks to something else than it says.
-		if err != nil || strings.HasPrefix(strings.ToLower(part), "::ffff:") && n.IP.To4() == nil {
+		ip, n, err := net.ParseCIDR(part)
+		// An IPv4-mapped address under a prefix shorter than /96 masks to an
+		// IPv6 range ("::/0") that is not what was written, however the
+		// address is spelled.
+		if err != nil || len(n.Mask) == net.IPv6len && ip.To4() != nil && n.IP.To4() == nil {
 			// The parser's own error repeats the entry, which may be a secret
 			// pasted into the wrong setting.
 			return nil, fmt.Errorf("trusted proxy CIDR entry %d: not an IP or CIDR", i+1)
@@ -68,7 +71,7 @@ func ParseTrustedProxyCIDRs(raw string) ([]*net.IPNet, error) {
 		out = append(out, n)
 	}
 	if len(out) == 0 && strings.TrimSpace(raw) != "" {
-		return nil, fmt.Errorf("trusted proxy CIDRs %q: no address or range", raw)
+		return nil, errors.New("trusted proxy CIDRs: no address or range")
 	}
 	return out, nil
 }

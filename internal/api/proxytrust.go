@@ -70,9 +70,10 @@ const (
 // ProxyHosts is the set of addresses behind one or more DNS names (a headless
 // Service of the ingress), kept current by Run.
 type ProxyHosts struct {
-	names  []string
-	lookup proxyLookup
-	now    func() time.Time
+	positions map[string]int // name -> 1-based place in the setting
+	names     []string
+	lookup    proxyLookup
+	now       func() time.Time
 
 	mu      sync.RWMutex
 	entries map[proxyHostKey]proxyHostEntry
@@ -110,6 +111,9 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 	// One lookup worker per name: two for the same one could finish out of
 	// order and put an older answer back.
 	var names []string
+	// A name is logged as its place in the setting, never as its text: a
+	// secret pasted there can be a well-formed name.
+	positions := map[string]int{}
 	for i, n := range strings.Split(raw, ",") {
 		if n = strings.TrimSpace(n); n == "" {
 			continue
@@ -123,6 +127,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 		// DNS names are case-insensitive.
 		if n = strings.ToLower(strings.TrimSuffix(n, ".")) + "."; !slices.Contains(names, n) {
 			names = append(names, n)
+			positions[n] = i + 1
 		}
 	}
 	if len(names) == 0 {
@@ -131,7 +136,7 @@ func newProxyHosts(ctx context.Context, raw string, lookup proxyLookup, now func
 		}
 		return nil
 	}
-	p := &ProxyHosts{names: names, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
+	p := &ProxyHosts{names: names, positions: positions, lookup: lookup, now: now, entries: map[proxyHostKey]proxyHostEntry{}}
 	p.refresh(ctx)
 	return p
 }
@@ -183,9 +188,8 @@ func (p *ProxyHosts) Run(ctx context.Context) {
 // refresh replaces the addresses of every name and family. A lookup that gives
 // no usable answer leaves the family unknown, and its earlier addresses stop
 // being trusted: a pod address can be given to another pod, which could then
-// write the forwarding headers itself. That includes the resolver's "not
-// found", which does not establish absence: Go reports an alias with no address
-// record the same way. Until a lookup succeeds, a request through that ingress
+// write the forwarding headers itself. The resolver's "not found" is one such
+// case, as it does not establish absence. Until a lookup succeeds, a request through that ingress
 // is attributed to the ingress pod, as with no trusted proxy, and the failure
 // is logged once. An IPv4-only name logs it once for IPv6. Lookups run side by
 // side, so one that hangs does not delay the others.
@@ -208,18 +212,14 @@ func (p *ProxyHosts) refreshOne(ctx context.Context, key proxyHostKey) {
 	switch {
 	case err != nil:
 		if !e.failed {
-			msg := "trusted proxy lookup failed; its addresses are not trusted until it succeeds"
-			if isNotFound(err) {
-				msg = "trusted proxy lookup found no address; none is trusted for this family (is the name fully qualified?)"
-			}
-			slog.Warn(msg, "host", key.name, "network", key.network, "error", err)
+			slog.Warn("trusted proxy lookup failed; its addresses are not trusted until it succeeds", "position", p.positions[key.name], "network", key.network, "reason", lookupReason(err))
 		}
 		p.entries[key] = proxyHostEntry{failed: true}
 		return
 	case e.failed:
-		slog.Info("trusted proxy lookup recovered", "host", key.name, "network", key.network)
+		slog.Info("trusted proxy lookup recovered", "position", p.positions[key.name], "network", key.network)
 	case len(e.ips) > 0 && len(ips) == 0:
-		slog.Warn("trusted proxy lookup no longer returns an address", "host", key.name, "network", key.network)
+		slog.Warn("trusted proxy lookup no longer returns an address", "position", p.positions[key.name], "network", key.network)
 	}
 	p.entries[key] = proxyHostEntry{ips: ips, seenAt: p.now()}
 }
@@ -237,9 +237,17 @@ func (p *ProxyHosts) resolve(ctx context.Context, key proxyHostKey) (ips []net.I
 	return nil, err
 }
 
-func isNotFound(err error) bool {
+// lookupReason says why a lookup failed without the name, which the error's own
+// text repeats.
+func lookupReason(err error) string {
 	var dnsErr *net.DNSError
-	return errors.As(err, &dnsErr) && dnsErr.IsNotFound
+	if errors.As(err, &dnsErr) {
+		return dnsErr.Err
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "lookup error"
 }
 
 // Contains reports whether ip is a current address of one of the names.

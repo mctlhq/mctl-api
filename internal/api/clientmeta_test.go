@@ -307,8 +307,36 @@ func TestParseTrustedProxyCIDRsMappedAddress(t *testing.T) {
 	if err != nil || len(nets) != 1 || nets[0].String() != "198.18.0.7/32" {
 		t.Fatalf("got %v, %v", nets, err)
 	}
-	if nets, err := ParseTrustedProxyCIDRs("::ffff:198.18.0.0/24"); err == nil {
-		t.Fatalf("a mapped range was read as %v", nets)
+	for _, raw := range []string{"::ffff:198.18.0.0/24", "0:0:0:0:0:ffff:c612:7/0", "0::FFFF:198.18.0.7/32"} {
+		if nets, err := ParseTrustedProxyCIDRs(raw); err == nil {
+			t.Errorf("%q was read as %v", raw, nets)
+		}
+	}
+	for _, raw := range []string{"::/0", "fd00::/8", "::ffff:198.18.0.0/120"} {
+		if _, err := ParseTrustedProxyCIDRs(raw); err != nil {
+			t.Errorf("%q refused: %v", raw, err)
+		}
+	}
+}
+
+// A token pasted into the host setting is a well-formed name.
+func TestProxyHostNamesAreNotLogged(t *testing.T) {
+	const raw = "svc-example-name"
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	up := atomic.Bool{}
+	p := newProxyHosts(context.Background(), raw, func(context.Context, string, string) ([]net.IP, error) {
+		if up.Load() {
+			return []net.IP{net.ParseIP("10.0.0.1")}, nil
+		}
+		return nil, &net.DNSError{Err: "no such host", Name: raw + ".", IsNotFound: true}
+	}, time.Now)
+	up.Store(true)
+	p.refresh(context.Background())
+	slog.SetDefault(prev)
+	if !strings.Contains(logs.String(), "position=1") || strings.Contains(logs.String(), raw) {
+		t.Errorf("logs = %s", logs.String())
 	}
 }
 

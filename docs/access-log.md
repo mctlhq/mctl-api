@@ -41,7 +41,7 @@ record of its `POST /mcp`.
 
 | Variable | Meaning |
 |---|---|
-| `TRUSTED_PROXY_HOSTS` | DNS names (a headless Service of the ingress) whose addresses may set `X-Forwarded-For`; resolved every 10s. An entry that is not a DNS name (an address, a range, a URL) is logged as an error and ignored. A lookup that fails twice in a row within one refresh drops the addresses until it succeeds again. Names must be fully qualified: they are looked up rooted, without the resolver's search list |
+| `TRUSTED_PROXY_HOSTS` | DNS names (a headless Service of the ingress) whose addresses may set `X-Forwarded-For`; resolved every 10s. An entry that is not a DNS name (an address, a range, a URL) is logged as an error and ignored. A lookup that fails twice in a row within one refresh drops the addresses until it succeeds again. Names must be fully qualified: they are looked up rooted, without the resolver's search list. Log lines name an entry by its position in the setting, never by its text |
 | `TRUSTED_PROXY_CIDRS` | the same, as fixed ranges |
 | `TRUSTED_EDGE_CIDRS` | CDN ranges; `Cf-Connecting-Ip` is read only when the address the ingress saw is inside one |
 

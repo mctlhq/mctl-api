@@ -466,7 +466,7 @@ func TestProxyHostsAfterAFailedLookup(t *testing.T) {
 		want string
 	}{
 		"failed":    {context.DeadlineExceeded, "lookup failed"},
-		"not found": {&net.DNSError{Err: "no such host", IsNotFound: true}, "found no address"},
+		"not found": {&net.DNSError{Err: "no such host", Name: "ingress.example.test", IsNotFound: true}, "no such host"},
 	} {
 		var logs bytes.Buffer
 		prev := slog.Default()
