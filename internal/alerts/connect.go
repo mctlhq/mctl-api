@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -81,6 +83,13 @@ func transientConnectError(err error) bool {
 	}
 	var opErr *net.OpError
 	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	// Accepted and then closed or reset before startup completed: a server or
+	// proxy that is restarting, or not yet forwarding. TLS alerts and
+	// certificate errors are none of these.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
 	var dnsErr *net.DNSError

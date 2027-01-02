@@ -3,8 +3,10 @@ package alerts
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -127,6 +129,48 @@ func TestConnectMigrationRetriesSilentServer(t *testing.T) {
 	}
 }
 
+// A server that accepts and then drops the connection, cleanly or with a reset,
+// before or after reading the client's first message.
+func TestConnectMigrationRetriesDroppedConnection(t *testing.T) {
+	for _, sslmode := range []string{"disable", "require"} {
+		for _, tc := range []struct {
+			name        string
+			read, reset bool
+		}{{"close", false, false}, {"read then close", true, false}, {"reset", false, true}, {"read then reset", true, true}} {
+			t.Run(sslmode+" "+tc.name, func(t *testing.T) {
+				l := listen(t, "127.0.0.1:0")
+				var count atomic.Int32
+				go func() {
+					for {
+						c, err := l.Accept()
+						if err != nil {
+							return
+						}
+						count.Add(1)
+						if tc.read {
+							_, _ = c.Read(make([]byte, 512))
+						}
+						if tc.reset {
+							_ = c.(*net.TCPConn).SetLinger(0)
+						}
+						_ = c.Close()
+					}
+				}()
+				p := testConnectPolicy
+				p.window = 500 * time.Millisecond
+				url := "postgresql://u:p@" + l.Addr().String() + "/d?sslmode=" + sslmode
+				if _, err := connectMigration(context.Background(), url, p); err == nil {
+					t.Fatal("want an error")
+				}
+				if n := count.Load(); n < 2 {
+					_, err := connectMigration(context.Background(), url, p)
+					t.Fatalf("connections = %d, want a retry: %v", n, err)
+				}
+			})
+		}
+	}
+}
+
 func TestConnectMigrationServerReplies(t *testing.T) {
 	for _, tc := range []struct {
 		code  string
@@ -221,7 +265,10 @@ func TestTransientConnectError(t *testing.T) {
 	}{
 		"dial":  {&net.OpError{Op: "dial", Err: errors.New("refused")}, true},
 		"dns":   {&net.DNSError{Err: "no such host"}, true},
-		"read":  {&net.OpError{Op: "read", Err: errors.New("reset")}, false},
+		"read":  {&net.OpError{Op: "read", Err: errors.New("refused by policy")}, false},
+		"reset": {&net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},
+		"eof":   {io.ErrUnexpectedEOF, true},
+		"alert": {&net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")}, false},
 		"other": {errors.New("x509: certificate signed by unknown authority"), false},
 	} {
 		if got := transientConnectError(tc.err); got != tc.want {
