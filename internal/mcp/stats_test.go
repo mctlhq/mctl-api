@@ -670,6 +670,10 @@ type statsFakeOpts struct {
 	agentRunsMissing string
 	// groups overrides the non-admin whoami teams. Empty means {"labs"}.
 	groups []string
+	// failDayPrefix makes the per-day usage read whose since starts with it fail.
+	failDayPrefix string
+	// truncDayPrefix makes that per-day usage read answer truncated.
+	truncDayPrefix string
 }
 
 type statsFake struct {
@@ -790,6 +794,16 @@ func (f *statsFake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v1/platform-skills":
 		writeResp(w, map[string]any{"items": []any{map[string]any{}, map[string]any{}}, "count": 2})
 	case r.URL.Path == "/api/v1/usage/summary":
+		if since := r.URL.Query().Get("since"); since != "" {
+			if f.opts.failDayPrefix != "" && strings.HasPrefix(since, f.opts.failDayPrefix) {
+				http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+				return
+			}
+			if f.opts.truncDayPrefix != "" && strings.HasPrefix(since, f.opts.truncDayPrefix) {
+				writeResp(w, map[string]any{"group_by": "canonical_model", "buckets": []any{}, "truncated": true, "limit": 1000})
+				return
+			}
+		}
 		f.writeUsage(w, r.URL.Query().Get("group_by"))
 	case r.URL.Path == "/api/v1/agents":
 		writeResp(w, map[string]any{"items": []any{map[string]any{
@@ -1059,6 +1073,65 @@ func TestStatsDashboard_PartialAgentRunsAreNotTotals(t *testing.T) {
 		raw, _ := json.Marshal(d)
 		if d.Agents.RecentRuns.Available || d.Agents.RecentRuns.Total != 0 || !strings.Contains(string(raw), "history not listed") {
 			t.Errorf("%s: runs %+v, gaps %s", key, d.Agents.RecentRuns, raw)
+		}
+	}
+}
+
+func TestStatsDashboard_UsageByDay(t *testing.T) {
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	failDay := today.AddDate(0, 0, -3).Format(time.DateOnly)
+	truncDay := today.AddDate(0, 0, -5).Format(time.DateOnly)
+	fake := newStatsFake(t, statsFakeOpts{admin: true, failDayPrefix: failDay, truncDayPrefix: truncDay})
+	srv := fake.server(t)
+	defer srv.Close()
+
+	d := decodeDash(t, callStats(t, srv.URL, nil))
+	days := d.Usage.ByDay
+	if len(days) != statsUsageDays {
+		t.Fatalf("byDay = %d entries", len(days))
+	}
+	if days[len(days)-1].Day != today.Format(time.DateOnly) || days[0].Day != today.AddDate(0, 0, -13).Format(time.DateOnly) {
+		t.Fatalf("days = %s .. %s", days[0].Day, days[len(days)-1].Day)
+	}
+	gaps := strings.Join(d.Platform.DataGaps, "\n")
+	for _, day := range days {
+		wantMissing := day.Day == failDay || day.Day == truncDay
+		if day.Missing != wantMissing {
+			t.Errorf("day %s missing = %v", day.Day, day.Missing)
+		}
+		if wantMissing != strings.Contains(gaps, day.Day) {
+			t.Errorf("day %s gap listed = %v", day.Day, !wantMissing)
+		}
+		if !wantMissing && len(day.Models) != 1 {
+			t.Errorf("day %s models = %+v", day.Day, day.Models)
+		}
+	}
+	var queries int
+	for _, h := range fake.snapshot() {
+		if strings.Contains(h, "group_by=canonical_model") && strings.Contains(h, "since=") {
+			queries++
+			if !strings.Contains(h, "until=") || !strings.Contains(h, "limit=1000") {
+				t.Errorf("query = %s", h)
+			}
+		}
+	}
+	if queries != statsUsageDays {
+		t.Errorf("per-day queries = %d", queries)
+	}
+}
+
+func TestStatsDashboard_NonAdminHasNoUsageByDay(t *testing.T) {
+	fake := newStatsFake(t, statsFakeOpts{admin: false})
+	srv := fake.server(t)
+	defer srv.Close()
+
+	d := decodeDash(t, callStats(t, srv.URL, nil))
+	if d.Usage.ByDay == nil || len(d.Usage.ByDay) != 0 {
+		t.Fatalf("byDay = %#v", d.Usage.ByDay)
+	}
+	for _, h := range fake.snapshot() {
+		if strings.Contains(h, "/usage/summary") {
+			t.Fatalf("usage endpoint called: %s", h)
 		}
 	}
 }
