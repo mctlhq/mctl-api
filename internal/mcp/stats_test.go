@@ -1154,10 +1154,11 @@ func TestFetchUsageDays_NoBucketsIsMissing(t *testing.T) {
 }
 
 func TestFetchUsageDays_UnrecordedTokens(t *testing.T) {
-	for body, want := range map[string]bool{
-		`{"buckets":[{"key":"m","count":1}],"truncated":false}`:                                    true,
-		`{"buckets":[{"key":"m","count":1,"input_tokens":3}],"truncated":false}`:                   true,
-		`{"buckets":[{"key":"m","count":1,"input_tokens":0,"output_tokens":0}],"truncated":false}`: false,
+	for body, want := range map[string][2]bool{ // no input, no output
+		`{"buckets":[{"key":"m","count":1}],"truncated":false}`:                                    {true, true},
+		`{"buckets":[{"key":"m","count":1,"output_tokens":0}],"truncated":false}`:                  {true, false},
+		`{"buckets":[{"key":"m","count":1,"input_tokens":3}],"truncated":false}`:                   {false, true},
+		`{"buckets":[{"key":"m","count":1,"input_tokens":0,"output_tokens":0}],"truncated":false}`: {false, false},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(body))
@@ -1165,7 +1166,7 @@ func TestFetchUsageDays_UnrecordedTokens(t *testing.T) {
 		days, _ := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), time.Now())
 		srv.Close()
 		for _, day := range days {
-			if day.Missing || day.Unrecorded != want {
+			if day.Missing || len(day.Models) != 1 || [2]bool{day.Models[0].NoInput, day.Models[0].NoOutput} != want {
 				t.Errorf("body %q: day %s = %+v", body, day.Day, day)
 			}
 		}

@@ -915,10 +915,6 @@ func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsag
 					errs[i] = fmt.Errorf("ответ с пустым bucket")
 					return
 				}
-				// The day stays, but its total is a lower bound.
-				if b.InputTokens == nil || b.OutputTokens == nil {
-					days[i].Unrecorded = true
-				}
 				buckets = append(buckets, *b)
 			}
 			days[i].Models = orRows(usageRows("canonical_model", buckets))
@@ -997,6 +993,8 @@ func rowFromBucket(b apiBucket, empty string) statsUsageRow {
 		Output:     n64(b.OutputTokens),
 		CacheRead:  n64(b.CacheReadTokens),
 		CacheWrite: n64(b.CacheWriteTokens),
+		NoInput:    b.InputTokens == nil,
+		NoOutput:   b.OutputTokens == nil,
 	}
 }
 
@@ -1918,8 +1916,6 @@ type statsUsageDay struct {
 	Day     string          `json:"day"`
 	Missing bool            `json:"missing"` // read failed: unknown, not zero
 	Models  []statsUsageRow `json:"models"`
-	// Unrecorded: some model has calls without input or output token counts.
-	Unrecorded bool `json:"unrecorded"`
 }
 
 type statsTotals struct {
@@ -1945,6 +1941,9 @@ type statsUsageRow struct {
 	Output     int64   `json:"output"`
 	CacheRead  int64   `json:"cache_read"`
 	CacheWrite int64   `json:"cache_write"`
+	// The ledger recorded no such count: the zero above is unknown, not zero.
+	NoInput  bool `json:"no_input,omitempty"`
+	NoOutput bool `json:"no_output,omitempty"`
 }
 
 type statsAgents struct {

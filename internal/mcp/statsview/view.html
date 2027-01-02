@@ -578,6 +578,9 @@ window.addEventListener("message", function (ev) {
 
     const value = (m) => outputOnly ? num(m.output) : num(m.input) + num(m.output) + num(m.cache_read) + num(m.cache_write);
 
+    // A count the selected metric needs was not recorded.
+    const unrecorded = (m) => Boolean(outputOnly ? m.no_output : m.no_input || m.no_output);
+
     function split(values, n) {
       const sum = values.reduce((a, b) => a + b, 0);
       let acc = 0, used = 0;
@@ -613,16 +616,20 @@ window.addEventListener("message", function (ev) {
       const color = (k) => k === OTHER ? COLORS.length - 1 : colorOf.get(k);
       const totals = new Map();
       raw.forEach((v, k) => totals.set(groupOf(k), (totals.get(groupOf(k)) || 0) + v));
+      const gaps = new Set();
+      days.forEach((d) => modelsOf(d).forEach((m) => { if (unrecorded(m)) gaps.add(groupOf(m.key)); }));
       const keys = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a));
       const all = keys.reduce((a, k) => a + totals.get(k), 0);
-      el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k === OTHER ? "другие" : k)} · ${fmtTokens(totals.get(k))} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%</span>`).join("");
-      // Missing days, and days with calls but no recorded tokens, are unknown, never
-      // zero: with none known there is no total to show.
-      const unknown = (d) => d.missing || (d.unrecorded && !modelsOf(d).reduce((a, m) => a + value(m), 0));
-      const partial = days.some((d) => d.unrecorded && !unknown(d));
+      // Unrecorded is never zero: a count with nothing known is not shown as a number,
+      // one with something known is a lower bound (*).
+      const amount = (k) => !gaps.has(k) || totals.get(k) ? `${fmtTokens(totals.get(k))}${gaps.has(k) ? "*" : ""} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%` : "нет данных";
+      el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k === OTHER ? "другие" : k)} · ${amount(k)}</span>`).join("");
+      const gapDay = (d) => modelsOf(d).some(unrecorded);
+      const unknown = (d) => d.missing || (gapDay(d) && !modelsOf(d).reduce((a, m) => a + value(m), 0));
+      const partial = days.some((d) => gapDay(d) && !unknown(d));
       const read = days.filter((d) => !unknown(d)).length;
       el("sand-note").textContent = !read ? "нет данных о токенах ни за один день" : fmtTokens(all) + (read < days.length ? ` за ${read} из ${days.length} дней · есть дни без данных (?)` : "") + (partial ? " · токены записаны не полностью (*)" : "");
-      el("sand-days").innerHTML = days.map((d) => `<span style="flex:1;text-align:center">${esc(String(d.day).slice(8))}${unknown(d) ? "?" : d.unrecorded ? "*" : ""}</span>`).join("");
+      el("sand-days").innerHTML = days.map((d) => `<span style="flex:1;text-align:center">${esc(String(d.day).slice(8))}${unknown(d) ? "?" : gapDay(d) ? "*" : ""}</span>`).join("");
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
