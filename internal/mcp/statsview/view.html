@@ -115,6 +115,7 @@
   @media (max-width: 1180px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
   @media (max-width: 720px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 640px) { .grid-2, .grid-3 { grid-template-columns: 1fr; } .bar-row { grid-template-columns: 110px 1fr 80px; } }
+  .sand-btn { padding: 4px 10px; border-radius: 7px; border: 1px solid var(--border-strong); background: transparent; color: var(--text-muted); font-size: 12px; cursor: pointer; }
 </style>
 <script>
 window.__mctlQueue = [];
@@ -125,14 +126,14 @@ window.addEventListener("message", function (ev) {
 </script>
 </head>
 <body>
-<script id="mctl-snapshot" type="application/json">{"meta":{"uri":"ui://mctl-stats/view-4.html","mimeType":"text/html;profile=mcp-app","apiBase":"","user":"","admin":false,"teams":[],"namespaces":[],"dataAsOf":"встроенный пустой снимок","dataAsOfIso":"","live":false},"tenants":[],"services":[],"incidents":{"available":false,"active":[],"resolvedSummary":{"count":0,"by_severity":{},"by_type":{},"by_source":{},"by_tenant":{},"by_resolver":{},"daily":[],"recent":[]}},"usage":{"available":false,"totals":{"invocations":0,"success":0,"error":0,"interrupted":0,"calculated_cost":0,"provider_reported_cost":null,"invoice_reconciled_cost":null,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"web_search_requests":0},"byAgent":[],"byModel":[],"byStage":[],"byProvider":[],"byRepo":[]},"agents":{"available":false,"registry":[],"profiles":[],"releases":[],"executions":{"count":0,"by_agent":{},"by_repo":{},"by_phase":{},"oldest_cet":"","newest_cet":""},"ownership":{"count":0,"truncated":false,"as_of_cet":"","by_status":{"terminal":0,"released":0,"stuck":0},"stuck":[]},"skillsCount":0,"recentRuns":{"available":false,"total":0,"succeeded":0,"failed":0}},"epics":[],"readyItems":[],"platform":{"operations":{"count":0,"by_risk":{},"by_scope":{}},"commerce":{"available":false},"domains":[],"syncWindows":{"available":false,"apps":null,"platform":null,"default":null},"signups":[],"events":{},"dataGaps":["Нет связи с MCP Apps host: показан пустой встроенный снимок. Кнопка «Обновить» запрашивает живые данные через клиент."]}}</script>
+<script id="mctl-snapshot" type="application/json">{"meta":{"uri":"ui://mctl-stats/view-5.html","mimeType":"text/html;profile=mcp-app","apiBase":"","user":"","admin":false,"teams":[],"namespaces":[],"dataAsOf":"встроенный пустой снимок","dataAsOfIso":"","live":false},"tenants":[],"services":[],"incidents":{"available":false,"active":[],"resolvedSummary":{"count":0,"by_severity":{},"by_type":{},"by_source":{},"by_tenant":{},"by_resolver":{},"daily":[],"recent":[]}},"usage":{"available":false,"totals":{"invocations":0,"success":0,"error":0,"interrupted":0,"calculated_cost":0,"provider_reported_cost":null,"invoice_reconciled_cost":null,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"web_search_requests":0},"byAgent":[],"byModel":[],"byStage":[],"byProvider":[],"byRepo":[]},"agents":{"available":false,"registry":[],"profiles":[],"releases":[],"executions":{"count":0,"by_agent":{},"by_repo":{},"by_phase":{},"oldest_cet":"","newest_cet":""},"ownership":{"count":0,"truncated":false,"as_of_cet":"","by_status":{"terminal":0,"released":0,"stuck":0},"stuck":[]},"skillsCount":0,"recentRuns":{"available":false,"total":0,"succeeded":0,"failed":0}},"epics":[],"readyItems":[],"platform":{"operations":{"count":0,"by_risk":{},"by_scope":{}},"commerce":{"available":false},"domains":[],"syncWindows":{"available":false,"apps":null,"platform":null,"default":null},"signups":[],"events":{},"dataGaps":["Нет связи с MCP Apps host: показан пустой встроенный снимок. Кнопка «Обновить» запрашивает живые данные через клиент."]}}</script>
 <header class="header">
   <div class="brand">
     <div class="logo">MC</div>
     <div class="title-block">
       <h1>Консоль статистики платформы MCTL</h1>
       <div class="sub">
-        <span class="mono">ui://mctl-stats/view-4.html</span><span>·</span>
+        <span class="mono">ui://mctl-stats/view-5.html</span><span>·</span>
         <span id="hdr-user" class="mono"></span><span>·</span>
         <span id="hdr-asof"></span>
       </div>
@@ -194,6 +195,15 @@ window.addEventListener("message", function (ev) {
   </section>
   <section id="tab-usage" class="tab-panel hidden">
     <div id="usage-banner"></div>
+    <div class="card" id="sand-card">
+      <div class="card-head"><h2 class="card-title">Доли токенов по моделям, 14 дней (UTC)</h2><span class="card-note" id="sand-note"></span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <button class="sand-btn" id="sand-metric"></button><button class="sand-btn" id="sand-scale"></button><button class="sand-btn" id="sand-live"></button><button class="sand-btn" id="sand-sound"></button>
+      </div>
+      <div id="sand-legend" style="display:flex;gap:14px;flex-wrap:wrap;font-size:11px;margin-bottom:8px"></div>
+      <canvas id="sand-canvas" style="width:100%;height:280px;display:block"></canvas>
+      <div id="sand-days" class="mono" style="display:flex;font-size:10px;color:var(--text-muted)"></div>
+    </div>
     <div class="grid-2">
       <div class="card"><div class="card-head"><h2 class="card-title">По агентам</h2></div><div class="table-wrap" id="usage-agents-table"></div></div>
       <div class="card"><div class="card-head"><h2 class="card-title">По стадиям DevLoop и провайдерам</h2></div><div id="usage-stages-providers"></div></div>
@@ -536,6 +546,196 @@ window.addEventListener("message", function (ev) {
     document.getElementById("usage-repos-table").innerHTML = repos.length ? `<table><thead><tr><th>Репозиторий</th><th class="num">Вызовы</th><th class="num">Output</th><th class="num">Оценка USD</th></tr></thead><tbody>${repos.map((r) => `<tr><td class="mono" style="font-size:11px">${esc(r.key)}</td><td class="num">${fmtInt(r.count)}</td><td class="num">${fmtTokens(r.output)}</td><td class="num">${fmtUsd(r.cost)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty-box">Нет разбивки по репозиториям.</div>`;
   }
 
+  // Token sand: one column per UTC day, one grain colour per model.
+  // Reads DATA.usage.byDay = [{day, missing, models: [statsUsageRow]}].
+  const sand = (function () {
+    const el = (id) => document.getElementById(id);
+    const canvas = el("sand-canvas");
+    const gl = canvas.getContext("webgl", { antialias: false, preserveDrawingBuffer: true });
+    const COLORS = [[0.93, 0.47, 0.27], [0.22, 0.74, 0.97], [0.06, 0.73, 0.51], [0.65, 0.55, 0.98], [0.96, 0.62, 0.04], [0.45, 0.52, 0.61]];
+    const colorOf = new Map();
+    const OTHER = Symbol("other"); // never equal to a model key
+    let onScreen = false;
+    let outputOnly = false, byVolume = false, live = true, audio = null, soundOn = false;
+    let shown = new Map(), count = 0, landings = [], landed = 0, t0 = 0, end = 0, raf = 0, last = 0, U = {};
+
+    function setup() {
+      const program = gl.createProgram();
+      [[gl.VERTEX_SHADER, "attribute vec2 target;attribute float start,seed;attribute vec3 color;uniform vec2 res;uniform float time,size,gravity;varying vec3 v;void main(){float t=time-start;float y=min(target.y,.5*gravity*t*t);float air=clamp((target.y-y)/200.,0.,1.);float x=target.x+sin(seed*40.+t*7.)*3.*air;gl_Position=t<0.?vec4(2.,2.,0.,1.):vec4(x/res.x*2.-1.,1.-y/res.y*2.,0.,1.);gl_PointSize=size;v=color*(.72+.45*seed)+.25*air;}"],
+        [gl.FRAGMENT_SHADER, "precision mediump float;varying vec3 v;void main(){gl_FragColor=vec4(v,1.);}"]].forEach(([type, src]) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(program, s);
+      });
+      gl.linkProgram(program); gl.useProgram(program);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      [["target", 2, 0], ["start", 1, 2], ["color", 3, 3], ["seed", 1, 6]].forEach(([name, n, off]) => {
+        const loc = gl.getAttribLocation(program, name);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 28, off * 4);
+      });
+      ["res", "time", "size", "gravity"].forEach((n) => { U[n] = gl.getUniformLocation(program, n); });
+    }
+
+    const value = (m) => outputOnly ? num(m.output) : num(m.input) + num(m.output) + num(m.cache_read) + num(m.cache_write);
+
+    // A count the selected metric needs was not recorded.
+    const unrecorded = (m) => Boolean(outputOnly ? m.no_output : m.no_input || m.no_output || m.no_cache);
+
+    function split(values, n) {
+      const sum = values.reduce((a, b) => a + b, 0);
+      let acc = 0, used = 0;
+      return values.map((v) => { acc += v; const upto = sum ? Math.round(n * acc / sum) : 0; const part = upto - used; used = upto; return part; });
+    }
+
+    // Grains already on screen with the same colour stay put; only new ones fall.
+    function render() {
+      const days = arr(obj(DATA.usage).byDay);
+      el("sand-card").style.display = days.length && gl ? "" : "none";
+      el("sand-metric").textContent = outputOnly ? "Только output" : "Все токены";
+      el("sand-scale").textContent = byVolume ? "Объём" : "Доли";
+      el("sand-live").textContent = live ? "Обновление: 60 с" : "Обновление: выкл";
+      el("sand-sound").textContent = soundOn ? "Звук: вкл" : "Звук: выкл";
+      if (!days.length || !gl) return;
+
+      const raw = new Map();
+      const modelsOf = (d) => d.missing ? [] : arr(d.models);
+      days.forEach((d) => modelsOf(d).forEach((m) => { raw.set(m.key, (raw.get(m.key) || 0) + value(m)); }));
+      // Five models get their own colour; the rest are summed as "other".
+      const top = [...raw.keys()].sort((a, b) => raw.get(b) - raw.get(a));
+      // A model keeps its colour while it stays in the top five; a freed slot goes to the newcomer.
+      const leaders = top.slice(0, COLORS.length - 1);
+      [...colorOf.keys()].forEach((k) => { if (!leaders.includes(k)) colorOf.delete(k); });
+      leaders.forEach((k) => {
+        if (colorOf.has(k)) return;
+        const used = new Set(colorOf.values());
+        let slot = 0;
+        while (used.has(slot)) slot++;
+        colorOf.set(k, slot);
+      });
+      const groupOf = (k) => colorOf.has(k) ? k : OTHER;
+      const color = (k) => k === OTHER ? COLORS.length - 1 : colorOf.get(k);
+      const totals = new Map();
+      raw.forEach((v, k) => totals.set(groupOf(k), (totals.get(groupOf(k)) || 0) + v));
+      const gaps = new Set();
+      days.forEach((d) => modelsOf(d).forEach((m) => { if (unrecorded(m)) gaps.add(groupOf(m.key)); }));
+      const keys = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a));
+      const all = keys.reduce((a, k) => a + totals.get(k), 0);
+      // Unrecorded is never zero: a count with nothing known is not shown as a number,
+      // one with something known is a lower bound (*).
+      // With anything unknown, a share is only a share of what is known.
+      const of = gaps.size || days.some((d) => d.missing) ? " от известных" : "";
+      const share = (k) => all ? ` · ${(100 * totals.get(k) / all).toFixed(1)}%${of}` : ""; // no share of nothing
+      const amount = (k) => !gaps.has(k) || totals.get(k) ? `${fmtTokens(totals.get(k))}${gaps.has(k) ? "*" : ""}${share(k)}` : "нет данных";
+      el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k === OTHER ? "другие" : k)} · ${amount(k)}</span>`).join("");
+      const gapDay = (d) => modelsOf(d).some(unrecorded);
+      const unknown = (d) => d.missing || (gapDay(d) && !modelsOf(d).reduce((a, m) => a + value(m), 0));
+      const partial = days.some((d) => gapDay(d) && !unknown(d));
+      const read = days.filter((d) => !unknown(d)).length;
+      el("sand-note").textContent = !read ? "нет данных о токенах ни за один день" : fmtTokens(all) + (read < days.length ? ` за ${read} из ${days.length} дней · есть дни без данных (?)` : "") + (partial ? " · токены записаны не полностью (*)" : "");
+      el("sand-days").innerHTML = days.map((d) => `<span style="flex:1;text-align:center">${esc(String(d.day).slice(8))}${unknown(d) ? "?" : gapDay(d) ? "*" : ""}</span>`).join("");
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
+      if (!W || !H) return; // hidden tab: ResizeObserver renders once it is shown
+      if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; shown = new Map(); }
+
+      const slot = W / days.length, cell = Math.max(2, Math.round(3 * dpr));
+      const perRow = Math.max(1, Math.floor(slot * 0.8 / cell)), maxRows = Math.floor(H / cell);
+      const dayTotals = days.map((d) => modelsOf(d).reduce((a, m) => a + value(m), 0));
+      const maxTotal = Math.max(1, ...dayTotals);
+      const gravity = H * 2.5, now = shown.size ? (performance.now() - t0) / 1000 : 0;
+      if (!shown.size) t0 = performance.now();
+      const next = new Map(), data = [], fresh = [];
+      days.forEach((day, i) => {
+        // A day with any tokens keeps at least one row: only a zero day is empty.
+        const grains = dayTotals[i] ? perRow * (byVolume ? Math.max(1, Math.round(maxRows * dayTotals[i] / maxTotal)) : maxRows) : 0;
+        const byKey = new Map();
+        modelsOf(day).forEach((m) => { byKey.set(groupOf(m.key), (byKey.get(groupOf(m.key)) || 0) + value(m)); });
+        const parts = split(keys.map((k) => byKey.get(k) || 0), grains);
+        const x0 = slot * i + (slot - perRow * cell) / 2;
+        let k = 0;
+        parts.forEach((part, p) => {
+          const c = color(keys[p]);
+          for (let j = 0; j < part; j++, k++) {
+            const x = x0 + (k % perRow) * cell + cell / 2, y = H - Math.floor(k / perRow) * cell - cell / 2;
+            const id = day.day + ":" + k, old = shown.get(id), seed = old ? old.seed : Math.random();
+            const start = old && old.color === c ? old.start : now + (now ? 0 : i * 0.2) + k / grains * 1.2 + seed * 0.08;
+            next.set(id, { color: c, seed, start });
+            data.push(x, y, start, ...COLORS[c], seed);
+            const hit = start + Math.sqrt(2 * y / gravity);
+            if (hit > now) fresh.push(hit);
+          }
+        });
+      });
+      shown = next;
+      count = data.length / 7;
+      landings = fresh.sort((a, b) => a - b);
+      landed = 0;
+      end = landings.length ? landings[landings.length - 1] : now;
+      gl.viewport(0, 0, W, H);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+      gl.uniform2f(U.res, W, H);
+      gl.uniform1f(U.size, cell - (cell > 3 ? 1 : 0));
+      gl.uniform1f(U.gravity, gravity);
+      if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
+    }
+
+    function frame(stamp) {
+      const time = (stamp - t0) / 1000, dt = Math.max(0.001, (stamp - last) / 1000);
+      last = stamp;
+      let hits = 0;
+      while (landed < landings.length && landings[landed] <= time) { landed++; hits++; }
+      if (audio) setVolume(soundOn && onScreen ? 0.5 * Math.min(1, Math.sqrt(hits / dt / 8000)) : 0);
+      gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.uniform1f(U.time, time);
+      gl.drawArrays(gl.POINTS, 0, count);
+      raf = time < end + 0.3 ? requestAnimationFrame(frame) : 0; // idle once the sand has settled
+    }
+
+    // Every level fades out unless the next frame renews it, so the loop goes
+    // silent when frames stop: sand settled, tab in the background, view offscreen.
+    function setVolume(level) {
+      const gain = audio.gain.gain, at = audio.ctx.currentTime;
+      gain.cancelScheduledValues(at);
+      gain.setTargetAtTime(level, at, 0.04);
+      gain.setTargetAtTime(0, at + 0.2, 0.04);
+    }
+
+    function initAudio() {
+      const ctx = new AudioContext(), buf = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), ch = buf.getChannelData(0);
+      for (let i = 0; i < ch.length; i++) ch[i] = (Math.random() * 2 - 1) * (Math.random() < 0.08 ? 1 : 0.18);
+      const src = ctx.createBufferSource(), filter = ctx.createBiquadFilter(), gain = ctx.createGain();
+      src.buffer = buf; src.loop = true; filter.type = "bandpass"; filter.frequency.value = 3500; gain.gain.value = 0;
+      src.connect(filter); filter.connect(gain); gain.connect(ctx.destination); src.start();
+      audio = { ctx, gain };
+    }
+
+    if (gl) {
+      setup();
+      // A lost context takes the program and buffer with it: rebuild and redraw.
+      canvas.addEventListener("webglcontextlost", (e) => e.preventDefault());
+      canvas.addEventListener("webglcontextrestored", () => { setup(); shown = new Map(); render(); });
+      el("sand-metric").onclick = () => { outputOnly = !outputOnly; render(); };
+      el("sand-scale").onclick = () => { byVolume = !byVolume; render(); };
+      el("sand-live").onclick = () => { live = !live; render(); };
+      el("sand-sound").onclick = () => {
+        soundOn = !soundOn;
+        if (!audio) initAudio();
+        audio.ctx.resume();
+        shown = new Map();
+        render();
+      };
+      new ResizeObserver(() => render()).observe(canvas);
+      new IntersectionObserver((e) => { onScreen = e[e.length - 1].isIntersecting; }).observe(canvas);
+      // Live: ask the host for a fresh snapshot while the card is actually on screen.
+      setInterval(() => {
+        if (live && !document.hidden && onScreen && arr(obj(DATA.usage).byDay).length && window.parent !== window) document.getElementById("btn-bridge-refresh").click();
+      }, 60000);
+    }
+    return { render };
+  })();
+  function renderSand() { sand.render(); }
+
   // Counts of a history that was not read would pass for "no runs".
   function recentRunsText(runs) {
     return runs.available ? `<strong>${fmtInt(runs.succeeded)} succeeded</strong>, <strong>${fmtInt(runs.failed)} failed</strong> из ${fmtInt(runs.total)}` : `<strong>недоступно</strong>`;
@@ -605,6 +805,7 @@ window.addEventListener("message", function (ev) {
     renderServicesTab();
     renderIncidentsTab();
     renderUsageTab();
+    renderSand();
     renderAgentsTab();
     renderRoadmapTab();
   }

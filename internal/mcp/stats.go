@@ -42,7 +42,7 @@ import (
 // embedded and makes no network requests of its own; live numbers arrive as
 // the structuredContent of mctl_stats_dashboard.
 const (
-	statsAppURI         = "ui://mctl-stats/view-4.html"
+	statsAppURI         = "ui://mctl-stats/view-5.html"
 	statsAppMIME        = "text/html;profile=mcp-app"
 	statsCollectBudget  = 20 * time.Second
 	statsStatusCap      = 40
@@ -66,6 +66,7 @@ var statsRetiredAppURIs = []string{
 	"ui://mctl-stats/view.html",
 	"ui://mctl-stats/view-2.html",
 	"ui://mctl-stats/view-3.html",
+	"ui://mctl-stats/view-4.html",
 }
 
 // hideRetiredStatsApps drops the retired view URIs from a resources/list page.
@@ -145,7 +146,7 @@ Read-only aggregate for the caller's own teams: tenants, services with ArgoCD sy
 
 Non-admins only receive their own teams. Pass team or namespace to narrow further; omit both (or pass "all") for every team the caller may see.
 
-The interactive console is the MCP App at ui://mctl-stats/view-4.html. structuredContent matches that view; the text is a short summary for clients without a UI.`),
+The interactive console is the MCP App at ui://mctl-stats/view-5.html. structuredContent matches that view; the text is a short summary for clients without a UI.`),
 		mcplib.WithString("team",
 			mcplib.Description("Optional team (tenant) filter. Omit or pass \"all\" for every team the caller may see."),
 		),
@@ -791,6 +792,13 @@ func (s *Server) fetchUsage(ctx context.Context) (statsUsage, []string) {
 	}
 	parts := make([]part, len(groups))
 	var wg sync.WaitGroup
+	var byDay []statsUsageDay
+	var dayGaps []string
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		byDay, dayGaps = s.fetchUsageDays(ctx, time.Now())
+	}()
 	for i, group := range groups {
 		wg.Add(1)
 		go func(i int, group string) {
@@ -809,7 +817,8 @@ func (s *Server) fetchUsage(ctx context.Context) (statsUsage, []string) {
 	}
 	wg.Wait()
 
-	var gaps []string
+	u.ByDay = byDay
+	gaps := dayGaps
 	ok := 0
 	for i, group := range groups {
 		if parts[i].err != nil {
@@ -846,6 +855,93 @@ func (s *Server) fetchUsage(ctx context.Context) (statsUsage, []string) {
 		}
 	}
 	return u, gaps
+}
+
+// fetchUsageDays reads the ledger once per UTC day for the last statsUsageDays
+// days, today included, oldest first. The ledger treats since as inclusive
+// (recorded_at >= since) and until as exclusive (recorded_at < until), so a
+// record at midnight is counted in exactly one day. A day that could not be
+// read completely is marked Missing: unknown, never zero. The gaps name all such
+// days in one line per cause, so a dead ledger does not flood the list.
+func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsageDay, []string) {
+	today := now.UTC().Truncate(24 * time.Hour)
+	days := make([]statsUsageDay, statsUsageDays)
+	errs := make([]error, statsUsageDays)
+	truncated := make([]bool, statsUsageDays)
+	sem := make(chan struct{}, statsTenantParallel)
+	var wg sync.WaitGroup
+	for i := range days {
+		since := today.AddDate(0, 0, i-statsUsageDays+1)
+		days[i] = statsUsageDay{Day: since.Format(time.DateOnly), Models: []statsUsageRow{}}
+		q := url.Values{
+			"group_by": {"canonical_model"},
+			"limit":    {"1000"},
+			"since":    {since.Format(time.RFC3339)},
+			"until":    {since.AddDate(0, 0, 1).Format(time.RFC3339)},
+		}
+		wg.Add(1)
+		go func(i int, path string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			// Truncated is a pointer here: absent or null must not read as "complete".
+			var resp struct {
+				Buckets   []*apiBucket `json:"buckets"`
+				Truncated *bool        `json:"truncated"`
+			}
+			if _, err := s.getJSON(ctx, path, &resp); err != nil {
+				days[i].Missing = true
+				errs[i] = err
+				return
+			}
+			// The ledger always sends both fields, [] for an empty day included,
+			// so a response without them is no answer.
+			if resp.Buckets == nil || resp.Truncated == nil {
+				days[i].Missing = true
+				errs[i] = fmt.Errorf("ответ без buckets или truncated")
+				return
+			}
+			if *resp.Truncated { // a partial day would draw wrong shares
+				days[i].Missing = true
+				truncated[i] = true
+				return
+			}
+			// A group holds at least one record: a null or empty bucket is not a
+			// zero. Token fields stay optional, the ledger omits unrecorded ones.
+			buckets := make([]apiBucket, 0, len(resp.Buckets))
+			for _, b := range resp.Buckets {
+				if b == nil || b.Count <= 0 {
+					days[i].Missing = true
+					errs[i] = fmt.Errorf("ответ с пустым bucket")
+					return
+				}
+				buckets = append(buckets, *b)
+			}
+			days[i].Models = orRows(usageRows("canonical_model", buckets))
+		}(i, "/api/v1/usage/summary?"+q.Encode())
+	}
+	wg.Wait()
+	var failed, cut []string
+	var firstErr error
+	for i := range days {
+		switch {
+		case errs[i] != nil:
+			failed = append(failed, days[i].Day)
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
+		case truncated[i]:
+			cut = append(cut, days[i].Day)
+		}
+	}
+	var gaps []string
+	if len(failed) > 0 {
+		gaps = append(gaps, "Сводка расходов по дням недоступна за: "+strings.Join(failed, ", ")+": "+s.redactUpstream(firstErr))
+	}
+	if len(cut) > 0 {
+		gaps = append(gaps, "Сводка расходов по дням обрезана за: "+strings.Join(cut, ", ")+".")
+	}
+	return days, gaps
 }
 
 func orRows(rows []statsUsageRow) []statsUsageRow {
@@ -897,6 +993,9 @@ func rowFromBucket(b apiBucket, empty string) statsUsageRow {
 		Output:     n64(b.OutputTokens),
 		CacheRead:  n64(b.CacheReadTokens),
 		CacheWrite: n64(b.CacheWriteTokens),
+		NoInput:    b.InputTokens == nil,
+		NoOutput:   b.OutputTokens == nil,
+		NoCache:    b.CacheReadTokens == nil || b.CacheWriteTokens == nil,
 	}
 }
 
@@ -1809,6 +1908,15 @@ type statsUsage struct {
 	ByStage    []statsUsageRow `json:"byStage"`
 	ByProvider []statsUsageRow `json:"byProvider"`
 	ByRepo     []statsUsageRow `json:"byRepo"`
+	ByDay      []statsUsageDay `json:"byDay"`
+}
+
+const statsUsageDays = 14
+
+type statsUsageDay struct {
+	Day     string          `json:"day"`
+	Missing bool            `json:"missing"` // read failed: unknown, not zero
+	Models  []statsUsageRow `json:"models"`
 }
 
 type statsTotals struct {
@@ -1834,6 +1942,10 @@ type statsUsageRow struct {
 	Output     int64   `json:"output"`
 	CacheRead  int64   `json:"cache_read"`
 	CacheWrite int64   `json:"cache_write"`
+	// The ledger recorded no such count: the zero above is unknown, not zero.
+	NoInput  bool `json:"no_input,omitempty"`
+	NoOutput bool `json:"no_output,omitempty"`
+	NoCache  bool `json:"no_cache,omitempty"` // cache read or write
 }
 
 type statsAgents struct {
@@ -2024,6 +2136,7 @@ func emptyUsage() statsUsage {
 		ByStage:    []statsUsageRow{},
 		ByProvider: []statsUsageRow{},
 		ByRepo:     []statsUsageRow{},
+		ByDay:      []statsUsageDay{},
 	}
 }
 

@@ -670,6 +670,10 @@ type statsFakeOpts struct {
 	agentRunsMissing string
 	// groups overrides the non-admin whoami teams. Empty means {"labs"}.
 	groups []string
+	// failDayPrefix makes the per-day usage read whose since starts with it fail.
+	failDayPrefix string
+	// truncDayPrefix makes that per-day usage read answer truncated.
+	truncDayPrefix string
 }
 
 type statsFake struct {
@@ -790,6 +794,16 @@ func (f *statsFake) serve(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v1/platform-skills":
 		writeResp(w, map[string]any{"items": []any{map[string]any{}, map[string]any{}}, "count": 2})
 	case r.URL.Path == "/api/v1/usage/summary":
+		if since := r.URL.Query().Get("since"); since != "" {
+			if f.opts.failDayPrefix != "" && strings.HasPrefix(since, f.opts.failDayPrefix) {
+				http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+				return
+			}
+			if f.opts.truncDayPrefix != "" && strings.HasPrefix(since, f.opts.truncDayPrefix) {
+				writeResp(w, map[string]any{"group_by": "canonical_model", "buckets": []any{}, "truncated": true, "limit": 1000})
+				return
+			}
+		}
 		f.writeUsage(w, r.URL.Query().Get("group_by"))
 	case r.URL.Path == "/api/v1/agents":
 		writeResp(w, map[string]any{"items": []any{map[string]any{
@@ -1059,6 +1073,142 @@ func TestStatsDashboard_PartialAgentRunsAreNotTotals(t *testing.T) {
 		raw, _ := json.Marshal(d)
 		if d.Agents.RecentRuns.Available || d.Agents.RecentRuns.Total != 0 || !strings.Contains(string(raw), "history not listed") {
 			t.Errorf("%s: runs %+v, gaps %s", key, d.Agents.RecentRuns, raw)
+		}
+	}
+}
+
+func TestStatsDashboard_UsageByDay(t *testing.T) {
+	fake := newStatsFake(t, statsFakeOpts{admin: true})
+	srv := fake.server(t)
+	defer srv.Close()
+
+	// The window comes from the server's clock, so assert only what holds at any time.
+	days := decodeDash(t, callStats(t, srv.URL, nil)).Usage.ByDay
+	if len(days) != statsUsageDays {
+		t.Fatalf("byDay = %d entries", len(days))
+	}
+	for _, day := range days {
+		if day.Missing || len(day.Models) != 1 {
+			t.Errorf("day %s = %+v", day.Day, day)
+		}
+	}
+}
+
+func TestFetchUsageDays_MissingDays(t *testing.T) {
+	// One second before UTC midnight, given in another zone: the window is UTC.
+	now := time.Date(2026, 3, 10, 23, 59, 59, 0, time.UTC).In(time.FixedZone("east", 3*3600))
+	fake := newStatsFake(t, statsFakeOpts{admin: true, failDayPrefix: "2026-03-07", truncDayPrefix: "2026-03-05"})
+	srv := fake.server(t)
+	defer srv.Close()
+
+	days, gaps := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), now)
+	if len(days) != statsUsageDays || days[0].Day != "2026-02-25" || days[len(days)-1].Day != "2026-03-10" {
+		t.Fatalf("days = %+v", days)
+	}
+	for _, day := range days {
+		wantMissing := day.Day == "2026-03-07" || day.Day == "2026-03-05"
+		if day.Missing != wantMissing {
+			t.Errorf("day %s missing = %v", day.Day, day.Missing)
+		}
+		if !wantMissing && len(day.Models) != 1 {
+			t.Errorf("day %s models = %+v", day.Day, day.Models)
+		}
+	}
+	if len(gaps) != 2 || !strings.Contains(gaps[0], "2026-03-07") || !strings.Contains(gaps[1], "2026-03-05") {
+		t.Errorf("gaps = %q", gaps)
+	}
+	hits := fake.snapshot()
+	if len(hits) != statsUsageDays {
+		t.Errorf("per-day queries = %d", len(hits))
+	}
+	for _, h := range hits {
+		for _, want := range []string{"group_by=canonical_model", "since=", "until=", "limit=1000"} {
+			if !strings.Contains(h, want) {
+				t.Errorf("query %s lacks %s", h, want)
+			}
+		}
+	}
+}
+
+func TestFetchUsageDays_NoBucketsIsMissing(t *testing.T) {
+	for body, wantMissing := range map[string]bool{
+		`{}`: true, ``: true, `{"buckets":null,"truncated":false}`: true,
+		`{"buckets":[]}`: true, `{"buckets":[],"truncated":null}`: true,
+		`{"buckets":[null],"truncated":false}`: true,
+		`{"buckets":[{}],"truncated":false}`:   true,
+		`{"buckets":[],"truncated":false}`:     false,
+		// Unrecorded token fields are omitted by the ledger, not a bad answer.
+		`{"buckets":[{"key":"claude","count":1}],"truncated":false}`: false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		days, _ := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), time.Now())
+		srv.Close()
+		for _, day := range days {
+			if day.Missing != wantMissing {
+				t.Errorf("body %q: day %s missing = %v", body, day.Day, day.Missing)
+			}
+		}
+	}
+}
+
+func TestFetchUsageDays_UnrecordedTokens(t *testing.T) {
+	type flags struct{ input, output, cache bool }
+	for fields, want := range map[string]flags{
+		``:                   {true, true, true},
+		`,"output_tokens":0`: {true, false, true},
+		`,"input_tokens":3`:  {false, true, true},
+		`,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0`:                        {false, false, true},
+		`,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0`: {},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"buckets":[{"key":"m","count":1` + fields + `}],"truncated":false}`))
+		}))
+		days, _ := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), time.Now())
+		srv.Close()
+		for _, day := range days {
+			if day.Missing || len(day.Models) != 1 {
+				t.Fatalf("fields %q: day %s = %+v", fields, day.Day, day)
+			}
+			m := day.Models[0]
+			if got := (flags{m.NoInput, m.NoOutput, m.NoCache}); got != want {
+				t.Errorf("fields %q: day %s flags = %+v", fields, day.Day, got)
+			}
+		}
+	}
+}
+
+func TestFetchUsageDays_DeadLedgerIsOneGap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	days, gaps := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), now)
+	if len(gaps) != 1 {
+		t.Fatalf("gaps = %q", gaps)
+	}
+	for _, day := range days {
+		if !day.Missing || !strings.Contains(gaps[0], day.Day) {
+			t.Errorf("day %s missing = %v, gap = %q", day.Day, day.Missing, gaps[0])
+		}
+	}
+}
+
+func TestStatsDashboard_NonAdminHasNoUsageByDay(t *testing.T) {
+	fake := newStatsFake(t, statsFakeOpts{admin: false})
+	srv := fake.server(t)
+	defer srv.Close()
+
+	d := decodeDash(t, callStats(t, srv.URL, nil))
+	if d.Usage.ByDay == nil || len(d.Usage.ByDay) != 0 {
+		t.Fatalf("byDay = %#v", d.Usage.ByDay)
+	}
+	for _, h := range fake.snapshot() {
+		if strings.Contains(h, "/usage/summary") {
+			t.Fatalf("usage endpoint called: %s", h)
 		}
 	}
 }
