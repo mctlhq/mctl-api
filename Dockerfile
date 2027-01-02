@@ -1,7 +1,7 @@
 # Resolved 2026-12-11 from the golang:1.27.5-alpine manifest list digest on
 # registry-1.docker.io (matches `docker pull golang:1.27.5-alpine && docker
 # inspect --format='{{index .RepoDigests 0}}' golang:1.27.5-alpine`).
-FROM golang:1.27.5-alpine@sha256:373193bcdbf03ded14f4fce730caddd5fd877bebf719d7829c50a75589e45c8d AS builder
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 WORKDIR /app
 
