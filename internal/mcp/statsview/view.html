@@ -672,7 +672,7 @@ window.addEventListener("message", function (ev) {
       last = stamp;
       let hits = 0;
       while (landed < landings.length && landings[landed] <= time) { landed++; hits++; }
-      if (audio) setVolume(soundOn ? 0.5 * Math.min(1, Math.sqrt(hits / dt / 8000)) : 0);
+      if (audio) setVolume(soundOn && onScreen ? 0.5 * Math.min(1, Math.sqrt(hits / dt / 8000)) : 0);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform1f(U.time, time);
       gl.drawArrays(gl.POINTS, 0, count);
@@ -699,6 +699,9 @@ window.addEventListener("message", function (ev) {
 
     if (gl) {
       setup();
+      // A lost context takes the program and buffer with it: rebuild and redraw.
+      canvas.addEventListener("webglcontextlost", (e) => e.preventDefault());
+      canvas.addEventListener("webglcontextrestored", () => { setup(); shown = new Map(); render(); });
       el("sand-metric").onclick = () => { outputOnly = !outputOnly; render(); };
       el("sand-scale").onclick = () => { byVolume = !byVolume; render(); };
       el("sand-live").onclick = () => { live = !live; render(); };
