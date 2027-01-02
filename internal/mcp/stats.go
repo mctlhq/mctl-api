@@ -884,19 +884,24 @@ func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsag
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			var resp apiUsageSummary
+			// Truncated is a pointer here: absent or null must not read as "complete".
+			var resp struct {
+				Buckets   []apiBucket `json:"buckets"`
+				Truncated *bool       `json:"truncated"`
+			}
 			if _, err := s.getJSON(ctx, path, &resp); err != nil {
 				days[i].Missing = true
 				errs[i] = err
 				return
 			}
-			// The ledger sends [] for an empty day, so no array means no answer.
-			if resp.Buckets == nil {
+			// The ledger always sends both fields, [] for an empty day included,
+			// so a response without them is no answer.
+			if resp.Buckets == nil || resp.Truncated == nil {
 				days[i].Missing = true
-				errs[i] = fmt.Errorf("ответ без buckets")
+				errs[i] = fmt.Errorf("ответ без buckets или truncated")
 				return
 			}
-			if resp.Truncated { // a partial day would draw wrong shares
+			if *resp.Truncated { // a partial day would draw wrong shares
 				days[i].Missing = true
 				truncated[i] = true
 				return

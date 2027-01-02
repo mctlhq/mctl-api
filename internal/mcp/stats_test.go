@@ -1132,7 +1132,9 @@ func TestFetchUsageDays_MissingDays(t *testing.T) {
 
 func TestFetchUsageDays_NoBucketsIsMissing(t *testing.T) {
 	for body, wantMissing := range map[string]bool{
-		`{}`: true, `{"buckets":null}`: true, ``: true, `{"buckets":[]}`: false,
+		`{}`: true, ``: true, `{"buckets":null,"truncated":false}`: true,
+		`{"buckets":[]}`: true, `{"buckets":[],"truncated":null}`: true,
+		`{"buckets":[],"truncated":false}`: false,
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(body))
