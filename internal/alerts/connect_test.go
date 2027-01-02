@@ -1,10 +1,14 @@
 package alerts
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
+	"log/slog"
 	"net"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -206,6 +210,46 @@ func TestConnectMigrationServerReplies(t *testing.T) {
 	}
 }
 
+// A final reply from one host must not hide that another is only starting.
+func TestConnectMigrationRetriesIfAnyHostIsTransient(t *testing.T) {
+	var counts [2]atomic.Int32
+	var addrs [2]string
+	for i, code := range []string{"XX000", "57P03"} {
+		l := listen(t, "127.0.0.1:0")
+		addrs[i] = l.Addr().String()
+		go serveStartup(l, &counts[i], []pgproto3.BackendMessage{&pgproto3.ErrorResponse{Severity: "FATAL", Code: code, Message: "no"}})
+	}
+	p := testConnectPolicy
+	p.window = 500 * time.Millisecond
+	if _, err := connectMigration(context.Background(), dsn(addrs[0]+","+addrs[1]), p); err == nil {
+		t.Fatal("want an error")
+	}
+	if n := counts[1].Load(); n < 2 {
+		t.Fatalf("connections to the starting host = %d, want a retry", n)
+	}
+}
+
+func TestConnectMigrationRetryLogOmitsServerText(t *testing.T) {
+	var logged bytes.Buffer
+	previous, output, flags := slog.Default(), log.Writer(), log.Flags()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logged, nil)))
+	// SetDefault also redirects the log package, and restoring the logger alone does not undo that.
+	defer func() {
+		slog.SetDefault(previous)
+		log.SetOutput(output)
+		log.SetFlags(flags)
+	}()
+	l := listen(t, "127.0.0.1:0")
+	var count atomic.Int32
+	go serveStartup(l, &count, []pgproto3.BackendMessage{&pgproto3.ErrorResponse{Severity: "FATAL", Code: "53300", Message: "echoed-secret", Detail: "echoed-secret"}})
+	p := testConnectPolicy
+	p.window = 500 * time.Millisecond
+	_, _ = connectMigration(context.Background(), dsn(l.Addr().String()), p)
+	if got := logged.String(); !strings.Contains(got, "SQLSTATE 53300") || strings.Contains(got, "echoed-secret") {
+		t.Fatalf("retry log: %q", got)
+	}
+}
+
 func TestConnectMigrationStopsWithContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
@@ -285,7 +329,7 @@ func TestTransientConnectError(t *testing.T) {
 		"alert": {&net.OpError{Op: "remote error", Err: errors.New("tls: bad certificate")}, false},
 		"other": {errors.New("x509: certificate signed by unknown authority"), false},
 	} {
-		if got := transientConnectError(tc.err); got != tc.want {
+		if got := transientReason(tc.err) != ""; got != tc.want {
 			t.Errorf("%s: got %v", name, got)
 		}
 	}

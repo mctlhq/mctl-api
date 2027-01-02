@@ -44,24 +44,31 @@ func connectMigration(ctx context.Context, dsn string, p connectPolicy) (*pgx.Co
 	if cfg.ConnectTimeout == 0 || cfg.ConnectTimeout > p.attempt {
 		cfg.ConnectTimeout = p.attempt
 	}
+	// ConnectTimeout bounds each address but starts only after the host name is
+	// resolved, so the lookup needs its own limit. One deadline around the whole
+	// attempt would let a silent first host starve the ones after it.
+	lookup := cfg.LookupFunc
 	if p.lookup != nil {
-		cfg.LookupFunc = p.lookup
+		lookup = p.lookup
+	}
+	cfg.LookupFunc = func(ctx context.Context, host string) ([]string, error) {
+		ctx, cancel := context.WithTimeout(ctx, p.attempt)
+		defer cancel()
+		return lookup(ctx, host)
 	}
 	deadline := time.Now().Add(p.window)
 	delay := p.delay
 	for attempt := 1; ; attempt++ {
-		// ConnectTimeout starts only after the host name is resolved, so the
-		// attempt needs its own deadline to cover a resolver that stalls.
-		attemptCtx, cancel := context.WithTimeout(ctx, p.attempt)
-		c, err := pgx.ConnectConfig(attemptCtx, cfg)
-		cancel()
+		c, err := pgx.ConnectConfig(ctx, cfg)
 		if err == nil {
 			return c, nil
 		}
-		if ctx.Err() != nil || !transientConnectError(err) || !time.Now().Add(delay).Before(deadline) {
+		reason := transientReason(err)
+		if ctx.Err() != nil || reason == "" || !time.Now().Add(delay).Before(deadline) {
 			return nil, fmt.Errorf("attempt %d: %w", attempt, err)
 		}
-		slog.Warn("alerts migration: database not reachable, retrying", "attempt", attempt, "delay", delay, "error", err)
+		// Never the error itself: it can quote whatever the server sent.
+		slog.Warn("alerts migration: database not reachable, retrying", "attempt", attempt, "delay", delay, "reason", reason)
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("attempt %d: %w", attempt, ctx.Err())
@@ -75,28 +82,49 @@ func connectMigration(ctx context.Context, dsn string, p connectPolicy) (*pgx.Co
 	}
 }
 
-// transientConnectError reports whether a later attempt could succeed without
-// any change to the configuration. A reply from the server other than "not yet"
-// is final: bad credentials, a missing database or a rejected certificate do
-// not heal by waiting.
-func transientConnectError(err error) bool {
+// transientReason says why a later attempt could succeed without any change to
+// the configuration, or returns "" when it could not. The text is fixed apart
+// from a checked SQLSTATE, so it is safe to log.
+//
+// pgx joins one error per host and address it tried. Any of them being
+// transient is enough: that server may be the one that comes up.
+func transientReason(err error) string {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if joined, ok := e.(interface{ Unwrap() []error }); ok {
+			for _, branch := range joined.Unwrap() {
+				if reason := transientReason(branch); reason != "" {
+					return reason
+				}
+			}
+			return ""
+		}
+	}
+	// A reply from the server other than "not yet" is final: bad credentials or
+	// a missing database do not heal by waiting.
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		// cannot_connect_now (starting up or shutting down), too_many_connections.
-		return pgErr.Code == "57P03" || pgErr.Code == "53300"
+		if pgErr.Code == "57P03" || pgErr.Code == "53300" {
+			return "server replied SQLSTATE " + pgErr.Code
+		}
+		return ""
 	}
 	var opErr *net.OpError
-	if errors.As(err, &opErr) && opErr.Op == "dial" {
-		return true
-	}
+	var dnsErr *net.DNSError
+	switch {
+	case errors.As(err, &opErr) && opErr.Op == "dial":
+		return "dial failed"
 	// Accepted and then closed or reset before startup completed: a server or
 	// proxy that is restarting, or not yet forwarding. TLS alerts and
 	// certificate errors are none of these.
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
-		return true
-	}
-	var dnsErr *net.DNSError
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+		errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return "connection dropped during startup"
+	case errors.As(err, &dnsErr):
+		return "host name lookup failed"
 	// The deadline is the attempt's own: the caller checks its context first.
-	return errors.As(err, &dnsErr) || errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err)
+	case errors.Is(err, context.DeadlineExceeded), pgconn.Timeout(err):
+		return "attempt timed out"
+	}
+	return ""
 }
