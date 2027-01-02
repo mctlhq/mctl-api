@@ -62,9 +62,10 @@ AND NOT EXISTS(SELECT id,alert_id,type,content,collected_at FROM alert_evidence 
 }
 
 // Migrate serializes the entire bootstrap, including initial table creation.
-// Only transient lock failures are retried, each in a fresh transaction.
+// The connection is retried while the database cannot be reached. After that
+// only transient lock failures are retried, each in a fresh transaction.
 func Migrate(ctx context.Context, dsn string) error {
-	c, e := pgx.Connect(ctx, dsn)
+	c, e := connectMigration(ctx, dsn, migrationConnectPolicy)
 	if e != nil {
 		return fmt.Errorf("connect alerts migration: %w", e)
 	}
