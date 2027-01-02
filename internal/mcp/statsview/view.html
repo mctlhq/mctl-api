@@ -672,11 +672,20 @@ window.addEventListener("message", function (ev) {
       last = stamp;
       let hits = 0;
       while (landed < landings.length && landings[landed] <= time) { landed++; hits++; }
-      if (audio) audio.gain.gain.setTargetAtTime(soundOn ? 0.5 * Math.min(1, Math.sqrt(hits / dt / 8000)) : 0, audio.ctx.currentTime, 0.04);
+      if (audio) setVolume(soundOn ? 0.5 * Math.min(1, Math.sqrt(hits / dt / 8000)) : 0);
       gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
       gl.uniform1f(U.time, time);
       gl.drawArrays(gl.POINTS, 0, count);
       raf = time < end + 0.3 ? requestAnimationFrame(frame) : 0; // idle once the sand has settled
+    }
+
+    // Every level fades out unless the next frame renews it, so the loop goes
+    // silent when frames stop: sand settled, tab in the background, view offscreen.
+    function setVolume(level) {
+      const gain = audio.gain.gain, at = audio.ctx.currentTime;
+      gain.cancelScheduledValues(at);
+      gain.setTargetAtTime(level, at, 0.04);
+      gain.setTargetAtTime(0, at + 0.2, 0.04);
     }
 
     function initAudio() {
@@ -704,7 +713,7 @@ window.addEventListener("message", function (ev) {
       new IntersectionObserver((e) => { onScreen = e[e.length - 1].isIntersecting; }).observe(canvas);
       // Live: ask the host for a fresh snapshot while the card is actually on screen.
       setInterval(() => {
-        if (live && !document.hidden && onScreen && obj(DATA.usage).available && window.parent !== window) document.getElementById("btn-bridge-refresh").click();
+        if (live && !document.hidden && onScreen && arr(obj(DATA.usage).byDay).length && window.parent !== window) document.getElementById("btn-bridge-refresh").click();
       }, 60000);
     }
     return { render };
