@@ -1134,7 +1134,11 @@ func TestFetchUsageDays_NoBucketsIsMissing(t *testing.T) {
 	for body, wantMissing := range map[string]bool{
 		`{}`: true, ``: true, `{"buckets":null,"truncated":false}`: true,
 		`{"buckets":[]}`: true, `{"buckets":[],"truncated":null}`: true,
-		`{"buckets":[],"truncated":false}`: false,
+		`{"buckets":[null],"truncated":false}`: true,
+		`{"buckets":[{}],"truncated":false}`:   true,
+		`{"buckets":[],"truncated":false}`:     false,
+		// Unrecorded token fields are omitted by the ledger, not a bad answer.
+		`{"buckets":[{"key":"claude","count":1}],"truncated":false}`: false,
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte(body))

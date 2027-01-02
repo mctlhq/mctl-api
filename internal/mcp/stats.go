@@ -886,8 +886,8 @@ func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsag
 			defer func() { <-sem }()
 			// Truncated is a pointer here: absent or null must not read as "complete".
 			var resp struct {
-				Buckets   []apiBucket `json:"buckets"`
-				Truncated *bool       `json:"truncated"`
+				Buckets   []*apiBucket `json:"buckets"`
+				Truncated *bool        `json:"truncated"`
 			}
 			if _, err := s.getJSON(ctx, path, &resp); err != nil {
 				days[i].Missing = true
@@ -906,7 +906,18 @@ func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsag
 				truncated[i] = true
 				return
 			}
-			days[i].Models = orRows(usageRows("canonical_model", resp.Buckets))
+			// A group holds at least one record: a null or empty bucket is not a
+			// zero. Token fields stay optional, the ledger omits unrecorded ones.
+			buckets := make([]apiBucket, 0, len(resp.Buckets))
+			for _, b := range resp.Buckets {
+				if b == nil || b.Count <= 0 {
+					days[i].Missing = true
+					errs[i] = fmt.Errorf("ответ с пустым bucket")
+					return
+				}
+				buckets = append(buckets, *b)
+			}
+			days[i].Models = orRows(usageRows("canonical_model", buckets))
 		}(i, "/api/v1/usage/summary?"+q.Encode())
 	}
 	wg.Wait()
