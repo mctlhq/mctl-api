@@ -20,7 +20,7 @@ import (
 // not restart (backoffLimit: 0).
 type connectPolicy struct {
 	window  time.Duration     // no attempt is started after this much time
-	attempt time.Duration     // upper bound of one attempt
+	attempt time.Duration     // upper bound of one name lookup and of each address
 	delay   time.Duration     // first pause, doubled up to maxDelay
 	max     time.Duration     // longest pause
 	lookup  pgconn.LookupFunc // nil selects the resolver pgx uses
@@ -122,7 +122,7 @@ func transientReason(err error) string {
 		return "connection dropped during startup"
 	case errors.As(err, &dnsErr):
 		return "host name lookup failed"
-	// The deadline is the attempt's own: the caller checks its context first.
+	// The deadline is the lookup's or the address's: the caller checks its context first.
 	case errors.Is(err, context.DeadlineExceeded), pgconn.Timeout(err):
 		return "attempt timed out"
 	}

@@ -19,7 +19,7 @@ func main() {
 	if err != nil {
 		log.Fatal("invalid migration database configuration")
 	}
-	// Covers the wait for a reachable database (at most about 25s) and then
+	// Covers the wait for a reachable database (about 25s for one host) and then
 	// the migration itself; the Job's activeDeadlineSeconds is longer.
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	err = alerts.Migrate(ctx, dsn)

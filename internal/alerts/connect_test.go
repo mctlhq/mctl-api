@@ -229,6 +229,19 @@ func TestConnectMigrationRetriesIfAnyHostIsTransient(t *testing.T) {
 	}
 }
 
+// Each host gets its own timeout, as it does without the retry.
+func TestConnectMigrationSilentHostDoesNotStarveTheNext(t *testing.T) {
+	silent, healthy := listen(t, "127.0.0.1:0"), listen(t, "127.0.0.1:0")
+	var silentCount, healthyCount atomic.Int32
+	go serveStartup(silent, &silentCount, nil)
+	go serveStartup(healthy, &healthyCount, accepted)
+	c, err := connectMigration(context.Background(), dsn(silent.Addr().String()+","+healthy.Addr().String()), testConnectPolicy)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	_ = c.Close(context.Background())
+}
+
 func TestConnectMigrationRetryLogOmitsServerText(t *testing.T) {
 	var logged bytes.Buffer
 	previous, output, flags := slog.Default(), log.Writer(), log.Flags()
