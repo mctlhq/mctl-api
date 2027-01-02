@@ -624,7 +624,8 @@ window.addEventListener("message", function (ev) {
       // one with something known is a lower bound (*).
       // With anything unknown, a share is only a share of what is known.
       const of = gaps.size || days.some((d) => d.missing) ? " от известных" : "";
-      const amount = (k) => !gaps.has(k) || totals.get(k) ? `${fmtTokens(totals.get(k))}${gaps.has(k) ? "*" : ""} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%${of}` : "нет данных";
+      const share = (k) => all ? ` · ${(100 * totals.get(k) / all).toFixed(1)}%${of}` : ""; // no share of nothing
+      const amount = (k) => !gaps.has(k) || totals.get(k) ? `${fmtTokens(totals.get(k))}${gaps.has(k) ? "*" : ""}${share(k)}` : "нет данных";
       el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k === OTHER ? "другие" : k)} · ${amount(k)}</span>`).join("");
       const gapDay = (d) => modelsOf(d).some(unrecorded);
       const unknown = (d) => d.missing || (gapDay(d) && !modelsOf(d).reduce((a, m) => a + value(m), 0));
