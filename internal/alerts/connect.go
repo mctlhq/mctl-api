@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"syscall"
 	"time"
@@ -61,7 +61,7 @@ func connectMigration(ctx context.Context, dsn string, p connectPolicy) (*pgx.Co
 		if ctx.Err() != nil || !transientConnectError(err) || !time.Now().Add(delay).Before(deadline) {
 			return nil, fmt.Errorf("attempt %d: %w", attempt, err)
 		}
-		log.Printf("alerts migration: database not reachable, retrying in %s (attempt %d): %v", delay, attempt, err)
+		slog.Warn("alerts migration: database not reachable, retrying", "attempt", attempt, "delay", delay, "error", err)
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("attempt %d: %w", attempt, ctx.Err())
