@@ -599,7 +599,16 @@ window.addEventListener("message", function (ev) {
       days.forEach((d) => modelsOf(d).forEach((m) => { raw.set(m.key, (raw.get(m.key) || 0) + value(m)); }));
       // Five models get their own colour; the rest are summed as "other".
       const top = [...raw.keys()].sort((a, b) => raw.get(b) - raw.get(a));
-      top.forEach((k) => { if (!colorOf.has(k) && colorOf.size < COLORS.length - 1) colorOf.set(k, colorOf.size); });
+      // A model keeps its colour while it stays in the top five; a freed slot goes to the newcomer.
+      const leaders = top.slice(0, COLORS.length - 1);
+      [...colorOf.keys()].forEach((k) => { if (!leaders.includes(k)) colorOf.delete(k); });
+      leaders.forEach((k) => {
+        if (colorOf.has(k)) return;
+        const used = new Set(colorOf.values());
+        let slot = 0;
+        while (used.has(slot)) slot++;
+        colorOf.set(k, slot);
+      });
       const groupOf = (k) => colorOf.has(k) ? k : OTHER;
       const color = (k) => k === OTHER ? COLORS.length - 1 : colorOf.get(k);
       const totals = new Map();
@@ -607,7 +616,9 @@ window.addEventListener("message", function (ev) {
       const keys = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a));
       const all = keys.reduce((a, k) => a + totals.get(k), 0);
       el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k)} · ${fmtTokens(totals.get(k))} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%</span>`).join("");
-      el("sand-note").textContent = fmtTokens(all) + (days.some((d) => d.missing) ? " · есть дни без данных (?)" : "");
+      // Missing days are unknown, never zero: with none read there is no total to show.
+      const read = days.filter((d) => !d.missing).length;
+      el("sand-note").textContent = !read ? "нет данных: ни один день не прочитан" : fmtTokens(all) + (read < days.length ? ` за ${read} из ${days.length} дней · есть дни без данных (?)` : "");
       el("sand-days").innerHTML = days.map((d) => `<span style="flex:1;text-align:center">${esc(String(d.day).slice(8))}${d.missing ? "?" : ""}</span>`).join("");
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);

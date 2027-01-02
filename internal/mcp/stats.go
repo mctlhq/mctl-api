@@ -861,11 +861,13 @@ func (s *Server) fetchUsage(ctx context.Context) (statsUsage, []string) {
 // days, today included, oldest first. The ledger treats since as inclusive
 // (recorded_at >= since) and until as exclusive (recorded_at < until), so a
 // record at midnight is counted in exactly one day. A day that could not be
-// read completely is marked Missing: unknown, never zero.
+// read completely is marked Missing: unknown, never zero. The gaps name all such
+// days in one line per cause, so a dead ledger does not flood the list.
 func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsageDay, []string) {
 	today := now.UTC().Truncate(24 * time.Hour)
 	days := make([]statsUsageDay, statsUsageDays)
-	gaps := make([]string, statsUsageDays)
+	errs := make([]error, statsUsageDays)
+	truncated := make([]bool, statsUsageDays)
 	sem := make(chan struct{}, statsTenantParallel)
 	var wg sync.WaitGroup
 	for i := range days {
@@ -885,19 +887,39 @@ func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsag
 			var resp apiUsageSummary
 			if _, err := s.getJSON(ctx, path, &resp); err != nil {
 				days[i].Missing = true
-				gaps[i] = "Сводка расходов за " + days[i].Day + ": " + s.redactUpstream(err)
+				errs[i] = err
 				return
 			}
 			if resp.Truncated { // a partial day would draw wrong shares
 				days[i].Missing = true
-				gaps[i] = "Сводка расходов за " + days[i].Day + " обрезана."
+				truncated[i] = true
 				return
 			}
 			days[i].Models = orRows(usageRows("canonical_model", resp.Buckets))
 		}(i, "/api/v1/usage/summary?"+q.Encode())
 	}
 	wg.Wait()
-	return days, slices.DeleteFunc(gaps, func(g string) bool { return g == "" })
+	var failed, cut []string
+	var firstErr error
+	for i := range days {
+		switch {
+		case errs[i] != nil:
+			failed = append(failed, days[i].Day)
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
+		case truncated[i]:
+			cut = append(cut, days[i].Day)
+		}
+	}
+	var gaps []string
+	if len(failed) > 0 {
+		gaps = append(gaps, "Сводка расходов по дням недоступна за: "+strings.Join(failed, ", ")+": "+s.redactUpstream(firstErr))
+	}
+	if len(cut) > 0 {
+		gaps = append(gaps, "Сводка расходов по дням обрезана за: "+strings.Join(cut, ", ")+".")
+	}
+	return days, gaps
 }
 
 func orRows(rows []statsUsageRow) []statsUsageRow {

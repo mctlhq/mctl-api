@@ -1078,45 +1078,73 @@ func TestStatsDashboard_PartialAgentRunsAreNotTotals(t *testing.T) {
 }
 
 func TestStatsDashboard_UsageByDay(t *testing.T) {
-	today := time.Now().UTC().Truncate(24 * time.Hour)
-	failDay := today.AddDate(0, 0, -3).Format(time.DateOnly)
-	truncDay := today.AddDate(0, 0, -5).Format(time.DateOnly)
-	fake := newStatsFake(t, statsFakeOpts{admin: true, failDayPrefix: failDay, truncDayPrefix: truncDay})
+	fake := newStatsFake(t, statsFakeOpts{admin: true})
 	srv := fake.server(t)
 	defer srv.Close()
 
-	d := decodeDash(t, callStats(t, srv.URL, nil))
-	days := d.Usage.ByDay
+	// The window comes from the server's clock, so assert only what holds at any time.
+	days := decodeDash(t, callStats(t, srv.URL, nil)).Usage.ByDay
 	if len(days) != statsUsageDays {
 		t.Fatalf("byDay = %d entries", len(days))
 	}
-	if days[len(days)-1].Day != today.Format(time.DateOnly) || days[0].Day != today.AddDate(0, 0, -13).Format(time.DateOnly) {
-		t.Fatalf("days = %s .. %s", days[0].Day, days[len(days)-1].Day)
-	}
-	gaps := strings.Join(d.Platform.DataGaps, "\n")
 	for _, day := range days {
-		wantMissing := day.Day == failDay || day.Day == truncDay
+		if day.Missing || len(day.Models) != 1 {
+			t.Errorf("day %s = %+v", day.Day, day)
+		}
+	}
+}
+
+func TestFetchUsageDays_MissingDays(t *testing.T) {
+	// One second before UTC midnight, given in another zone: the window is UTC.
+	now := time.Date(2026, 3, 10, 23, 59, 59, 0, time.UTC).In(time.FixedZone("east", 3*3600))
+	fake := newStatsFake(t, statsFakeOpts{admin: true, failDayPrefix: "2026-03-07", truncDayPrefix: "2026-03-05"})
+	srv := fake.server(t)
+	defer srv.Close()
+
+	days, gaps := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), now)
+	if len(days) != statsUsageDays || days[0].Day != "2026-02-25" || days[len(days)-1].Day != "2026-03-10" {
+		t.Fatalf("days = %+v", days)
+	}
+	for _, day := range days {
+		wantMissing := day.Day == "2026-03-07" || day.Day == "2026-03-05"
 		if day.Missing != wantMissing {
 			t.Errorf("day %s missing = %v", day.Day, day.Missing)
-		}
-		if wantMissing != strings.Contains(gaps, day.Day) {
-			t.Errorf("day %s gap listed = %v", day.Day, !wantMissing)
 		}
 		if !wantMissing && len(day.Models) != 1 {
 			t.Errorf("day %s models = %+v", day.Day, day.Models)
 		}
 	}
-	var queries int
-	for _, h := range fake.snapshot() {
-		if strings.Contains(h, "group_by=canonical_model") && strings.Contains(h, "since=") {
-			queries++
-			if !strings.Contains(h, "until=") || !strings.Contains(h, "limit=1000") {
-				t.Errorf("query = %s", h)
+	if len(gaps) != 2 || !strings.Contains(gaps[0], "2026-03-07") || !strings.Contains(gaps[1], "2026-03-05") {
+		t.Errorf("gaps = %q", gaps)
+	}
+	hits := fake.snapshot()
+	if len(hits) != statsUsageDays {
+		t.Errorf("per-day queries = %d", len(hits))
+	}
+	for _, h := range hits {
+		for _, want := range []string{"group_by=canonical_model", "since=", "until=", "limit=1000"} {
+			if !strings.Contains(h, want) {
+				t.Errorf("query %s lacks %s", h, want)
 			}
 		}
 	}
-	if queries != statsUsageDays {
-		t.Errorf("per-day queries = %d", queries)
+}
+
+func TestFetchUsageDays_DeadLedgerIsOneGap(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 3, 10, 12, 0, 0, 0, time.UTC)
+	days, gaps := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), now)
+	if len(gaps) != 1 {
+		t.Fatalf("gaps = %q", gaps)
+	}
+	for _, day := range days {
+		if !day.Missing || !strings.Contains(gaps[0], day.Day) {
+			t.Errorf("day %s missing = %v, gap = %q", day.Day, day.Missing, gaps[0])
+		}
 	}
 }
 
