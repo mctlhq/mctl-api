@@ -19,18 +19,16 @@ import (
 // the network policy that admits it is programmed, and the migration Job does
 // not restart (backoffLimit: 0).
 type connectPolicy struct {
-	window  time.Duration     // no attempt is started after this much time
-	attempt time.Duration     // upper bound of one name lookup and of each address
-	delay   time.Duration     // first pause, doubled up to maxDelay
-	max     time.Duration     // longest pause
-	lookup  pgconn.LookupFunc // nil selects the resolver pgx uses
+	window time.Duration     // the whole connection phase, every attempt included
+	delay  time.Duration     // first pause, doubled up to maxDelay
+	max    time.Duration     // longest pause
+	lookup pgconn.LookupFunc // nil selects the resolver pgx uses
 }
 
 var migrationConnectPolicy = connectPolicy{
-	window:  20 * time.Second,
-	attempt: 5 * time.Second,
-	delay:   500 * time.Millisecond,
-	max:     4 * time.Second,
+	window: 30 * time.Second,
+	delay:  500 * time.Millisecond,
+	max:    4 * time.Second,
 }
 
 // connectMigration opens the migration connection, retrying only while the
@@ -41,22 +39,15 @@ func connectMigration(ctx context.Context, dsn string, p connectPolicy) (*pgx.Co
 	if err != nil {
 		return nil, err
 	}
-	if cfg.ConnectTimeout == 0 || cfg.ConnectTimeout > p.attempt {
-		cfg.ConnectTimeout = p.attempt
-	}
-	// ConnectTimeout bounds each address but starts only after the host name is
-	// resolved, so the lookup needs its own limit. One deadline around the whole
-	// attempt would let a silent first host starve the ones after it.
-	lookup := cfg.LookupFunc
+	// No timeout is added: how long one host may take stays the DSN's
+	// connect_timeout, so a slow server is not cut short and no other host is
+	// preferred over it. The window bounds the total.
 	if p.lookup != nil {
-		lookup = p.lookup
-	}
-	cfg.LookupFunc = func(ctx context.Context, host string) ([]string, error) {
-		ctx, cancel := context.WithTimeout(ctx, p.attempt)
-		defer cancel()
-		return lookup(ctx, host)
+		cfg.LookupFunc = p.lookup
 	}
 	deadline := time.Now().Add(p.window)
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 	delay := p.delay
 	for attempt := 1; ; attempt++ {
 		c, err := pgx.ConnectConfig(ctx, cfg)
@@ -122,7 +113,7 @@ func transientReason(err error) string {
 		return "connection dropped during startup"
 	case errors.As(err, &dnsErr):
 		return "host name lookup failed"
-	// The deadline is the lookup's or the address's: the caller checks its context first.
+	// A connect_timeout or the window: the caller checks its context first.
 	case errors.Is(err, context.DeadlineExceeded), pgconn.Timeout(err):
 		return "attempt timed out"
 	}

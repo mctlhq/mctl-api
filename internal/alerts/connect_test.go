@@ -19,10 +19,9 @@ import (
 )
 
 var testConnectPolicy = connectPolicy{
-	window:  3 * time.Second,
-	attempt: 500 * time.Millisecond,
-	delay:   50 * time.Millisecond,
-	max:     200 * time.Millisecond,
+	window: 3 * time.Second,
+	delay:  50 * time.Millisecond,
+	max:    200 * time.Millisecond,
 }
 
 // reservedAddr returns a loopback address with nothing listening on it.
@@ -136,8 +135,8 @@ func TestConnectMigrationRetriesSilentServer(t *testing.T) {
 	var count atomic.Int32
 	go serveStartup(l, &count, nil)
 	p := testConnectPolicy
-	p.window, p.attempt = time.Second, 200*time.Millisecond
-	if _, err := connectMigration(context.Background(), dsn(l.Addr().String()), p); err == nil {
+	p.window = 2500 * time.Millisecond
+	if _, err := connectMigration(context.Background(), dsn(l.Addr().String())+"&connect_timeout=1", p); err == nil {
 		t.Fatal("want an error")
 	}
 	if n := count.Load(); n < 2 {
@@ -229,13 +228,13 @@ func TestConnectMigrationRetriesIfAnyHostIsTransient(t *testing.T) {
 	}
 }
 
-// Each host gets its own timeout, as it does without the retry.
+// connect_timeout stays a limit per host, as it is without the retry.
 func TestConnectMigrationSilentHostDoesNotStarveTheNext(t *testing.T) {
 	silent, healthy := listen(t, "127.0.0.1:0"), listen(t, "127.0.0.1:0")
 	var silentCount, healthyCount atomic.Int32
 	go serveStartup(silent, &silentCount, nil)
 	go serveStartup(healthy, &healthyCount, accepted)
-	c, err := connectMigration(context.Background(), dsn(silent.Addr().String()+","+healthy.Addr().String()), testConnectPolicy)
+	c, err := connectMigration(context.Background(), dsn(silent.Addr().String()+","+healthy.Addr().String())+"&connect_timeout=1", testConnectPolicy)
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -277,12 +276,10 @@ func TestConnectMigrationStopsWithContext(t *testing.T) {
 	}
 }
 
-func TestConnectMigrationBoundsHostLookup(t *testing.T) {
-	var lookups atomic.Int32
+func TestConnectMigrationWindowCoversHostLookup(t *testing.T) {
 	p := testConnectPolicy
-	p.window, p.attempt = time.Second, 200*time.Millisecond
+	p.window = 500 * time.Millisecond
 	p.lookup = func(ctx context.Context, _ string) ([]string, error) {
-		lookups.Add(1)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -290,11 +287,73 @@ func TestConnectMigrationBoundsHostLookup(t *testing.T) {
 	if _, err := connectMigration(context.Background(), "postgresql://u:p@db.invalid:5432/d?sslmode=disable", p); err == nil {
 		t.Fatal("want an error")
 	}
-	if n := lookups.Load(); n < 2 {
-		t.Fatalf("lookups = %d, want a retry", n)
-	}
 	if d := time.Since(start); d > 3*time.Second {
 		t.Fatalf("returned after %s", d)
+	}
+}
+
+// answerAfter accepts every startup once the pause has passed.
+func answerAfter(l net.Listener, pause time.Duration) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go func() {
+			defer func() { _ = c.Close() }()
+			b := pgproto3.NewBackend(c, c)
+			if _, err := b.ReceiveStartupMessage(); err != nil {
+				return
+			}
+			time.Sleep(pause)
+			for _, m := range accepted {
+				b.Send(m)
+			}
+			if err := b.Flush(); err != nil {
+				return
+			}
+			_, _ = b.Receive()
+		}()
+	}
+}
+
+// A slow server connected before the retry existed and still must, also when
+// the DSN names another host.
+func TestConnectMigrationDoesNotCutShortASlowServer(t *testing.T) {
+	slow := listen(t, "127.0.0.1:0")
+	go answerAfter(slow, time.Second)
+	spare := reservedAddr(t)
+	for name, url := range map[string]string{
+		"one host, no connect_timeout":   dsn(slow.Addr().String()),
+		"two hosts, explicit the longer": dsn(slow.Addr().String()+","+spare) + "&connect_timeout=2",
+		"two hosts, no connect_timeout":  dsn(slow.Addr().String() + "," + spare),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := connectMigration(context.Background(), url, testConnectPolicy)
+			if err != nil {
+				t.Fatalf("connect: %v", err)
+			}
+			_ = c.Close(context.Background())
+		})
+	}
+}
+
+func TestConnectMigrationWindowCoversSilentHosts(t *testing.T) {
+	var count atomic.Int32
+	addrs := make([]string, 5)
+	for i := range addrs {
+		l := listen(t, "127.0.0.1:0")
+		addrs[i] = l.Addr().String()
+		go serveStartup(l, &count, nil)
+	}
+	p := testConnectPolicy
+	p.window = time.Second
+	start := time.Now()
+	if _, err := connectMigration(context.Background(), dsn(strings.Join(addrs, ",")), p); err == nil {
+		t.Fatal("want an error")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("returned after %s, window %s", d, p.window)
 	}
 }
 
