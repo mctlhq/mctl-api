@@ -67,6 +67,10 @@ func connectMigration(ctx context.Context, dsn string, p connectPolicy) (*pgx.Co
 			return nil, fmt.Errorf("attempt %d: %w", attempt, ctx.Err())
 		case <-time.After(delay):
 		}
+		// A suspended or starved process can wake long after the pause it asked for.
+		if !time.Now().Before(deadline) {
+			return nil, fmt.Errorf("attempt %d: %w", attempt, err)
+		}
 		delay = min(2*delay, p.max)
 	}
 }

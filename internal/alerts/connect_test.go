@@ -35,6 +35,16 @@ func reservedAddr(t *testing.T) string {
 	return addr
 }
 
+// skipIfPortTaken skips when another process took the reserved port and fails on
+// any other reason the delayed listener could not start.
+func skipIfPortTaken(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, syscall.EADDRINUSE) {
+		t.Skip("reserved port was taken")
+	}
+	t.Fatalf("listen: %v", err)
+}
+
 // serveStartup answers each startup message with reply, or with nothing when
 // reply is nil, and counts the connections.
 func serveStartup(l net.Listener, count *atomic.Int32, reply []pgproto3.BackendMessage) {
@@ -79,11 +89,13 @@ func TestConnectMigrationWaitsForRefusedDatabase(t *testing.T) {
 	addr := reservedAddr(t)
 	var count atomic.Int32
 	opened := make(chan net.Listener, 1)
+	listenErr := make(chan error, 1)
 	go func() {
 		time.Sleep(300 * time.Millisecond)
 		l, err := net.Listen("tcp", addr)
 		if err != nil {
 			opened <- nil
+			listenErr <- err
 			return
 		}
 		opened <- l
@@ -92,7 +104,7 @@ func TestConnectMigrationWaitsForRefusedDatabase(t *testing.T) {
 	c, err := connectMigration(context.Background(), dsn(addr), testConnectPolicy)
 	l := <-opened
 	if l == nil {
-		t.Skip("reserved port was taken")
+		skipIfPortTaken(t, <-listenErr)
 	}
 	defer func() { _ = l.Close() }()
 	if err != nil {
@@ -236,11 +248,13 @@ func TestMigrateWaitsForRefusedDatabase(t *testing.T) {
 	addr := reservedAddr(t)
 	var count atomic.Int32
 	opened := make(chan net.Listener, 1)
+	listenErr := make(chan error, 1)
 	go func() {
 		time.Sleep(2 * time.Second)
 		l, err := net.Listen("tcp", addr)
 		if err != nil {
 			opened <- nil
+			listenErr <- err
 			return
 		}
 		opened <- l
@@ -249,7 +263,7 @@ func TestMigrateWaitsForRefusedDatabase(t *testing.T) {
 	err := Migrate(context.Background(), dsn(addr))
 	l := <-opened
 	if l == nil {
-		t.Skip("reserved port was taken")
+		skipIfPortTaken(t, <-listenErr)
 	}
 	defer func() { _ = l.Close() }()
 	var pgErr *pgconn.PgError
