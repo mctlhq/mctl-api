@@ -1154,20 +1154,26 @@ func TestFetchUsageDays_NoBucketsIsMissing(t *testing.T) {
 }
 
 func TestFetchUsageDays_UnrecordedTokens(t *testing.T) {
-	for body, want := range map[string][2]bool{ // no input, no output
-		`{"buckets":[{"key":"m","count":1}],"truncated":false}`:                                    {true, true},
-		`{"buckets":[{"key":"m","count":1,"output_tokens":0}],"truncated":false}`:                  {true, false},
-		`{"buckets":[{"key":"m","count":1,"input_tokens":3}],"truncated":false}`:                   {false, true},
-		`{"buckets":[{"key":"m","count":1,"input_tokens":0,"output_tokens":0}],"truncated":false}`: {false, false},
+	type flags struct{ input, output, cache bool }
+	for fields, want := range map[string]flags{
+		``:                   {true, true, true},
+		`,"output_tokens":0`: {true, false, true},
+		`,"input_tokens":3`:  {false, true, true},
+		`,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0`:                        {false, false, true},
+		`,"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0`: {},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write([]byte(`{"buckets":[{"key":"m","count":1` + fields + `}],"truncated":false}`))
 		}))
 		days, _ := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), time.Now())
 		srv.Close()
 		for _, day := range days {
-			if day.Missing || len(day.Models) != 1 || [2]bool{day.Models[0].NoInput, day.Models[0].NoOutput} != want {
-				t.Errorf("body %q: day %s = %+v", body, day.Day, day)
+			if day.Missing || len(day.Models) != 1 {
+				t.Fatalf("fields %q: day %s = %+v", fields, day.Day, day)
+			}
+			m := day.Models[0]
+			if got := (flags{m.NoInput, m.NoOutput, m.NoCache}); got != want {
+				t.Errorf("fields %q: day %s flags = %+v", fields, day.Day, got)
 			}
 		}
 	}

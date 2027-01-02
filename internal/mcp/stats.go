@@ -995,6 +995,7 @@ func rowFromBucket(b apiBucket, empty string) statsUsageRow {
 		CacheWrite: n64(b.CacheWriteTokens),
 		NoInput:    b.InputTokens == nil,
 		NoOutput:   b.OutputTokens == nil,
+		NoCache:    b.CacheReadTokens == nil || b.CacheWriteTokens == nil,
 	}
 }
 
@@ -1944,6 +1945,7 @@ type statsUsageRow struct {
 	// The ledger recorded no such count: the zero above is unknown, not zero.
 	NoInput  bool `json:"no_input,omitempty"`
 	NoOutput bool `json:"no_output,omitempty"`
+	NoCache  bool `json:"no_cache,omitempty"` // cache read or write
 }
 
 type statsAgents struct {

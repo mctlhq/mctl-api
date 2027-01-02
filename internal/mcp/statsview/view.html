@@ -579,7 +579,7 @@ window.addEventListener("message", function (ev) {
     const value = (m) => outputOnly ? num(m.output) : num(m.input) + num(m.output) + num(m.cache_read) + num(m.cache_write);
 
     // A count the selected metric needs was not recorded.
-    const unrecorded = (m) => Boolean(outputOnly ? m.no_output : m.no_input || m.no_output);
+    const unrecorded = (m) => Boolean(outputOnly ? m.no_output : m.no_input || m.no_output || m.no_cache);
 
     function split(values, n) {
       const sum = values.reduce((a, b) => a + b, 0);
@@ -622,7 +622,9 @@ window.addEventListener("message", function (ev) {
       const all = keys.reduce((a, k) => a + totals.get(k), 0);
       // Unrecorded is never zero: a count with nothing known is not shown as a number,
       // one with something known is a lower bound (*).
-      const amount = (k) => !gaps.has(k) || totals.get(k) ? `${fmtTokens(totals.get(k))}${gaps.has(k) ? "*" : ""} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%` : "нет данных";
+      // With anything unknown, a share is only a share of what is known.
+      const of = gaps.size || days.some((d) => d.missing) ? " от известных" : "";
+      const amount = (k) => !gaps.has(k) || totals.get(k) ? `${fmtTokens(totals.get(k))}${gaps.has(k) ? "*" : ""} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%${of}` : "нет данных";
       el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k === OTHER ? "другие" : k)} · ${amount(k)}</span>`).join("");
       const gapDay = (d) => modelsOf(d).some(unrecorded);
       const unknown = (d) => d.missing || (gapDay(d) && !modelsOf(d).reduce((a, m) => a + value(m), 0));
