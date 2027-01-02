@@ -1130,6 +1130,23 @@ func TestFetchUsageDays_MissingDays(t *testing.T) {
 	}
 }
 
+func TestFetchUsageDays_NoBucketsIsMissing(t *testing.T) {
+	for body, wantMissing := range map[string]bool{
+		`{}`: true, `{"buckets":null}`: true, ``: true, `{"buckets":[]}`: false,
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		days, _ := NewServer(srv.URL, "test-token").fetchUsageDays(context.Background(), time.Now())
+		srv.Close()
+		for _, day := range days {
+			if day.Missing != wantMissing {
+				t.Errorf("body %q: day %s missing = %v", body, day.Day, day.Missing)
+			}
+		}
+	}
+}
+
 func TestFetchUsageDays_DeadLedgerIsOneGap(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)

@@ -890,6 +890,12 @@ func (s *Server) fetchUsageDays(ctx context.Context, now time.Time) ([]statsUsag
 				errs[i] = err
 				return
 			}
+			// The ledger sends [] for an empty day, so no array means no answer.
+			if resp.Buckets == nil {
+				days[i].Missing = true
+				errs[i] = fmt.Errorf("ответ без buckets")
+				return
+			}
 			if resp.Truncated { // a partial day would draw wrong shares
 				days[i].Missing = true
 				truncated[i] = true

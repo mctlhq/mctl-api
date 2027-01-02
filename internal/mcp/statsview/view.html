@@ -634,7 +634,8 @@ window.addEventListener("message", function (ev) {
       if (!shown.size) t0 = performance.now();
       const next = new Map(), data = [], fresh = [];
       days.forEach((day, i) => {
-        const grains = dayTotals[i] ? perRow * (byVolume ? Math.round(maxRows * dayTotals[i] / maxTotal) : maxRows) : 0;
+        // A day with any tokens keeps at least one row: only a zero day is empty.
+        const grains = dayTotals[i] ? perRow * (byVolume ? Math.max(1, Math.round(maxRows * dayTotals[i] / maxTotal)) : maxRows) : 0;
         const byKey = new Map();
         modelsOf(day).forEach((m) => { byKey.set(groupOf(m.key), (byKey.get(groupOf(m.key)) || 0) + value(m)); });
         const parts = split(keys.map((k) => byKey.get(k) || 0), grains);
