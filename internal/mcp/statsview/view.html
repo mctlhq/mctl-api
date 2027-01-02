@@ -616,10 +616,13 @@ window.addEventListener("message", function (ev) {
       const keys = [...totals.keys()].sort((a, b) => totals.get(b) - totals.get(a));
       const all = keys.reduce((a, k) => a + totals.get(k), 0);
       el("sand-legend").innerHTML = keys.map((k) => `<span><span style="display:inline-block;width:9px;height:9px;margin-right:5px;background:rgb(${COLORS[color(k)].map((c) => c * 255 | 0)})"></span>${esc(k === OTHER ? "другие" : k)} · ${fmtTokens(totals.get(k))} · ${(all ? 100 * totals.get(k) / all : 0).toFixed(1)}%</span>`).join("");
-      // Missing days are unknown, never zero: with none read there is no total to show.
-      const read = days.filter((d) => !d.missing).length;
-      el("sand-note").textContent = !read ? "нет данных: ни один день не прочитан" : fmtTokens(all) + (read < days.length ? ` за ${read} из ${days.length} дней · есть дни без данных (?)` : "");
-      el("sand-days").innerHTML = days.map((d) => `<span style="flex:1;text-align:center">${esc(String(d.day).slice(8))}${d.missing ? "?" : ""}</span>`).join("");
+      // Missing days, and days with calls but no recorded tokens, are unknown, never
+      // zero: with none known there is no total to show.
+      const unknown = (d) => d.missing || (d.unrecorded && !modelsOf(d).reduce((a, m) => a + value(m), 0));
+      const partial = days.some((d) => d.unrecorded && !unknown(d));
+      const read = days.filter((d) => !unknown(d)).length;
+      el("sand-note").textContent = !read ? "нет данных о токенах ни за один день" : fmtTokens(all) + (read < days.length ? ` за ${read} из ${days.length} дней · есть дни без данных (?)` : "") + (partial ? " · токены записаны не полностью (*)" : "");
+      el("sand-days").innerHTML = days.map((d) => `<span style="flex:1;text-align:center">${esc(String(d.day).slice(8))}${unknown(d) ? "?" : d.unrecorded ? "*" : ""}</span>`).join("");
 
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const W = Math.round(canvas.clientWidth * dpr), H = Math.round(canvas.clientHeight * dpr);
