@@ -1,5 +1,18 @@
 # Changelog
 
+## [4.191.1](https://github.com/mctlhq/mctl-api/compare/4.191.0...4.191.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **alerts:** also retry a connection dropped before startup completes ([ed91e62](https://github.com/mctlhq/mctl-api/commit/ed91e62ccdb39047808cfae9bb158e51d493ca91))
+* **alerts:** bound the whole connection phase, add no per-host timeout ([7280309](https://github.com/mctlhq/mctl-api/commit/7280309be8dfde7d82b98d0fa4a89f67506892e6))
+* **alerts:** do not start a connection attempt after the retry window ([f874d6e](https://github.com/mctlhq/mctl-api/commit/f874d6ea23aa48d1ae7958ae75a4896438307ceb))
+* **alerts:** judge every host, keep per-address timeouts, log no server text ([3aaaf35](https://github.com/mctlhq/mctl-api/commit/3aaaf35821eac2e02f56bfc1d10b0d5b3fa46f44))
+* **alerts:** log connection retries with slog ([6de0e06](https://github.com/mctlhq/mctl-api/commit/6de0e064a3046b69b7ebbd9cf0c383e749085550))
+* **alerts:** retry the migration's initial database connection ([95035dc](https://github.com/mctlhq/mctl-api/commit/95035dcd6d9b9798c544866f59095e0019b2b23f))
+* **alerts:** retry the migration's initial database connection ([3d38990](https://github.com/mctlhq/mctl-api/commit/3d389903cbee8a5561d848062c2146f4473a0f3a))
+
 ## [4.191.0](https://github.com/mctlhq/mctl-api/compare/4.190.3...4.191.0) (2027-01-01)
 
 
